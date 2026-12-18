@@ -334,7 +334,12 @@ function segmentFrom(r) {
     kind: r.kind,
     source: r.source,
     input_active: r.input_active,
-    passive: r.passive,
+    // Claude Code records are the detail layer whatever the source
+    // (claude-hook, log-harvest): a harvested session is passive
+    // work even though the collector marks input_active false, so
+    // AFK trim must not drop it (2026-12-18: titled harvest
+    // sessions vanished and only plain hook blocks remained).
+    passive: r.passive || r.app === 'Claude Code',
     meta: r.meta,
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
@@ -518,6 +523,20 @@ function mergeSameApp(segments, gapMarkers, opts) {
 }
 
 /**
+ * Copies titles/media titles from one segment into another.
+ * @param {!Object} dst
+ * @param {!Object} src
+ */
+function mergeTitles(dst, src) {
+  for (const t of src.titles || []) {
+    if (!dst.titles.includes(t)) dst.titles.push(t);
+  }
+  for (const t of src.media_titles || []) {
+    if (!dst.media_titles.includes(t)) dst.media_titles.push(t);
+  }
+}
+
+/**
  * Turns a folded detour segment into a detour note object.
  * @param {!Object} seg
  * @return {!Object}
@@ -586,6 +605,7 @@ function foldDetours(segments, gapMarkers, opts) {
         mergeAllowed(block.start_ms - prev.end_ms,
             classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
       prev.detours.push(detourNote(block), ...block.detours);
+      if (prev.app === 'Claude Code') mergeTitles(prev, block);
       prev.end_ms = Math.max(prev.end_ms, block.end_ms);
       continue;
     }
@@ -599,6 +619,7 @@ function foldDetours(segments, gapMarkers, opts) {
         mergeAllowed(next.start_ms - block.end_ms,
             classifyGap(block.end_ms, next.start_ms, gapMarkers), opts)) {
       next.detours.unshift(detourNote(block), ...block.detours);
+      if (next.app === 'Claude Code') mergeTitles(next, block);
       next.start_ms = Math.min(next.start_ms, block.start_ms);
       continue;
     }
@@ -609,6 +630,7 @@ function foldDetours(segments, gapMarkers, opts) {
       prev.intervals.push(...block.intervals);
       prev.flood_ms += block.flood_ms || 0;
       prev.detours.push(...block.detours);
+      mergeTitles(prev, block);
       continue;
     }
     out.push(block);
@@ -885,9 +907,9 @@ export function makeBlocks(records, options = {}) {
   }
   // 4. noise drop, same-app merge, detour folding. Merge/fold can
   // create new same-app adjacencies, so run merge once more after.
+  segments = mergeSameApp(segments, gapMarkers, opts);
   segments = segments.filter(
       (seg) => seg.end_ms - seg.start_ms > opts.noiseMs);
-  segments = mergeSameApp(segments, gapMarkers, opts);
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
   segments.sort((a, b) => a.start_ms - b.start_ms);

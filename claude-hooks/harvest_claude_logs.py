@@ -7,7 +7,7 @@
 Scans ~/.claude/projects/**/*.jsonl (skipping subagents/ transcripts,
 whose entries belong to the parent session) and emits one record per
 session segment in the common ingest schema (DESIGN.md section 3),
-source "log-harvest", kind "session", passive false.
+source "log-harvest", kind "session", passive true (detail layer).
 
 What a record means, honestly: the span from the first to the last
 timestamped transcript entry of a segment. A segment is split wherever
@@ -234,7 +234,7 @@ def session_records(
                         break
             record = hook.make_record(
                 device, "session", start, end, project,
-                passive=False, input_active=False, meta=meta,
+                passive=True, input_active=False, meta=meta,
                 idempotency_key="%s:log-harvest:%s:%s:%s" % (
                     device, session_id,
                     hook.isoformat(start), hook.isoformat(end)),

@@ -456,3 +456,31 @@ test('same-source foreground arbitration caps overlap at next start',
       const unity = blocks.find((b) => b.app === 'Unity');
       assert.equal(unity.end_ms, T0 + 30 * MIN);
     });
+
+test('log-harvest Claude Code session keeps its title (not AFK-trimmed)',
+    () => {
+      // Shape sent by harvest_claude_logs.py: session interval with
+      // passive=false, input_active=false, plus zero-length titled
+      // prompt points. Regression 2026-12-18: AFK trim dropped the
+      // session and noise drop ate the prompt points, leaving plain
+      // "Claude Code" calendar blocks.
+      const records = [
+        rec(0, 0, 'Claude Code', {
+          source: 'log-harvest', kind: 'prompt', input_active: true,
+          title: 'fix the thing',
+        }),
+        rec(0, 33, 'Claude Code', {
+          source: 'log-harvest', kind: 'session',
+          input_active: false, passive: false, title: 'fix the thing',
+        }),
+        rec(5, 0, 'Claude Code', {
+          source: 'log-harvest', kind: 'prompt', input_active: true,
+          title: 'second prompt',
+        }),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].app, 'Claude Code');
+      assert.ok(blocks[0].titles.includes('fix the thing'));
+      assert.ok(blocks[0].titles.includes('second prompt'));
+    });
