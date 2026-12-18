@@ -385,7 +385,17 @@ function isTrivialTitle(title) {
  * @param {number} atMs
  * @return {!Promise<void>}
  */
+const TOUCH_COARSEN_MS = 5 * 60_000;
+
 async function touchDevice(env, device, column, atMs) {
+  // D1 write budget: heartbeat/ingest timestamps only feed a 26h
+  // dead-man switch and a status display, so coarsen to 5 minutes.
+  // A read is ~1000x cheaper than a write; skip the write entirely
+  // when the stored value is fresh enough.
+  const row = await env.DB.prepare(
+      `SELECT ${column} AS v FROM devices WHERE device = ?`)
+      .bind(device).first();
+  if (row && row.v !== null && atMs - row.v < TOUCH_COARSEN_MS) return;
   await env.DB.prepare(
       `INSERT INTO devices (device, ${column}) VALUES (?, ?)
        ON CONFLICT(device) DO UPDATE SET ${column} = excluded.${column}`)
@@ -512,19 +522,41 @@ async function handleIngest(request, env) {
     // stay under bind-variable limits) and bind the verdict.
     const storedTitles = new Map();
     const storedMetas = new Map();
+    const storedEnds = new Map();
     const keys = accepted.map((r) => r.idempotency_key);
     for (let i = 0; i < keys.length; i += 100) {
       const chunk = keys.slice(i, i + 100);
       const {results} = await env.DB.prepare(
-          `SELECT idempotency_key, title, meta FROM records
+          `SELECT idempotency_key, title, meta, end_ms FROM records
            WHERE idempotency_key IN (${chunk.map(() => '?').join(',')})`)
           .bind(...chunk).all();
       for (const row of results) {
         storedTitles.set(row.idempotency_key, row.title);
         storedMetas.set(row.idempotency_key, row.meta);
+        storedEnds.set(row.idempotency_key, row.end_ms);
       }
     }
-    const statements = accepted.map((r) => {
+    // D1 write budget: collectors re-send the whole day on every
+    // sync (thousands of records). Only issue a write statement for
+    // records that are new or actually change (end, title backfill/
+    // replacement, meta merge); unchanged re-sends cost zero writes.
+    // Within-batch duplicates collapse to the last copy.
+    const deduped = [...new Map(
+        accepted.map((r) => [r.idempotency_key, r])).values()];
+    const toWrite = deduped.filter((r) => {
+      if (!storedEnds.has(r.idempotency_key)) return true;
+      if (storedEnds.get(r.idempotency_key) !== r.end_ms) return true;
+      const storedTitle = storedTitles.get(r.idempotency_key);
+      if (storedTitle === null && r.title) return true;
+      if (r.title && storedTitle !== r.title &&
+          (r.source === 'muse-annotation' ||
+           (!isTrivialTitle(r.title) && isTrivialTitle(storedTitle)))) {
+        return true;
+      }
+      return mergedMetaJson(storedMetas.get(r.idempotency_key),
+          r.meta) !== null;
+    });
+    const statements = toWrite.map((r) => {
       const mergedMeta = storedMetas.has(r.idempotency_key) ?
           mergedMetaJson(storedMetas.get(r.idempotency_key), r.meta) :
           null;
@@ -557,7 +589,8 @@ async function handleIngest(request, env) {
               mergedMeta || r.meta, r.received_at_ms, replaceTitle,
               mergedMeta ? 1 : 0, replaceTitle, mergedMeta ? 1 : 0);
     });
-    const results = await env.DB.batch(statements);
+    const results = statements.length > 0 ?
+        await env.DB.batch(statements) : [];
     inserted = results.reduce(
         (sum, res) => sum + ((res.meta && res.meta.changes) || 0), 0);
   }
@@ -1146,19 +1179,30 @@ async function handlePutPersona(request, env, url) {
       candidate, current.persona || defaultPersona());
   if (error) return errorResponse(400, error);
   const nowMs = Date.now();
-  await env.DB.prepare(
-      `CREATE TABLE IF NOT EXISTS persona_configs (
-         device TEXT PRIMARY KEY,
-         config TEXT NOT NULL,
-         updated_at_ms INTEGER NOT NULL
-       )`).run();
-  await env.DB.prepare(
+  const configJson = JSON.stringify(persona);
+  if (current.source === 'device' &&
+      JSON.stringify(current.persona) === configJson) {
+    return personaResponse(env, device, current);
+  }
+  const insertPersona = () => env.DB.prepare(
       `INSERT INTO persona_configs (device, config, updated_at_ms)
        VALUES (?, ?, ?)
        ON CONFLICT(device) DO UPDATE SET
          config = excluded.config,
          updated_at_ms = excluded.updated_at_ms`)
-      .bind(device, JSON.stringify(persona), nowMs).run();
+      .bind(device, configJson, nowMs).run();
+  try {
+    await insertPersona();
+  } catch {
+    // Table absent (migration not applied): create once, retry.
+    await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS persona_configs (
+           device TEXT PRIMARY KEY,
+           config TEXT NOT NULL,
+           updated_at_ms INTEGER NOT NULL
+         )`).run();
+    await insertPersona();
+  }
   return personaResponse(env, device,
       {persona, source: 'device', updated_at_ms: nowMs});
 }
@@ -1302,6 +1346,7 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
     const blockJson = JSON.stringify(block);
     const prev = existingByKey.get(key);
     const unchanged = prev && prev.block === blockJson;
+    if (unchanged) continue; // zero writes on converged re-runs
     statements.push(env.DB.prepare(
         `INSERT INTO blocks
            (device, date, block_key, block, calendar_event_id, written,
@@ -1335,8 +1380,16 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
  * @return {!Promise<void>}
  */
 async function recordCalendarSync(env, device, date, sync) {
+  const {results: existing} = await env.DB.prepare(
+      'SELECT block_key, calendar_event_id, written FROM blocks ' +
+      'WHERE device = ? AND date = ?').bind(device, date).all();
+  const byKey = new Map(existing.map((r) => [r.block_key, r]));
   const statements = [];
   for (const {block_key, event_id} of [...sync.inserted, ...sync.kept]) {
+    const prev = byKey.get(block_key);
+    if (prev && prev.calendar_event_id === event_id && prev.written) {
+      continue;
+    }
     statements.push(env.DB.prepare(
         'UPDATE blocks SET calendar_event_id = ?, written = 1 ' +
         'WHERE device = ? AND date = ? AND block_key = ?')
@@ -1456,9 +1509,16 @@ export async function runNightly(env, nowMs, options = {}) {
   // Interval records, blocks and reports are kept (small, and the
   // calendar history). Env RAW_EVENT_RETENTION_DAYS overrides.
   const retentionDays = Number(env.RAW_EVENT_RETENTION_DAYS) || 180;
-  await env.DB.prepare(
-      `DELETE FROM records WHERE kind = 'event' AND start_ms < ?`)
-      .bind(nowMs - retentionDays * 24 * 3600_000).run();
+  const cutoffMs = nowMs - retentionDays * 24 * 3600_000;
+  const expired = await env.DB.prepare(
+      `SELECT 1 AS x FROM records
+       WHERE kind = 'event' AND start_ms < ? LIMIT 1`)
+      .bind(cutoffMs).first();
+  if (expired) {
+    await env.DB.prepare(
+        `DELETE FROM records WHERE kind = 'event' AND start_ms < ?`)
+        .bind(cutoffMs).run();
+  }
   const report = {
     date,
     generated_at_ms: nowMs,
@@ -1466,13 +1526,30 @@ export async function runNightly(env, nowMs, options = {}) {
     silent_devices: Object.entries(reportDevices)
         .filter(([, d]) => d.silent).map(([device]) => device),
   };
-  await env.DB.prepare(
-      `INSERT INTO daily_reports (date, report, created_at_ms)
-       VALUES (?, ?, ?)
-       ON CONFLICT(date) DO UPDATE SET
-         report = excluded.report,
-         created_at_ms = excluded.created_at_ms`)
-      .bind(date, JSON.stringify(report), nowMs).run();
+  // Skip the report write when only the timestamp would change
+  // (cron split runs + manual re-runs converge to the same report).
+  const prevReport = await env.DB.prepare(
+      'SELECT report FROM daily_reports WHERE date = ?')
+      .bind(date).first();
+  let reportUnchanged = false;
+  if (prevReport) {
+    try {
+      const prev = JSON.parse(prevReport.report);
+      delete prev.generated_at_ms;
+      const next = {...report};
+      delete next.generated_at_ms;
+      reportUnchanged = JSON.stringify(prev) === JSON.stringify(next);
+    } catch { reportUnchanged = false; }
+  }
+  if (!reportUnchanged) {
+    await env.DB.prepare(
+        `INSERT INTO daily_reports (date, report, created_at_ms)
+         VALUES (?, ?, ?)
+         ON CONFLICT(date) DO UPDATE SET
+           report = excluded.report,
+           created_at_ms = excluded.created_at_ms`)
+        .bind(date, JSON.stringify(report), nowMs).run();
+  }
   return report;
 }
 

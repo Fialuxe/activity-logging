@@ -636,3 +636,58 @@ test('afternoon focus: observed time from 12:00 JST to now, ' +
       env, 'android', persona, at('09:00'));
   assert.equal(morning.total_ms, 0);
 });
+
+test('D1 write budget: unchanged re-ingest, heartbeat and re-run ' +
+    'issue zero write statements', async () => {
+  const env = makeEnv();
+  // Wrap DB to count write statements (INSERT/UPDATE/DELETE/DDL).
+  let writes = 0;
+  const inner = env.DB;
+  const wrap = (stmt) => ({
+    sql: stmt.sql, params: stmt.params,
+    bind: (...p) => wrap(stmt.bind(...p)),
+    run: async () => {
+      if (/^\s*(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)/i
+          .test(stmt.sql)) writes++;
+      return stmt.run();
+    },
+    all: () => stmt.all(),
+    first: () => stmt.first(),
+  });
+  env.DB = {
+    prepare: (sql) => wrap(inner.prepare(sql)),
+    batch: async (stmts) => {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+  };
+  const records = Array.from({length: 50}, (_, i) =>
+    record(i * 10, 5, 'App' + i));
+  await ingest(env, records);
+  const firstWrites = writes;
+  assert.ok(firstWrites >= 50, 'first ingest writes the records');
+
+  writes = 0;
+  const retry = await ingest(env, records);
+  assert.equal(retry.inserted, 0);
+  assert.equal(writes, 0,
+      'unchanged whole-day re-send must cost zero D1 writes');
+
+  writes = 0;
+  await callJson(env, '/heartbeat', {
+    method: 'POST', token: WIN_TOKEN, body: {device: 'win-home'},
+  });
+  await callJson(env, '/heartbeat', {
+    method: 'POST', token: WIN_TOKEN, body: {device: 'win-home'},
+  });
+  assert.ok(writes <= 1,
+      'heartbeats inside the coarsen window write at most once');
+
+  const nowMs = Date.parse('2026-12-18T03:05:00+09:00');
+  await runNightly(env, nowMs, {});
+  writes = 0;
+  await runNightly(env, nowMs + MIN, {});
+  assert.equal(writes, 0,
+      'converged nightly re-run must cost zero D1 writes');
+});

@@ -21,11 +21,11 @@ database_name = "activity-logging"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 # Cron triggers are UTC. 18:00-18:55 UTC = 03:00-03:55 JST next day.
-# Every 5 minutes so calendar writes split at max 40 inserts per run
+# Every 15 minutes so calendar writes split at max 40 inserts per run
 # (Workers free-tier subrequest limit, DESIGN.md section 6); the
 # handler also checks the JST hour itself before running.
 [triggers]
-crons = ["*/5 18 * * *"]
+crons = ["*/15 18 * * *"]
 
 [vars]
 # Non-secret configuration only. Secrets go through `wrangler secret put`.
