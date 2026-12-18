@@ -667,3 +667,89 @@ test('brief Edge hop bridges a work series, personal does not', () => {
   assert.deepEqual(blocks.map((b) => b.app),
       ['Slack, Gmail', 'LINE', 'Slack, Gmail']);
 });
+
+import {linkRelatedBlocks} from '../blocks.js';
+test('Muse phone block links to adjacent Claude Code Mac block', () => {
+  const byDevice = {
+    android: [{app: 'Muse', start_ms: 0, end_ms: 600_000, titles: []}],
+    'mac-home': [{app: 'Claude Code', start_ms: 900_000,
+      end_ms: 1_800_000, titles: ['表示を直して'], project: 'activity-logging'}],
+    'win-home': [{app: 'Edge', start_ms: 0, end_ms: 600_000, titles: []}],
+  };
+  linkRelatedBlocks(byDevice);
+  assert.equal(byDevice.android[0].related[0].app, 'Claude Code');
+  assert.equal(byDevice['mac-home'][0].related[0].app, 'Muse');
+  assert.equal(byDevice['win-home'][0].related, undefined);
+});
+
+import {sessionizeEvents} from '../blocks.js';
+
+/** Builds a raw event record `min` after T0. */
+function ev(min, type, app = null, pkg = null) {
+  return {device: 'android', source: 'screentime-bridge', kind: 'event',
+    start_ms: T0 + min * MIN, end_ms: T0 + min * MIN, app,
+    title: pkg, meta: {event_type: type, package: pkg}};
+}
+
+test('raw events sessionize server-side (single-current, cuts, gaps)',
+    () => {
+      const events = [
+        ev(0, 'screen_interactive'), ev(0, 'keyguard_hidden'),
+        ev(0, 'activity_resumed', 'Edge', 'com.microsoft.emmx'),
+        ev(5, 'user_interaction', 'Edge', 'com.microsoft.emmx'),
+        ev(10, 'activity_resumed', 'Slack', 'com.Slack'),
+        ev(20, 'screen_non_interactive'),
+        ev(50, 'screen_interactive'),
+        ev(50, 'activity_resumed', 'Edge', 'com.microsoft.emmx'),
+        ev(60, 'activity_paused', 'Edge', 'com.microsoft.emmx'),
+      ];
+      const intervals = sessionizeEvents(
+          events.map((r) => ({...r, domain: null, project: null,
+            input_active: null, passive: false, received_at_ms: null})),
+          T0 + 90 * MIN);
+      const fg = intervals.filter((r) => r.kind === 'foreground');
+      assert.deepEqual(fg.map((r) => [r.app,
+        (r.end_ms - r.start_ms) / MIN, r.input_active]),
+      [['Edge', 10, true], ['Slack', 10, false], ['Edge', 10, false]]);
+      const off = intervals.find((r) => r.kind === 'screen_off');
+      assert.equal((off.end_ms - off.start_ms) / MIN, 30);
+    });
+
+test('event records supersede legacy intervals of same source; ' +
+    'media detail kept; other sources unchanged', () => {
+  const legacy = {device: 'android', source: 'screentime-bridge',
+    kind: 'foreground', start_ms: T0, end_ms: T0 + 60 * MIN,
+    app: 'Edge', title: 'com.microsoft.emmx', meta: {}};
+  const media = {device: 'android', source: 'screentime-bridge',
+    kind: 'foreground', start_ms: T0 + 2 * MIN, end_ms: T0 + 8 * MIN,
+    app: 'Edge', title: 'Some Video', passive: true,
+    meta: {source: 'media-session', package: 'com.microsoft.emmx'}};
+  const pc = rec(20, 30, 'Unity');
+  const events = [
+    ev(0, 'activity_resumed', 'Edge', 'com.microsoft.emmx'),
+    ev(10, 'activity_paused', 'Edge', 'com.microsoft.emmx'),
+  ];
+  const {blocks} = makeBlocks([legacy, media, pc, ...events], {
+    windowStartMs: T0, windowEndMs: T0 + 90 * MIN, deviceType: 'phone',
+  });
+  const edge = blocks.filter((b) => b.app === 'Edge');
+  assert.equal(edge.length, 1);
+  assert.equal(edge[0].active_ms, 10 * MIN); // not legacy 60min
+  assert.ok(blocks.some((b) => b.app === 'Unity'));
+});
+
+test('D1-shaped records: meta JSON string is parsed', () => {
+  const events = [
+    {...ev(0, 'activity_resumed', 'Edge', 'com.microsoft.emmx'),
+      meta: JSON.stringify({event_type: 'activity_resumed',
+        package: 'com.microsoft.emmx'})},
+    {...ev(10, 'activity_paused', 'Edge', 'com.microsoft.emmx'),
+      meta: JSON.stringify({event_type: 'activity_paused',
+        package: 'com.microsoft.emmx'})},
+  ];
+  const {blocks} = makeBlocks(events, {
+    windowStartMs: T0, windowEndMs: T0 + 90 * MIN, deviceType: 'phone',
+  });
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].active_ms, 10 * MIN);
+});

@@ -49,7 +49,7 @@
  * write.
  */
 
-import {makeBlocks} from './blocks.js';
+import {makeBlocks, linkRelatedBlocks} from './blocks.js';
 import {
   calendarConfig, getAccessToken, syncBlocksToCalendar, blockKey,
   MAX_INSERTS_PER_RUN,
@@ -1046,8 +1046,15 @@ export async function runNightly(env, nowMs, options = {}) {
   }
   let insertBudget = MAX_INSERTS_PER_RUN;
   const reportDevices = {};
+  const computedByDevice = {};
   for (const row of devices) {
-    const {blocks, coverage} = await computeDay(env, row.device, date);
+    computedByDevice[row.device] =
+        await computeDay(env, row.device, date);
+  }
+  linkRelatedBlocks(Object.fromEntries(Object.entries(computedByDevice)
+      .map(([d, c]) => [d, c.blocks])));
+  for (const row of devices) {
+    const {blocks, coverage} = computedByDevice[row.device];
     await storeBlocks(env, row.device, date, blocks, nowMs);
     let calendar = {enabled: false, reason: config.reason};
     if (config.enabled && accessToken) {
@@ -1092,6 +1099,14 @@ export async function runNightly(env, nowMs, options = {}) {
       calendar,
     };
   }
+  // Retention: raw event records are the bulkiest layer and only
+  // needed while judgement may still change; prune after 180 days.
+  // Interval records, blocks and reports are kept (small, and the
+  // calendar history). Env RAW_EVENT_RETENTION_DAYS overrides.
+  const retentionDays = Number(env.RAW_EVENT_RETENTION_DAYS) || 180;
+  await env.DB.prepare(
+      `DELETE FROM records WHERE kind = 'event' AND start_ms < ?`)
+      .bind(nowMs - retentionDays * 24 * 3600_000).run();
   const report = {
     date,
     generated_at_ms: nowMs,

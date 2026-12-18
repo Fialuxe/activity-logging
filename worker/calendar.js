@@ -282,6 +282,11 @@ export function eventBodyForBlock(device, date, block) {
     const candidate = detour.detour_candidate ? '（detour候補）' : '';
     lines.push(`↪ ${label} ${formatDurationJa(detour.active_ms)}${candidate}`);
   }
+  for (const rel of block.related || []) {
+    const t = rel.title ? `「${rel.title}」` : '';
+    const proj = rel.project ? ` (${rel.project})` : '';
+    lines.push(`関連: ${rel.device} ${rel.app}${t}${proj}`);
+  }
   if (block.detour_candidate) lines.push('detour候補');
   lines.push(markerFor(device, date));
   // Title = dominant app name + highest-importance detail.

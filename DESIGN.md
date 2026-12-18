@@ -565,3 +565,28 @@ Next constraint candidates: hook/harvest duplicate prompt points,
 untitled hook intervals from pre-title hook versions.
 
 Claude Code records carry meta.context (cwd, substantive prompt heads capped 12, file basenames capped 20, exclude_patterns applied) so another agent can write a daily report from records alone: when/how long is block time + active, who is device/agent, what is cwd/project + prompts + files. Tool names and commands are not captured or displayed (removed 2026-12-18; legacy stored values are dropped at presentation and stripped on re-ingest merge). Calendar description shows the context, title stays app + first substantive prompt. Re-harvest backfills/merges context.
+
+## Raw-leaning architecture (2026-12-18)
+
+Takuma approved: send near-raw signals, decide server-side, while
+judgement is still moving. ScreenTime Bridge v2.1 sends
+kind="event" point records (activity resumed/paused/stopped,
+screen interactive/non-interactive, keyguard shown/hidden, user
+interaction, notification seen, foreground-service start/stop,
+device shutdown/startup; package + label + timestamp only, no
+content) instead of pre-judged foreground/gap/background
+intervals. Media-session title intervals remain the detail layer.
+The Worker sessionizes events in blocks.js (single-current
+foreground, screen-off/keyguard/shutdown cuts, startup closes at
+last prior event, interaction evidence -> input_active), so
+judgement changes apply to stored history without an app update.
+
+Backward compatibility: interval records from older app versions
+and other sources still work; when a source sends events, its
+legacy judged intervals are superseded (media detail kept) to
+avoid double counting on transition days. Battery: same send
+cycle, no polling; payload grows from ~1.1k sessions/day to a few
+thousand point events/day, batched at 500/request. Retention:
+raw event records prune after 180 days in the nightly job
+(RAW_EVENT_RETENTION_DAYS overrides); interval records, blocks
+and reports are kept.

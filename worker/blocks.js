@@ -243,7 +243,13 @@ function normalizeRecord(r) {
   const startMs = parseTimeMs(r.start_ms ?? r.start);
   const endMs = parseTimeMs(r.end_ms ?? r.end);
   if (startMs === null || endMs === null || endMs < startMs) return null;
-  const meta = (r.meta && typeof r.meta === 'object') ? r.meta : {};
+  // D1 rows carry meta as a JSON string; API/test records as object.
+  let meta = {};
+  if (r.meta && typeof r.meta === 'object') {
+    meta = r.meta;
+  } else if (typeof r.meta === 'string') {
+    try { meta = JSON.parse(r.meta) || {}; } catch { meta = {}; }
+  }
   return {
     device: r.device ?? null,
     source: r.source ?? null,
@@ -968,7 +974,11 @@ function resolveDominant(blocks, opts) {
       if (overlap <= 0) continue;
       const weakerSpan = Math.min(
           kept.end_ms - kept.start_ms, block.end_ms - block.start_ms);
-      if (overlap < weakerSpan / 2) continue;
+      // Coherence: a passive/background block mostly inside a
+      // main-thread block is description, not a competing block.
+      const passiveInside = block.passive && !kept.passive &&
+          overlap >= (block.end_ms - block.start_ms) * 0.8;
+      if (overlap < weakerSpan / 2 && !passiveInside) continue;
       if (strength(block) > strength(kept) && !kept.search_series &&
           !isIndependentEdge(kept, opts)) {
         block.detours.push(detourNote(kept), ...kept.detours);
@@ -1039,7 +1049,8 @@ function toBlock(seg) {
  */
 export function computeCoverage(
     blocks, records, windowStartMs, windowEndMs, options = {}) {
-  const normalized = (records || []).map(normalizeRecord).filter(Boolean)
+  const normalized = applyRawEvents(
+      (records || []).map(normalizeRecord).filter(Boolean), windowEndMs)
       .map((r) => (isLauncherRecord(r, options) ||
           isSystemIntrusion(r, options)) ? {...r, kind: 'home'} : r);
   const markers = normalized.filter((r) => GAP_KINDS.has(r.kind));
@@ -1093,6 +1104,170 @@ export function computeCoverage(
 }
 
 /**
+ * Raw-event sessionization (2026-12-18, Takuma approved raw-leaning
+ * architecture: send near-raw signals, decide server-side).
+ * Collectors may send kind='event' point records with
+ * meta.event_type instead of pre-judged intervals; the server pairs
+ * them into the same interval records the pipeline already consumes,
+ * so judgement (session cuts, interaction evidence, gap kinds) can
+ * change here and apply to stored history without an app update.
+ * Event types mirror Android UsageEvents: activity_resumed/paused/
+ * stopped, screen_interactive/non_interactive, keyguard_shown/
+ * hidden, user_interaction, notification_seen,
+ * foreground_service_start/stop, device_shutdown/startup.
+ * Single-current foreground model (see ScreenTime Bridge
+ * UsageEventAnalyzer for the phantom-session history behind it):
+ * a resumed closes the previous app; screen-off, keyguard-shown
+ * and shutdown close at their timestamp; startup closes at the
+ * last prior event. Open intervals close at windowEndMs (now for
+ * today), never in the future.
+ * @param {!Array<!Object>} events Normalized kind='event' records.
+ * @param {number} windowEndMs Close open intervals here.
+ * @return {!Array<!Object>} Interval records (foreground/background/
+ *     screen_off/lock), normalized shape.
+ */
+export function sessionizeEvents(events, windowEndMs) {
+  const sorted = [...events].sort((a, b) =>
+    a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  const out = [];
+  let current = null; // {app,title,source,device,start_ms,interactions}
+  let screenOffSince = null;
+  let lockedSince = null;
+  const services = new Map(); // package -> {app,start_ms,source,device}
+  let lastEventMs = null;
+  const base = (r) => ({device: r.device, source: r.source,
+    domain: null, project: null, received_at_ms: null});
+  const closeCurrent = (endMs) => {
+    if (!current) return;
+    if (endMs > current.start_ms) {
+      out.push({...current.record, kind: 'foreground',
+        start_ms: current.start_ms, end_ms: endMs,
+        app: current.app, title: current.title,
+        input_active: current.interactions > 0, passive: false,
+        meta: {package: current.title,
+          interactions: current.interactions,
+          sessionized_from: 'event'}});
+    }
+    current = null;
+  };
+  const closeGap = (kind, since, endMs, r) => {
+    if (since !== null && endMs > since) {
+      out.push({...base(r), kind, start_ms: since, end_ms: endMs,
+        app: null, title: null, input_active: false, passive: true,
+        meta: {sessionized_from: 'event'}});
+    }
+  };
+  for (const r of sorted) {
+    const t = r.start_ms;
+    const type = r.meta && r.meta.event_type;
+    const pkg = (r.meta && r.meta.package) || r.title;
+    switch (type) {
+      case 'activity_resumed':
+        if (pkg && (!current || current.title !== pkg)) {
+          closeCurrent(t);
+          current = {app: r.app, title: pkg, start_ms: t,
+            interactions: 0, record: base(r)};
+        }
+        break;
+      case 'activity_paused':
+        if (current && current.title === pkg) closeCurrent(t);
+        break;
+      case 'screen_non_interactive':
+        closeCurrent(t);
+        if (screenOffSince === null) screenOffSince = t;
+        break;
+      case 'screen_interactive':
+        closeGap('screen_off', screenOffSince, t, r);
+        screenOffSince = null;
+        break;
+      case 'keyguard_shown':
+        closeCurrent(t);
+        if (lockedSince === null) lockedSince = t;
+        break;
+      case 'keyguard_hidden':
+        closeGap('lock', lockedSince, t, r);
+        lockedSince = null;
+        break;
+      case 'user_interaction':
+      case 'notification_seen':
+        if (current && (!pkg || current.title === pkg)) {
+          current.interactions++;
+        }
+        break;
+      case 'foreground_service_start':
+        if (pkg && !services.has(pkg)) {
+          services.set(pkg, {app: r.app, start_ms: t, record: base(r)});
+        }
+        break;
+      case 'foreground_service_stop': {
+        const svc = pkg && services.get(pkg);
+        if (svc && t > svc.start_ms) {
+          out.push({...svc.record, kind: 'background',
+            start_ms: svc.start_ms, end_ms: t, app: svc.app,
+            title: pkg, input_active: false, passive: true,
+            meta: {package: pkg, source: 'foreground-service',
+              sessionized_from: 'event'}});
+        }
+        if (pkg) services.delete(pkg);
+        break;
+      }
+      case 'device_shutdown':
+        closeCurrent(t);
+        break;
+      case 'device_startup':
+        closeCurrent(lastEventMs ?? t);
+        break;
+      default:
+        break; // activity_stopped and unknowns: evidence only.
+    }
+    lastEventMs = t;
+  }
+  const end = Number.isFinite(windowEndMs) ? windowEndMs :
+    (lastEventMs ?? 0);
+  closeCurrent(end);
+  if (sorted.length) {
+    closeGap('screen_off', screenOffSince, end, sorted[0]);
+    closeGap('lock', lockedSince, end, sorted[0]);
+    for (const [pkg, svc] of services) {
+      if (end > svc.start_ms) {
+        out.push({...svc.record, kind: 'background',
+          start_ms: svc.start_ms, end_ms: end, app: svc.app,
+          title: pkg, input_active: false, passive: true,
+          meta: {package: pkg, source: 'foreground-service',
+            sessionized_from: 'event'}});
+      }
+    }
+  }
+  return out.sort((a, b) => a.start_ms - b.start_ms ||
+    a.end_ms - b.end_ms);
+}
+
+/**
+ * Replaces legacy interval records with sessionized raw events,
+ * per source: when a source sends kind='event' records, its
+ * pre-judged foreground/gap/background intervals (old app
+ * versions, transition days) are superseded and dropped to avoid
+ * double counting. Media-session detail intervals are kept (they
+ * carry titles events do not). Sources without events pass
+ * through unchanged (backward compatibility).
+ * @param {!Array<!Object>} normalized Normalized records.
+ * @param {number} windowEndMs
+ * @return {!Array<!Object>}
+ */
+function applyRawEvents(normalized, windowEndMs) {
+  const events = normalized.filter((r) => r.kind === 'event');
+  if (!events.length) return normalized;
+  const eventSources = new Set(events.map((r) => r.source));
+  const kept = normalized.filter((r) => {
+    if (r.kind === 'event') return false;
+    if (!eventSources.has(r.source)) return true;
+    // Media detail layer survives; judged intervals do not.
+    return r.meta && r.meta.source === 'media-session';
+  });
+  return [...kept, ...sessionizeEvents(events, windowEndMs)];
+}
+
+/**
  * Main entry: records -> {blocks, coverage}.
  * @param {!Array<!Object>} records Raw records for ONE device.
  * @param {!Object=} options Overrides for DEFAULT_OPTIONS, plus:
@@ -1122,6 +1297,15 @@ export function makeBlocks(records, options = {}) {
     }
   }
   deduped.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  // Raw-leaning: sessionize kind='event' records server-side,
+  // superseding that source's legacy judged intervals.
+  const rawWindowEnd = options.windowEndMs ??
+      (nowMs ?? (deduped.length ?
+        Math.max(...deduped.map((r) => r.end_ms)) : 0));
+  const sessionized = [...applyRawEvents(deduped, rawWindowEnd)];
+  deduped.length = 0;
+  deduped.push(...sessionized.sort((a, b) =>
+    a.start_ms - b.start_ms || a.end_ms - b.end_ms));
   // Phantom-session defence (DESIGN.md sections 15, 16-4): a
   // foreground session cannot end after the server received it
   // (collectors cap provisional ends at collection time; an end
@@ -1192,4 +1376,47 @@ export function makeBlocks(records, options = {}) {
   const coverage = computeCoverage(
       blocks, deduped, windowStartMs, windowEndMs, opts);
   return {blocks, coverage};
+}
+
+/**
+ * Cross-device linking (2026-12-18 「連結できるMuseは連結」):
+ * Muse app blocks link to overlapping/adjacent (±15min) Claude
+ * Code blocks on other devices, and vice versa; same-project
+ * blocks across devices link too. Links land in block.related and
+ * the calendar description, so phone dialogue and Mac work read
+ * as one thread instead of two unrelated calendars.
+ * @param {!Object<string, !Array<!Object>>} blocksByDevice
+ * @return {!Object<string, !Array<!Object>>} Same map, annotated.
+ */
+export function linkRelatedBlocks(blocksByDevice) {
+  const flat = [];
+  for (const [device, blocks] of Object.entries(blocksByDevice)) {
+    for (const block of blocks) flat.push({device, block});
+  }
+  const isMuse = (b) => /\bmuse\b/i.test(b.app || '');
+  const isClaude = (b) => /claude code/i.test(b.app || '');
+  const near = (a, b) => a.start_ms <= b.end_ms + 15 * 60_000 &&
+      b.start_ms <= a.end_ms + 15 * 60_000;
+  for (const {device, block} of flat) {
+    const related = [];
+    for (const other of flat) {
+      if (other.device === device || other.block === block) continue;
+      const o = other.block;
+      const museClaude = (isMuse(block) && isClaude(o)) ||
+          (isClaude(block) && isMuse(o));
+      const sameProject = block.project && o.project &&
+          block.project === o.project;
+      if ((museClaude || sameProject) && near(block, o)) {
+        related.push({
+          device: other.device, app: o.app,
+          title: (o.titles || []).find((t) => t) || o.title || null,
+          project: o.project || null,
+          start_ms: o.start_ms, end_ms: o.end_ms,
+          relation: museClaude ? 'muse-claude' : 'same-project',
+        });
+      }
+    }
+    if (related.length) block.related = related.slice(0, 5);
+  }
+  return blocksByDevice;
 }
