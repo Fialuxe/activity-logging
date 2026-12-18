@@ -36,6 +36,12 @@ Three things make it more than a screen-time report:
   the desk, and genuinely unknown are different things. Coverage —
   recorded time over waking time — is measured daily, and the
   unknown blank shrinking is the definition of done.
+- **Install once, tracked for good.** The browser extension keeps
+  recording sites like YouTube — domain, title, audio playing —
+  for as long as it is installed, on every machine and browser you
+  put it in. Even incognito use becomes visible as time: an
+  "Incognito" block shows that it happened and for how long, never
+  what was viewed.
 - **Detours stay visible.** One app per block, never
   over-fragmented: a short detour folds into the neighbouring
   block, a long one stands on its own. Span and actual foreground
@@ -112,8 +118,10 @@ Recording everything only works because the data is yours:
   nothing to subscribe to.
 - Capture is app, window/tab title, domain, and idle state — never
   keystrokes, screenshots, page body text, or form input.
-  Incognito/Private windows stay private, and URLs are reduced to
-  their domain by default.
+  Incognito/Private content stays private — only the fact and
+  duration of its use are recorded, and only if you allow the
+  extension in incognito. URLs are reduced to their domain by
+  default.
 - An exclusion list drops matching records at ingest; excluded
   intervals keep only their time span, so coverage stays honest.
 - Per-device write-only tokens: a leaked token can inject fake data

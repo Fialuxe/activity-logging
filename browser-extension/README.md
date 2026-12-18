@@ -25,8 +25,11 @@ Chromium系1コードベースで、EdgeとChromeの両方にそのまま入り�
 
 - ページ本文、フォーム入力、キーストローク、スクリーンショット。
   content scriptは入っていません。
-- Incognito / InPrivateウィンドウ。manifestで `not_allowed` にしてあり、
-  拡張自体が動きません。
+- Incognito / InPrivateウィンドウの中身。manifestは `spanning`
+  で、ブラウザの拡張設定でIncognitoでの実行を許可した場合に限り、
+  使った事実と長さだけを `app:"Incognito"` として記録します。
+  タイトル・ドメイン・URLは決して記録しません。許可しなければ
+  Incognitoは従来通り見えません。
 - フォーカスしていないウィンドウや別モニタのタブ。ブラウザが
   フォーカスを失っている時間は、このソースでは空白になります
   （その時間はPCエージェントが記録します）。ただしafk/ロックは
@@ -75,9 +78,8 @@ Developer modeを維持するのが条件です（設計書 §4）。
   プロファイル内にだけ保存されます。書き込み専用で、履歴は読めません。
 - **Endpoint**: 既定は
   `https://activity.example.workers.dev`。
-  manifestのhost permissionはこのoriginだけに絞ってあるので、
-  別のエンドポイントを使う場合は `manifest.json` の
-  `host_permissions` も書き換えて再読み込みが必要です。
+  保存時に、そのoriginへのhost permissionをブラウザが確認します
+  （optional host permission）。manifestの書き換えは不要です。
 - **Exclusion list**: 記録したくないタイトル/ドメインの部分文字列を
   1行に1つ（大文字小文字は区別しません）。一致した区間は
   `app:"excluded"` で時間だけ残ります。
@@ -135,7 +137,7 @@ device idとトークンが未設定の間は記録しません。
 ## 構成とテスト
 
 - `manifest.json` — MV3。権限は `tabs` / `alarms` / `idle` /
-  `storage` と送信先originのhost permissionのみ。content scriptなし。
+  `storage` と、保存時に確認する送信先originのoptional host permissionのみ。content scriptなし。
 - `src/logic.js` — 純粋ロジック（区間化、除外判定、ドメイン抽出、
   キュー上限、再送間隔、設定検証）。`chrome.*` に触れません。
 - `src/background.js` — service worker。状態はすべて

@@ -438,3 +438,40 @@ test('validateOptions normalizes and reports problems', () => {
   });
   assert.deepEqual(localhost.errors, []);
 });
+
+test('validateOptions enabled defaults on, explicit false stops', () => {
+  assert.equal(validateOptions({}).options.enabled, true);
+  assert.equal(validateOptions({enabled: false}).options.enabled, false);
+});
+
+test('incognito records presence only, never content', () => {
+  const b = makeBuilder();
+  const inc = (atMs) => ({atMs, kind: 'incognito', inputActive: true,
+    title: 'Secret Page', url: 'https://secret.example/x'});
+  assert.deepEqual(b.observe(tab(T0)), []);
+  const out = b.observe(inc(T0 + 1 * MIN));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].app, 'Browser');
+  // Same incognito window keeps merging; nothing splits on content.
+  assert.deepEqual(b.observe(inc(T0 + 2 * MIN)), []);
+  const closed = b.close(T0 + 12 * MIN);
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].app, 'Incognito');
+  assert.equal(closed[0].title, '');
+  assert.equal(closed[0].domain, null);
+  assert.deepEqual(closed[0].meta, {incognito: true});
+  assert.equal(JSON.stringify(closed).includes('secret'), false);
+  assert.equal(JSON.stringify(closed).includes('Secret'), false);
+});
+
+test('incognito summary shows no domain and survives restore', () => {
+  const b = makeBuilder();
+  b.observe({atMs: T0, kind: 'incognito', inputActive: true});
+  assert.deepEqual(b.currentSummary(),
+      {kind: 'tab', app: 'Incognito', domain: null, startMs: T0});
+  const restored = IntervalBuilder.restore({device: 'win-home'},
+      JSON.parse(JSON.stringify(b.snapshot())));
+  const closed = restored.close(T0 + 5 * MIN);
+  assert.equal(closed[0].app, 'Incognito');
+  assert.equal(closed[0].domain, null);
+});

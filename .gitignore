@@ -15,3 +15,9 @@ __pycache__/
 .build/
 node_modules/
 .wrangler/
+
+# OAuth client secret JSON and generated local config.
+.secrets/
+
+# Store submission packet (contains demo token in LISTING.md).
+store/
