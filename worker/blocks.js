@@ -9,7 +9,8 @@
  * ISO copies in start/end for convenience.
  *
  * Pipeline (section 7):
- *   0. normalize + dedupe
+ *   0. normalize + dedupe; launcher/home records reclassified as
+ *      'home' gap markers (base layer, not peer activity)
  *   1. heartbeat merge (same app/title, gap <= 10s) + flood (gap <= 5s
  *      counted as active)
  *   2. AFK trim: on PC, a wholly input-inactive non-passive stretch of
@@ -76,10 +77,67 @@ export const DEFAULT_RULES = [
 
 /** Kinds that mark known non-activity rather than activity itself. */
 const GAP_KINDS = new Set([
-  'afk', 'idle', 'screen_off', 'sleep', 'lock', 'unlock',
+  'afk', 'idle', 'screen_off', 'sleep', 'lock', 'unlock', 'home',
 ]);
 /** Gap kinds across which a same-app merge is allowed (within cap). */
-const MERGEABLE_GAP_KINDS = new Set(['afk', 'idle', 'screen_off', 'lock']);
+const MERGEABLE_GAP_KINDS = new Set(
+    ['afk', 'idle', 'screen_off', 'lock', 'home']);
+
+/**
+ * Phone launcher / home apps are the base layer other apps run on
+ * top of, not peer activity (2026-12-18): time in the launcher is
+ * home/idle background. It gets no calendar block of its own, the
+ * gap is classified 'home' rather than unknown, and a long launcher
+ * stretch breaks same-app merging (the merge distance cap applies,
+ * so returning to an app after a long home stretch starts a new
+ * block instead of one fake continuous block).
+ * Matched by package (meta.package, or title when the collector puts
+ * the package there) or by display label. Override via
+ * options.launcherPackages / options.launcherApps, or the Worker env
+ * LAUNCHER_PACKAGES (comma-separated, replaces the package defaults).
+ */
+export const DEFAULT_LAUNCHER_PACKAGES = [
+  'ginlemon.flowerfree', // Smart Launcher
+  'com.google.android.apps.nexuslauncher', // Pixel Launcher
+  'com.google.android.launcher',
+  'com.android.launcher3',
+  'com.android.launcher',
+  'com.sec.android.app.launcher', // One UI Home
+  'com.miui.home', // MIUI / HyperOS
+  'com.huawei.android.launcher',
+  'com.oppo.launcher',
+  'com.oneplus.launcher',
+  'com.sonymobile.home',
+  'com.lge.launcher3',
+  'com.microsoft.launcher',
+  'com.teslacoilsw.launcher', // Nova
+  'org.teslacoilsw.launcher',
+  'ch.deletescape.lawnchair.plah', // Lawnchair
+  'app.lawnchair',
+  'com.actionlauncher.playstore',
+  'com.anddoes.launcher', // Apex
+  'com.gau.go.launcherex',
+];
+/** Launcher display labels, for records without a package name. */
+export const DEFAULT_LAUNCHER_APPS = [
+  'Smart Launcher', 'Pixel Launcher', 'One UI Home', 'MIUI Home',
+  'Nova Launcher', 'Lawnchair', 'Microsoft Launcher', 'Home',
+];
+
+/**
+ * Whether a normalized record is a launcher/home record.
+ * @param {!Object} r Normalized record.
+ * @param {!Object} opts Options (launcherPackages/launcherApps).
+ * @return {boolean}
+ */
+function isLauncherRecord(r, opts) {
+  const packages = opts.launcherPackages || DEFAULT_LAUNCHER_PACKAGES;
+  const pkg = (r.meta && typeof r.meta.package === 'string') ?
+    r.meta.package : r.title;
+  if (pkg && packages.includes(pkg)) return true;
+  const apps = opts.launcherApps || DEFAULT_LAUNCHER_APPS;
+  return Boolean(r.app && apps.includes(r.app));
+}
 
 /**
  * Parses a time given as epoch ms, epoch seconds (small numbers are
@@ -664,8 +722,10 @@ function toBlock(seg) {
  * @param {number} windowEndMs
  * @return {!Object} Coverage summary with classified gaps.
  */
-export function computeCoverage(blocks, records, windowStartMs, windowEndMs) {
-  const normalized = (records || []).map(normalizeRecord).filter(Boolean);
+export function computeCoverage(
+    blocks, records, windowStartMs, windowEndMs, options = {}) {
+  const normalized = (records || []).map(normalizeRecord).filter(Boolean)
+      .map((r) => isLauncherRecord(r, options) ? {...r, kind: 'home'} : r);
   const markers = normalized.filter((r) => GAP_KINDS.has(r.kind));
   const clip = (s, e) => [Math.max(s, windowStartMs),
     Math.min(e, windowEndMs)];
@@ -728,7 +788,14 @@ export function computeCoverage(blocks, records, windowStartMs, windowEndMs) {
 export function makeBlocks(records, options = {}) {
   const opts = {...DEFAULT_OPTIONS, ...options};
   const rules = options.rules || DEFAULT_RULES;
-  const normalized = (records || []).map(normalizeRecord).filter(Boolean);
+  // Provisional (today) records must never stretch into the future:
+  // an ongoing session closed at day end by a collector is capped at
+  // run time, and records starting in the future are dropped.
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : null;
+  const normalized = (records || []).map(normalizeRecord).filter(Boolean)
+      .filter((r) => nowMs === null || r.start_ms < nowMs)
+      .map((r) => nowMs === null ? r :
+        {...r, end_ms: Math.min(r.end_ms, nowMs)});
   // 0. dedupe exact repeats, sort.
   const seen = new Set();
   const deduped = [];
@@ -741,6 +808,14 @@ export function makeBlocks(records, options = {}) {
     }
   }
   deduped.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  // Launcher = base layer: reclassify as 'home' gap markers so they
+  // form no block, gaps read as home (not unknown), and merges
+  // across them obey the distance cap.
+  for (let i = 0; i < deduped.length; i++) {
+    if (isLauncherRecord(deduped[i], opts)) {
+      deduped[i] = {...deduped[i], kind: 'home'};
+    }
+  }
   const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
   const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app);
 
@@ -773,6 +848,6 @@ export function makeBlocks(records, options = {}) {
     (deduped.length ?
       Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
   const coverage = computeCoverage(
-      blocks, deduped, windowStartMs, windowEndMs);
+      blocks, deduped, windowStartMs, windowEndMs, opts);
   return {blocks, coverage};
 }

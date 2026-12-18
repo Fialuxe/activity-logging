@@ -260,13 +260,16 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
     return {record: null, error: 'record.device does not match batch device'};
   }
   const startMs = parseTimeMs(raw.start_ms ?? raw.start);
-  const endMs = parseTimeMs(raw.end_ms ?? raw.end);
-  if (startMs === null || endMs === null) {
+  const rawEndMs = parseTimeMs(raw.end_ms ?? raw.end);
+  if (startMs === null || rawEndMs === null) {
     return {record: null, error: 'start/end must be ISO strings or epoch ms'};
   }
-  if (endMs < startMs) {
+  if (rawEndMs < startMs) {
     return {record: null, error: 'end is before start'};
   }
+  // Provisional records (e.g. today's ongoing phone session closed at
+  // day end by the collector) must never end in the future.
+  const endMs = Math.max(startMs, Math.min(rawEndMs, receivedAtMs));
   for (const field of ['source', 'kind', 'app', 'title', 'domain',
     'project', 'idempotency_key']) {
     if (raw[field] !== undefined && raw[field] !== null &&
@@ -368,7 +371,11 @@ async function readJsonObject(request) {
  * {device, sent_at, records: [...]}. Invalid records are rejected
  * individually (counted, with reasons) so one bad record cannot block
  * an agent's retry queue forever; excluded records are dropped and
- * counted; duplicates are ignored by idempotency_key.
+ * counted; duplicates are ignored by idempotency_key, except that a
+ * re-sent record with a later end extends the stored end (provisional
+ * same-day records, DESIGN.md section 16-2: the phone re-sends today
+ * as it grows, and the ongoing session's end must not freeze at the
+ * first send). The end never shrinks.
  * @param {!Request} request
  * @param {!Object} env
  * @return {!Promise<!Response>}
@@ -412,11 +419,15 @@ async function handleIngest(request, env) {
   let inserted = 0;
   if (accepted.length > 0) {
     const statements = accepted.map((r) => env.DB.prepare(
-        `INSERT OR IGNORE INTO records
+        `INSERT INTO records
            (device, source, kind, start_ms, end_ms, app, title, domain,
             project, input_active, passive, schema_version,
             clock_offset_ms, idempotency_key, meta, received_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(idempotency_key) DO UPDATE SET
+           end_ms = excluded.end_ms,
+           received_at_ms = excluded.received_at_ms
+         WHERE excluded.end_ms > records.end_ms`)
         .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
             r.title, r.domain, r.project, r.input_active, r.passive,
             r.schema_version, r.clock_offset_ms, r.idempotency_key,
@@ -699,10 +710,17 @@ function deviceTypeFor(device) {
 async function computeDay(env, device, date) {
   const {startMs, endMs} = jstDayWindow(date);
   const records = await fetchRecords(env, device, startMs, endMs);
+  const nowMs = Date.now();
   const {blocks, coverage} = makeBlocks(records, {
     deviceType: deviceTypeFor(device),
     windowStartMs: startMs,
-    windowEndMs: endMs,
+    windowEndMs: Math.min(endMs, nowMs),
+    nowMs,
+    // Optional override of the launcher base-layer package list.
+    ...(env.LAUNCHER_PACKAGES ? {
+      launcherPackages: env.LAUNCHER_PACKAGES.split(',')
+          .map((s) => s.trim()).filter(Boolean),
+    } : {}),
   });
   return {blocks, coverage, records};
 }
@@ -759,6 +777,66 @@ async function handleLatestReport(request, env) {
     return errorResponse(401, 'unauthorized');
   }
   return jsonResponse({report: await latestReport(env)});
+}
+
+/**
+ * POST /run — manual trigger of the nightly job (blocking + diff
+ * calendar write), so the pipeline can be verified on demand
+ * instead of waiting for the 03:00 JST cron. Read-token auth.
+ * One day per invocation (Workers free-tier 50-subrequest limit:
+ * two days of calendar inserts in one call exceed it). Without
+ * parameters it runs yesterday (JST); ?date=YYYY-MM-DD runs that
+ * day, e.g. today-so-far. Idempotent: unchanged blocks write
+ * nothing, so re-running converges.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handleRun(request, env, url) {
+  if (!isReadAuthorized(request, env)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const nowMs = Date.now();
+  const dateParam = url.searchParams.get('date');
+  let dates;
+  if (dateParam !== null) {
+    if (!isValidDateString(dateParam)) {
+      return errorResponse(400, 'date must be YYYY-MM-DD');
+    }
+    dates = [dateParam];
+  } else {
+    dates = [jstDateString(nowMs - 24 * 3600_000)];
+  }
+  const runs = [];
+  for (const date of dates) {
+    const report = await runNightly(env, nowMs, {date});
+    const calendars = {};
+    for (const [device, d] of Object.entries(report.devices)) {
+      const cal = d.calendar || {};
+      const key = cal.calendar_id || '(none)';
+      const agg = calendars[key] = calendars[key] || {
+        calendar_id: cal.calendar_id || null,
+        inserted: 0, kept: 0, deleted: 0,
+        remaining_inserts: 0, remaining_deletes: 0, devices: {},
+      };
+      agg.inserted += cal.inserted || 0;
+      agg.kept += cal.kept || 0;
+      agg.deleted += cal.deleted || 0;
+      agg.remaining_inserts += cal.remaining_inserts || 0;
+      agg.remaining_deletes += cal.remaining_deletes || 0;
+      agg.devices[device] = {
+        block_count: d.block_count,
+        inserted: cal.inserted || 0,
+        kept: cal.kept || 0,
+        deleted: cal.deleted || 0,
+        ...(cal.error ? {error: cal.error} : {}),
+        ...(cal.reason ? {reason: cal.reason} : {}),
+      };
+    }
+    runs.push({date, calendars, silent_devices: report.silent_devices});
+  }
+  return jsonResponse({ok: true, runs});
 }
 
 /**
@@ -951,6 +1029,9 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/report/latest') {
         return await handleLatestReport(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/run') {
+        return await handleRun(request, env, url);
       }
       return errorResponse(404, 'not found');
     } catch (e) {

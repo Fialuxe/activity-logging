@@ -333,3 +333,69 @@ test('empty and marker-only input produce no blocks', () => {
       assert.deepEqual(blocks, []);
       assert.equal(coverage.unknown_gap_ms, 0);
     });
+
+test('provisional record ending at day end is capped at run time', () => {
+  // Regression 2026-12-18: ongoing phone session closed at midnight
+  // filled the future in the calendar (17:03-24:00).
+  const nowMs = T0 + 30 * MIN;
+  const {blocks} = makeBlocks(
+      [rec(0, 15 * 60, 'ScreenTime Bridge')],
+      {deviceType: 'phone', nowMs,
+        windowStartMs: T0, windowEndMs: T0 + 15 * 60 * MIN});
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].end_ms, nowMs);
+  assert.ok(blocks.every((b) => b.end_ms <= nowMs));
+});
+
+test('record starting in the future produces no block', () => {
+  const nowMs = T0 + 30 * MIN;
+  const {blocks} = makeBlocks([rec(60, 30, 'Unity')], {nowMs});
+  assert.deepEqual(blocks, []);
+});
+
+test('launcher is base layer: no block, gap is home not unknown', () => {
+  // 2026-12-18 shape: Smart Launcher between apps.
+  const day = [
+    rec(0, 30, 'Discord', {meta: {package: 'com.discord'}}),
+    rec(30, 20, 'Smart Launcher',
+        {title: 'ginlemon.flowerfree',
+          meta: {package: 'ginlemon.flowerfree'}}),
+    rec(50, 30, 'Mercari', {meta: {package: 'com.kouzoh.mercari'}}),
+  ];
+  const {blocks, coverage} = makeBlocks(day, {
+    deviceType: 'phone', windowStartMs: T0, windowEndMs: T0 + 80 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Discord', 'Mercari']);
+  assert.equal(blocks[1].gap_before_kind, 'home');
+  assert.equal(coverage.unknown_gap_ms, 0);
+  assert.ok(coverage.known_gaps.some((g) => g.kind === 'home'));
+});
+
+test('long launcher stretch breaks same-app merge', () => {
+  const day = [
+    rec(0, 30, 'Discord'),
+    rec(30, 60, 'Smart Launcher', {meta: {package: 'ginlemon.flowerfree'}}),
+    rec(90, 30, 'Discord'),
+  ];
+  const {blocks} = makeBlocks(day, {deviceType: 'phone'});
+  assert.equal(blocks.length, 2);
+  assert.ok(blocks.every((b) => b.app === 'Discord'));
+});
+
+test('brief home return still merges same app within cap', () => {
+  const day = [
+    rec(0, 30, 'Discord'),
+    rec(30, 2, 'Smart Launcher', {meta: {package: 'ginlemon.flowerfree'}}),
+    rec(32, 30, 'Discord'),
+  ];
+  const {blocks} = makeBlocks(day, {deviceType: 'phone'});
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].active_ms, 60 * MIN);
+});
+
+test('launcher list is configurable', () => {
+  const day = [rec(0, 30, 'MyHome', {meta: {package: 'com.example.home'}})];
+  assert.equal(makeBlocks(day, {deviceType: 'phone'}).blocks.length, 1);
+  assert.deepEqual(makeBlocks(day, {
+    deviceType: 'phone', launcherPackages: ['com.example.home'],
+  }).blocks, []);
+});

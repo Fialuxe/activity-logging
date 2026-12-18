@@ -83,6 +83,14 @@ The base layer alone gives the shape of the day: which app held
 your time, when you were away, when you slept. That already
 answers "what did I do today?" at the level most days need.
 
+Hierarchy applies inside the base too. A phone launcher is not an
+activity alongside the apps; it is the surface they run on top of,
+the place you return to between them. Launcher time is therefore
+treated as home background: it gets no block of its own, the gap
+reads as home rather than unknown, and a long stay on the home
+screen breaks a stretch instead of gluing two separate sessions
+into one.
+
 The detail layer fills what the base cannot see. A browser is one
 app to the base; the extension knows which domains filled it and
 whether something was playing. An editor is one app; the hooks know
