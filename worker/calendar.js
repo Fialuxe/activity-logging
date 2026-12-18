@@ -52,7 +52,9 @@ function parseJsonObject(raw) {
 /**
  * Reads calendar configuration from env.
  * CALENDAR_IDS is a JSON map from device-group to calendarId, e.g.
- * {"pc": "...@group.calendar.google.com", "smartphone": "..."}.
+ * {"pc": "...@group.calendar.google.com", "smartphone": "...",
+ *  "appropriate": "...", "inappropriate": "..."} (4-calendar
+ * paradigm: スマホ利用 / 適切な利用 / 不適切な利用 / PC).
  * DEVICE_GROUPS optionally maps a device to its group, e.g.
  * {"win-home": "pc", "android": "smartphone"}; a device id present
  * directly in CALENDAR_IDS also works. Without DEVICE_GROUPS,
@@ -88,9 +90,16 @@ export function calendarConfig(env) {
  * @param {string} device
  * @return {?string}
  */
-export function resolveCalendarId(env, device) {
+export function resolveCalendarId(env, device, view = null) {
   const {calendarIds, deviceGroups} = calendarConfig(env);
   if (!calendarIds) return null;
+  // Phone views of the 4-calendar paradigm resolve by view key
+  // (smartphone / appropriate / inappropriate); absent keys skip
+  // that view rather than writing it to the wrong calendar.
+  if (view && view !== 'pc') {
+    return typeof calendarIds[view] === 'string' ?
+        calendarIds[view] : null;
+  }
   if (typeof calendarIds[device] === 'string') return calendarIds[device];
   const group = deviceGroups[device] ||
       (/android|phone|pixel|iphone/i.test(device) ? 'smartphone' : 'pc');
@@ -327,6 +336,7 @@ export function displayTimes(blocks, options = {}) {
 export function eventBodyForBlock(device, date, block) {
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
   if (block.project) lines.push(`プロジェクト: ${block.project}`);
+  if (block.genre) lines.push(`ジャンル: ${block.genre}`);
   const ctx = block.context;
   if (ctx) {
     if (ctx.cwd) lines.push(`作業ディレクトリ: ${ctx.cwd}`);
@@ -387,9 +397,11 @@ export function eventBodyForBlock(device, date, block) {
   // Persona emphasis: decrease is the most visible thing on
   // the calendar (tomato + prefix), increase is basil, generic
   // smartphone use recedes (graphite).
-  const personaColor = {decrease: '11', increase: '10',
+  const personaColor = {inappropriate: '11', decrease: '11',
+    appropriate: '10', increase: '10',
     generic: '8'}[block.persona] || null;
-  const prefix = block.persona === 'decrease' ? '▼ ' : '';
+  const prefix = (block.persona === 'inappropriate' ||
+      block.persona === 'decrease') ? '▼ ' : '';
   return {
     summary: prefix + (detail && detail !== app ?
       `${app}: ${detail}` : app),
@@ -537,7 +549,7 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
     return {enabled: false, reason: config.reason, calendar_id: null,
       ...empty};
   }
-  const calendarId = resolveCalendarId(env, device);
+  const calendarId = resolveCalendarId(env, device, options.view);
   if (!calendarId) {
     return {enabled: false, reason: 'no_calendar_for_device',
       calendar_id: null, ...empty};
@@ -550,7 +562,7 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
 
   const desired = new Map();
   for (const block of displayTimes(blocks,
-      {singleLine: device === 'android'})) {
+      {singleLine: options.singleLine ?? device === 'android'})) {
     desired.set(blockKey(device, date, block),
         eventBodyForBlock(device, date, block));
   }

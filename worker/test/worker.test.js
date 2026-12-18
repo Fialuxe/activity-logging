@@ -570,7 +570,7 @@ test('persona: env fallback, device-token-only auth, PUT overrides ' +
   const blocks = await callJson(env,
       '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
   assert.deepEqual(blocks.json.blocks.map((b) => [b.app, b.persona]),
-      [['Bumble', 'observed'], ['スマホ利用', 'generic']]);
+      [['Bumble', 'observed'], ['Muse', 'generic']]);
 });
 
 test('persona validation: cross-list duplicate, bad shapes rejected; ' +
@@ -598,7 +598,8 @@ test('persona validation: cross-list duplicate, bad shapes rejected; ' +
       '{"enabled":true,"observed":["Slack"]}');
   assert.equal(error, null);
   assert.equal(persona.genericLabel, 'スマホ利用');
-  assert.deepEqual(persona.increase, []);
+  assert.deepEqual(persona.appropriate, []);
+  assert.deepEqual(persona.thresholds, {videoMin: 60, gameMin: 20, genericMin: 120});
 });
 
 test('afternoon focus: observed time from 12:00 JST to now, ' +

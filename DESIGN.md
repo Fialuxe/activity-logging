@@ -590,3 +590,25 @@ thousand point events/day, batched at 500/request. Retention:
 raw event records prune after 180 days in the nightly job
 (RAW_EVENT_RETENTION_DAYS overrides); interval records, blocks
 and reports are kept.
+
+## 4-calendar paradigm (2026-12-19)
+
+Takuma: balance between aimless and purposeful smartphone use,
+without fine detail. At most four calendars: スマホ利用 (long
+generic bars, detail timeline in description), 適切な利用
+(appropriate highlighted), 不適切な利用 (inappropriate marked),
+PC. Each is a separate calendar so visibility toggles per
+purpose. Classification stays simple: per app/genre 3-choice
+適切/観察/減らしたい plus duration threshold only for
+decrease/genre (video >60min, game >20min, aimless generic
+>120min defaults, adjustable in ScreenTime Bridge persona
+editor). Genre is an attribute from Android
+ApplicationInfo.category (meta.genre, app v2.3), used for
+classification/aggregation, never a display category;
+interaction count does not imply purpose (games interact
+constantly), so it is not a classification input. Appropriate
+defaults: calendar/scheduling, messaging <=60min, docs/idea
+inventory, input/learning (productivity genre). Bumble is not
+decrease and Muse is not appropriate-by-list in Takuma's
+preset; lists are the owner's, changeable quickly from the
+phone because they change quickly.

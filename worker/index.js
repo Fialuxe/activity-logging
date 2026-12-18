@@ -55,7 +55,7 @@
  * write.
  */
 
-import {makeBlocks, linkRelatedBlocks} from './blocks.js';
+import {makeBlocks, linkRelatedBlocks, phoneCalendarViews} from './blocks.js';
 import {
   calendarConfig, getAccessToken, syncBlocksToCalendar, blockKey,
   MAX_INSERTS_PER_RUN,
@@ -825,7 +825,7 @@ function deviceTypeFor(device) {
 }
 
 
-const PERSONA_LISTS = ['observed', 'increase', 'decrease'];
+const PERSONA_LISTS = ['observed', 'appropriate', 'decrease'];
 const PERSONA_MAX_PER_LIST = 50;
 const PERSONA_MAX_NAME_CHARS = 80;
 
@@ -856,6 +856,10 @@ export function sanitizePersonaConfig(raw, base = null) {
     return {persona: null, error: 'persona config must be an object'};
   }
   const fallback = base || {};
+  // Legacy alias: increase (増やす) is now appropriate (適切).
+  if (value.appropriate === undefined && value.increase !== undefined) {
+    value = {...value, appropriate: value.increase};
+  }
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
     return {persona: null, error: 'enabled must be a boolean'};
   }
@@ -912,6 +916,25 @@ export function sanitizePersonaConfig(raw, base = null) {
     }
     persona[listName] = cleaned;
   }
+  // Duration thresholds (minutes) only where duration is the
+  // problem: video >60, game >20, aimless generic stretch >120.
+  const rawThresholds = value.thresholds ?? fallback.thresholds ?? {};
+  if (!rawThresholds || typeof rawThresholds !== 'object' ||
+      Array.isArray(rawThresholds)) {
+    return {persona: null, error: 'thresholds must be an object'};
+  }
+  persona.thresholds = {};
+  for (const [key, def] of [['videoMin', 60], ['gameMin', 20],
+      ['genericMin', 120]]) {
+    const v = rawThresholds[key] ?? def;
+    if (!Number.isInteger(v) || v < 1 || v > 1440) {
+      return {persona: null,
+        error: `thresholds.${key} must be an integer in 1..1440`};
+    }
+    persona.thresholds[key] = v;
+  }
+  // Keep the legacy field readable for older app versions.
+  persona.increase = persona.appropriate;
   return {persona, error: null};
 }
 
@@ -995,7 +1018,7 @@ async function computeDay(env, device, date, personaOverride = null) {
           .map((s) => s.trim()).filter(Boolean),
     } : {}),
   });
-  return {blocks, coverage, records};
+  return {blocks, coverage, records, persona};
 }
 
 
@@ -1018,7 +1041,7 @@ export async function afternoonFocus(env, device, persona, nowMs) {
   const date = jstDateString(nowMs);
   const {startMs} = jstDayWindow(date);
   const windowStartMs = startMs + 12 * 3600_000; // 12:00 JST
-  const apps = [...(persona.increase || []), ...(persona.observed || [])];
+  const apps = [...(persona.appropriate || persona.increase || []), ...(persona.observed || [])];
   const focus = {
     date,
     window_start_ms: windowStartMs,
@@ -1032,7 +1055,8 @@ export async function afternoonFocus(env, device, persona, nowMs) {
       env, device, date, {...persona, enabled: true});
   const byApp = new Map();
   for (const block of blocks) {
-    if (block.persona !== 'increase' && block.persona !== 'observed') {
+    if (block.persona !== 'appropriate' &&
+        block.persona !== 'observed') {
       continue;
     }
     const overlapMs = Math.min(block.end_ms, nowMs) -
@@ -1244,6 +1268,7 @@ async function handleRun(request, env, url) {
         inserted: cal.inserted || 0,
         kept: cal.kept || 0,
         deleted: cal.deleted || 0,
+        ...(cal.views ? {views: cal.views} : {}),
         ...(cal.error ? {error: cal.error} : {}),
         ...(cal.reason ? {reason: cal.reason} : {}),
       };
@@ -1359,24 +1384,49 @@ export async function runNightly(env, nowMs, options = {}) {
     let calendar = {enabled: false, reason: config.reason};
     if (config.enabled && accessToken) {
       try {
-        const sync = await syncBlocksToCalendar(
-            env, row.device, date, blocks, {
-              fetchFn: options.fetchFn,
-              accessToken,
-              maxInserts: insertBudget,
-            });
-        insertBudget -= sync.inserted.length;
-        await recordCalendarSync(env, row.device, date, sync);
-        calendar = {
-          enabled: sync.enabled,
-          reason: sync.reason,
-          calendar_id: sync.calendar_id,
-          inserted: sync.inserted.length,
-          kept: sync.kept.length,
-          deleted: sync.deleted.length,
-          remaining_inserts: sync.remaining_inserts,
-          remaining_deletes: sync.remaining_deletes,
-        };
+        // 4-calendar paradigm: phone devices write スマホ利用
+        // (long bars) + 適切な利用 + 不適切な利用 views; PC and
+        // persona-off devices write their single calendar as
+        // before. Views without a configured calendar id are
+        // skipped (reported), never written to a wrong calendar.
+        const persona = computedByDevice[row.device].persona;
+        const views = deviceTypeFor(row.device) === 'phone' &&
+            persona && persona.enabled ?
+          Object.entries(phoneCalendarViews(blocks, persona)) :
+          [[null, blocks]];
+        calendar = {enabled: true, reason: null, views: {},
+          inserted: 0, kept: 0, deleted: 0,
+          remaining_inserts: 0, remaining_deletes: 0};
+        for (const [view, viewBlocks] of views) {
+          const sync = await syncBlocksToCalendar(
+              env, row.device, date, viewBlocks, {
+                fetchFn: options.fetchFn,
+                accessToken,
+                maxInserts: insertBudget,
+                view,
+                singleLine: deviceTypeFor(row.device) === 'phone',
+              });
+          insertBudget -= sync.inserted.length;
+          if (!view) {
+            await recordCalendarSync(env, row.device, date, sync);
+            calendar.calendar_id = sync.calendar_id;
+          }
+          calendar.views[view || 'main'] = {
+            calendar_id: sync.calendar_id,
+            block_count: viewBlocks.length,
+            inserted: sync.inserted.length,
+            kept: sync.kept.length,
+            deleted: sync.deleted.length,
+            remaining_inserts: sync.remaining_inserts,
+            remaining_deletes: sync.remaining_deletes,
+            ...(sync.reason ? {reason: sync.reason} : {}),
+          };
+          calendar.inserted += sync.inserted.length;
+          calendar.kept += sync.kept.length;
+          calendar.deleted += sync.deleted.length;
+          calendar.remaining_inserts += sync.remaining_inserts;
+          calendar.remaining_deletes += sync.remaining_deletes;
+        }
       } catch (e) {
         calendar = {enabled: true, error: e.message};
       }

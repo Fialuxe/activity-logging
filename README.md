@@ -175,37 +175,44 @@ calendars. Publish the OAuth consent screen to production before
 consenting, so the refresh token does not expire after 7 days
 ([`worker/README.md`](worker/README.md) walks through it).
 
-## Persona mode (optional)
+## Persona mode: the 4-calendar paradigm (optional)
 
-By default every app gets its own block. Persona mode is your
-own setting for how the phone day should read: apps you observe
-individually, want to increase, or want to decrease keep their
-own blocks; everything else merges into large generic
-"スマホ利用" (smartphone use) blocks with the detailed timeline
-in the description. Decrease blocks are the most visible thing
-on the calendar (tomato colour, `▼` title prefix); generic use
-recedes (graphite). The system makes no judgement — the lists
-are yours.
+By default every app gets its own block. Persona mode reads the
+phone day as at most four calendars, each toggleable for its own
+purpose: スマホ利用 (smartphone use — long generic bars with the
+detailed timeline in the description), 適切な利用 (appropriate
+use, highlighted), 不適切な利用 (inappropriate use, marked), and
+PC. Classification is simple and yours, not a system judgement:
+per app a 3-choice list — 適切 (appropriate) / 観察する
+(observe) / 減らす (decrease) — plus a duration threshold only
+where duration is the problem (video >60min, game >20min,
+aimless smartphone stretch >120min by default; adjustable).
+Genre is an attribute sent by the phone collector
+(ApplicationInfo.category), never a display category.
+Appropriate by default: calendar/scheduling, messaging within
+an hour, docs/idea inventory, input/learning. Inappropriate:
+decrease-list use past its threshold, long video/game, and
+aimless long stretches with nothing appropriate inside.
 
-Copy `persona.example.json`, edit the lists, and set it as the
-Worker env `PERSONA_CONFIG` (JSON string). The shipped example
-observes Slack and LINE, increases nothing, and decreases one
-game; every other app — Bumble and Muse included — is generic
-use. Remove the env var to return to the default view; records
-are untouched either way, so switching is reversible.
+Create the 適切な利用 / 不適切な利用 calendars and add their ids
+to `CALENDAR_IDS` as `appropriate` / `inappropriate` alongside
+`smartphone` and `pc`; views without an id are skipped, never
+written to a wrong calendar. Copy `persona.example.json`, edit
+the lists, and set it as the Worker env `PERSONA_CONFIG` (JSON
+string). The shipped example observes Slack and LINE, lists
+nothing as appropriate-by-list, and decreases one game; Bumble
+and Muse are generic use. Remove the env var to return to the
+default view; records are untouched either way.
 
-Quick change from the phone: ScreenTime Bridge (v2.2+) has a
-persona editor — pick an installed app, put it in 観察する
-(observe), 増やす (increase), or 減らす (decrease), and save.
+Quick change from the phone: ScreenTime Bridge (v2.3+) has a
+persona editor — pick an installed app, put it in 適切 /
+観察する / 減らす, adjust the three thresholds, and save.
 Saving calls `PUT /persona?device=android` with that device's
 write token and stores the lists in D1 (`persona_configs`),
 effective from the next block computation, no redeploy. The
-stored device lists win over `PERSONA_CONFIG`, which remains
-the fallback for devices that have never saved. `GET /persona`
-returns the lists in force plus today's afternoon focus: the
-increase + observed apps (observed only when increase is
-empty) and their active time from 12:00 JST to now, computed
-server-side from today's blocks and shown in the app.
+stored device lists win over `PERSONA_CONFIG`. `GET /persona`
+also returns today's afternoon focus (appropriate + observed
+apps and their active time from 12:00 JST to now).
 
 ## Where it stands, and what is next
 

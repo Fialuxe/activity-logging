@@ -399,6 +399,19 @@ function mergeContext(dst, src) {
 }
 
 /**
+ * App genre (attribute, not a display category): Android
+ * ApplicationInfo.category sent by the collector as meta.genre
+ * (game/video/audio/social/productivity/...), normalized.
+ * @param {!Object} meta
+ * @return {?string}
+ */
+function genreFromMeta(meta) {
+  const raw = meta && (meta.genre || meta.category);
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  return raw.trim().toLowerCase();
+}
+
+/**
  * Builds a segment (pre-block unit) from one normalized record.
  * @param {!Object} r
  * @return {!Object}
@@ -426,6 +439,7 @@ function segmentFrom(r) {
     // sessions vanished and only plain hook blocks remained).
     passive: r.passive || r.app === 'Claude Code',
     meta: r.meta,
+    genre: genreFromMeta(r.meta),
     context: contextFromMeta(r.meta),
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
@@ -1179,30 +1193,95 @@ function timelineFor(seg) {
 
 
 /**
- * Persona mode (2026-12-18, opt-in): the phone day reads as a
- * few large blocks instead of every app. Apps the owner chose
- * to observe individually (persona.observed), to increase
- * (persona.increase), or to decrease (persona.decrease) keep
- * their own blocks; everything else merges into generic
- * "スマホ利用" (persona.genericLabel) blocks across short gaps,
- * with the chronological detail timeline in the description.
- * Decrease blocks are emphasised (persona tag; calendar.js
- * colours them and prefixes the title) so the thing the owner
- * wants less of is the most visible thing on the calendar.
- * This is the owner's own setting, not a judgement by the
- * system: lists come from PERSONA_CONFIG JSON (Worker env) or
- * options.persona. Disabled unless enabled:true, so default
- * behaviour is unchanged.
+ * Persona / 4-calendar paradigm (2026-12-19, opt-in): the phone
+ * day is written to up to three calendars plus PC — スマホ利用
+ * (long generic bars, detail timeline inside), 適切な利用
+ * (appropriate actions highlighted), 不適切な利用 (inappropriate
+ * use marked), PC (existing). Classification is simple and the
+ * owner's own setting, not a system judgement: per app/genre a
+ * 3-choice list (適切 appropriate / 観察 observed / 減らしたい
+ * decrease; legacy increase = appropriate) plus a duration
+ * threshold only where duration is the problem (video >60min,
+ * game >20min by default, adjustable). Appropriate by default:
+ * calendar/scheduling, messaging within an hour, docs/idea
+ * inventory, input/learning. Inappropriate: decrease-list use
+ * past its genre threshold, long video/game past threshold, and
+ * aimless long スマホ利用 stretches with nothing appropriate
+ * inside. Lists come from PERSONA_CONFIG JSON (Worker env), the
+ * device's stored config, or options.persona. Disabled unless
+ * enabled:true, so default behaviour is unchanged.
+ */
+export const DEFAULT_THRESHOLDS = {videoMin: 60, gameMin: 20,
+  genericMin: 120};
+
+const GENRE_HEURISTICS = [
+  [/youtube|netflix|prime video|twitch|hulu|disney|動画/i, 'video'],
+  [/勉強より|game|ゲーム/i, 'game'],
+  [/slack|line|discord|teams|messenger|whatsapp|telegram|gmail|mail/i,
+    'social'],
+  [/calendar|clock|docs|drive|sheets|slides|notion|keep|メモ/i,
+    'productivity'],
+  [/spotify|music|podcast/i, 'audio'],
+];
+
+/**
+ * Genre of a segment/block: collector-sent attribute first, then
+ * a small app-name heuristic for records from before genre
+ * capture (v2.3). Attribute only; never a display category.
+ * @param {!Object} seg
+ * @return {?string}
+ */
+export function genreFor(seg) {
+  if (seg.genre) return seg.genre;
+  const name = seg.app || '';
+  for (const [pattern, genre] of GENRE_HEURISTICS) {
+    if (pattern.test(name)) return genre;
+  }
+  if ((seg.media_titles || []).length) return 'video';
+  return null;
+}
+
+function personaHit(seg, list) {
+  const names = [seg.app, ...(seg.apps || [])]
+      .filter(Boolean).map((n) => n.toLowerCase());
+  return (list || []).some((entry) =>
+    names.some((n) => n.includes(String(entry).toLowerCase())));
+}
+
+function thresholdsFor(persona) {
+  return {...DEFAULT_THRESHOLDS, ...((persona && persona.thresholds) || {})};
+}
+
+/**
+ * Classifies one phone block: 'appropriate' | 'inappropriate' |
+ * 'observed' | 'generic' (neutral), or null when persona is off.
+ * @param {!Object} seg Segment or block (active_ms or intervals).
+ * @param {?Object} persona
+ * @return {?string}
  */
 export function personaTagFor(seg, persona) {
   if (!persona || !persona.enabled) return null;
-  const names = [seg.app, ...(seg.apps || [])]
-      .filter(Boolean).map((n) => n.toLowerCase());
-  const hit = (list) => (list || []).some((entry) =>
-    names.some((n) => n.includes(String(entry).toLowerCase())));
-  if (hit(persona.decrease)) return 'decrease';
-  if (hit(persona.increase)) return 'increase';
-  if (hit(persona.observed)) return 'observed';
+  const active = seg.active_ms ?? activeMs(seg);
+  const genre = genreFor(seg);
+  const th = thresholdsFor(persona);
+  const appropriateList = persona.appropriate || persona.increase;
+  if (personaHit(seg, appropriateList)) return 'appropriate';
+  const overGenre = (genre === 'video' && active > th.videoMin * 60_000) ||
+      (genre === 'game' && active > th.gameMin * 60_000);
+  if (personaHit(seg, persona.decrease)) {
+    // Duration is the problem for decrease apps with a genre
+    // threshold: a short game is observed, a long one marked.
+    if ((genre === 'video' || genre === 'game') && !overGenre) {
+      return 'observed';
+    }
+    return 'inappropriate';
+  }
+  if (overGenre) return 'inappropriate';
+  if (personaHit(seg, persona.observed)) return 'observed';
+  // Appropriate defaults: scheduling, docs/idea inventory,
+  // input/learning, and messaging of appropriate duration.
+  if (genre === 'productivity') return 'appropriate';
+  if (genre === 'social' && active <= 60 * 60_000) return 'appropriate';
   return 'generic';
 }
 
@@ -1211,33 +1290,103 @@ function applyPersona(blocks, opts) {
   if (!persona || !persona.enabled || opts.deviceType !== 'phone') {
     return blocks;
   }
+  // Blocks stay individual here (coverage, afternoon focus, and
+  // the 適切/不適切 views need them); the long スマホ利用 bars
+  // are built per calendar view in phoneCalendarViews().
+  for (const block of blocks) {
+    block.genre = genreFor(block);
+    block.persona = personaTagFor(block, persona);
+  }
+  return blocks;
+}
+
+/**
+ * The three phone calendar views of the 4-calendar paradigm.
+ * smartphone: every phone block merged into long スマホ利用 bars
+ * across short gaps, constituents as the detail timeline.
+ * appropriate / inappropriate: the classified subsets, kept as
+ * their own highlighted/marked blocks. An aimless long bar
+ * (active >= genericMin with nothing appropriate or already
+ * marked inside) is also marked inappropriate as a whole.
+ * @param {!Array<!Object>} blocks Final blocks (toBlock shape).
+ * @param {?Object} persona
+ * @return {{smartphone: !Array<!Object>, appropriate: !Array<!Object>,
+ *     inappropriate: !Array<!Object>}}
+ */
+export function phoneCalendarViews(blocks, persona) {
+  const sorted = [...blocks].sort((a, b) => a.start_ms - b.start_ms);
+  if (!persona || !persona.enabled) {
+    return {smartphone: sorted, appropriate: [], inappropriate: []};
+  }
   const gapMs = persona.genericGapMs ?? 15 * 60_000;
   const label = persona.genericLabel || 'スマホ利用';
-  const out = [];
-  for (const block of blocks) {
-    const tag = personaTagFor(block, persona);
-    block.persona = tag;
-    if (tag !== 'generic') { out.push(block); continue; }
-    const prev = out[out.length - 1];
-    if (prev && prev.persona === 'generic' &&
-        block.start_ms - prev.end_ms <= gapMs) {
-      // Merge into the generic block; constituents survive as
-      // detour notes so the description timeline stays detailed.
-      prev.detours.push(detourNote(block), ...block.detours);
-      mergeTitles(prev, block);
-      prev.intervals.push(...(block.intervals || []));
+  const th = thresholdsFor(persona);
+  const bars = [];
+  for (const block of sorted) {
+    const prev = bars[bars.length - 1];
+    if (prev && block.start_ms - prev.end_ms <= gapMs) {
       prev.end_ms = Math.max(prev.end_ms, block.end_ms);
-      const apps = new Set([...(prev.apps || []),
-        ...(block.apps || [block.app])].filter(Boolean));
-      prev.apps = [...apps];
+      prev.span_ms = prev.end_ms - prev.start_ms;
+      prev.active_ms += block.active_ms;
+      prev.detours.push(...timelineEntriesOf(block));
+      prev.apps = [...new Set([...prev.apps,
+        ...(block.apps || [block.app])].filter(Boolean))];
+      prev._tags.push(block.persona);
+      prev._appropriateMs += block.persona === 'appropriate' ?
+          block.active_ms : 0;
     } else {
-      block.detours.unshift(detourNote(block));
-      block.apps = block.apps || [block.app];
-      block.app = label;
-      out.push(block);
+      bars.push({
+        ...block,
+        app: label,
+        apps: block.apps || [block.app],
+        persona: 'generic',
+        genre: null,
+        title: null,
+        titles: [],
+        media_titles: [],
+        detours: timelineEntriesOf(block),
+        timeline: [],
+        _tags: [block.persona],
+        _appropriateMs: block.persona === 'appropriate' ?
+            block.active_ms : 0,
+      });
     }
   }
-  return out;
+  const appropriate = sorted.filter((b) => b.persona === 'appropriate');
+  const inappropriate = sorted.filter(
+      (b) => b.persona === 'inappropriate');
+  for (const bar of bars) {
+    bar.timeline = bar.detours
+        .sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0))
+        .slice(0, 60);
+    bar.detours = [];
+    const aimless = bar.active_ms >= th.genericMin * 60_000 &&
+        bar._appropriateMs === 0 &&
+        !bar._tags.includes('inappropriate');
+    delete bar._tags;
+    delete bar._appropriateMs;
+    if (aimless) {
+      inappropriate.push({...bar, persona: 'inappropriate'});
+    }
+  }
+  inappropriate.sort((a, b) => a.start_ms - b.start_ms);
+  return {smartphone: bars, appropriate, inappropriate};
+}
+
+/** Timeline entries representing one block inside a long bar. */
+function timelineEntriesOf(block) {
+  if (block.timeline && block.timeline.length) {
+    return block.timeline.map((e) => ({...e}));
+  }
+  return [{
+    app: block.domain || block.app || '不明',
+    title: (block.media_titles || [])[0] || null,
+    start_ms: block.start_ms,
+    end_ms: block.end_ms,
+    active_ms: block.active_ms,
+    detour: false,
+    detour_candidate: false,
+  }];
 }
 
 /**
@@ -1276,6 +1425,7 @@ function toBlock(seg) {
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
     persona: seg.persona || null,
+    genre: seg.genre || genreFor(seg),
   };
 }
 

@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {makeBlocks, computeCoverage} from '../blocks.js';
+import {makeBlocks, computeCoverage, phoneCalendarViews} from '../blocks.js';
 
 const MIN = 60_000;
 const SEC = 1000;
@@ -839,11 +839,14 @@ test('phone single line: overlapping apps never parallel', () => {
   }
 });
 
-test('persona mode: generic merge, observed/decrease kept', () => {
-  // The owner's current preset: observed Slack/LINE, increase empty,
-  // decrease the game only. Bumble and Muse are generic use.
+test('persona 4-calendar: classification + long bars + views', () => {
+  // Owner preset: observed Slack/LINE, appropriate empty (Muse is
+  // NOT appropriate-by-list), decrease the game only (Bumble is
+  // NOT decrease). Calendar/Docs defaults are appropriate;
+  // game <=20min is observed, >20min inappropriate; video >60min
+  // inappropriate.
   const persona = {enabled: true, observed: ['Slack', 'LINE'],
-    increase: [], decrease: ['勉強より、パパ活。']};
+    appropriate: [], decrease: ['勉強より、パパ活。']};
   const {blocks} = makeBlocks([
     rec(0, 5, 'Google'), rec(6, 5, 'Settings'), rec(12, 5, 'Calendar'),
     rec(20, 10, 'Slack'), rec(32, 10, 'Bumble'), rec(45, 10, 'Muse'),
@@ -851,20 +854,50 @@ test('persona mode: generic merge, observed/decrease kept', () => {
   ], {deviceType: 'phone', persona,
     windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
   assert.deepEqual(blocks.map((b) => [b.app, b.persona]), [
-    ['スマホ利用', 'generic'], ['Slack', 'observed'],
-    ['スマホ利用', 'generic'], ['勉強より、パパ活。', 'decrease'],
-    ['スマホ利用', 'generic'],
+    ['Google', 'generic'], ['Settings', 'generic'],
+    ['Calendar', 'appropriate'], ['Slack', 'observed'],
+    ['Bumble', 'generic'], ['Muse', 'generic'],
+    ['勉強より、パパ活。', 'observed'],
+    ['Files by Google', 'generic'],
   ]);
-  // Detail timeline survives inside the generic block.
-  assert.ok(blocks[0].timeline.length >= 2);
-  // The increase mechanism itself still tags its own blocks.
+  const views = phoneCalendarViews(blocks, persona);
+  // One long スマホ利用 bar (gaps <=15min), timeline inside.
+  assert.equal(views.smartphone.length, 1);
+  assert.equal(views.smartphone[0].app, 'スマホ利用');
+  assert.ok(views.smartphone[0].timeline.length >= 5);
+  assert.deepEqual(views.appropriate.map((b) => b.app), ['Calendar']);
+  assert.deepEqual(views.inappropriate, []);
+  // Long game + long video are marked; short ones are not.
+  const long = makeBlocks([
+    rec(0, 30, '勉強より、パパ活。'), rec(40, 70, 'YouTube'),
+    rec(150, 30, 'YouTube'),
+  ], {deviceType: 'phone', persona,
+    windowStartMs: T0, windowEndMs: T0 + 200 * MIN}).blocks;
+  assert.deepEqual(long.map((b) => b.persona),
+      ['inappropriate', 'inappropriate', 'generic']);
+  // Genre attribute from the collector wins over heuristics.
+  const genred = makeBlocks([
+    rec(0, 30, 'SomeApp', {meta: {genre: 'game'}}),
+  ], {deviceType: 'phone', persona,
+    windowStartMs: T0, windowEndMs: T0 + 60 * MIN}).blocks;
+  assert.equal(genred[0].genre, 'game');
+  assert.equal(genred[0].persona, 'inappropriate');
+  // Aimless long stretch: >120min generic, nothing appropriate.
+  const aimless = makeBlocks(
+      [rec(0, 70, 'Google'), rec(75, 70, 'Settings')],
+      {deviceType: 'phone', persona,
+        windowStartMs: T0, windowEndMs: T0 + 180 * MIN}).blocks;
+  const aimlessViews = phoneCalendarViews(aimless, persona);
+  assert.equal(aimlessViews.inappropriate.length, 1);
+  assert.equal(aimlessViews.inappropriate[0].app, 'スマホ利用');
+  // Legacy increase list still means appropriate.
   const inc = makeBlocks([rec(0, 10, 'Reader')],
       {deviceType: 'phone',
         persona: {enabled: true, observed: [], increase: ['Reader'],
           decrease: []},
         windowStartMs: T0, windowEndMs: T0 + 30 * MIN}).blocks;
   assert.deepEqual(inc.map((b) => [b.app, b.persona]),
-      [['Reader', 'increase']]);
+      [['Reader', 'appropriate']]);
 });
 
 test('persona mode off by default: behaviour unchanged', () => {
