@@ -15,7 +15,8 @@ import {test} from 'node:test';
 
 import {
   AFK_MS, IntervalBuilder, MAX_QUEUE_RECORDS, backoffDelayMs,
-  domainOf, enqueueRecords, matchesExclusion, normalizePatterns,
+  domainOf, enqueueRecords, hostPermissionPattern, matchesExclusion,
+  normalizePatterns,
   parseExclusionText, partitionQueueByDevice, schemeOf,
   shouldFlush, shouldHeartbeat,
   validateOptions,
@@ -440,4 +441,13 @@ test('validateOptions normalizes and reports problems', () => {
     device: 'win-home', token: 'x', endpoint: 'http://localhost:8787',
   });
   assert.deepEqual(localhost.errors, []);
+});
+
+test('hostPermissionPattern requests only the endpoint origin', () => {
+  assert.equal(hostPermissionPattern('https://activity.example.com'),
+      'https://activity.example.com/*');
+  assert.equal(hostPermissionPattern('http://localhost:8787'),
+      'http://localhost/*');
+  assert.equal(hostPermissionPattern('ftp://example.com'), null);
+  assert.equal(hostPermissionPattern('not a url'), null);
 });

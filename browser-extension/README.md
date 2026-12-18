@@ -75,9 +75,10 @@ Developer modeを維持するのが条件です（設計書 §4）。
   プロファイル内にだけ保存されます。書き込み専用で、履歴は読めません。
 - **Endpoint**: 既定は
   `https://activity.example.workers.dev`。
-  manifestのhost permissionはこのoriginだけに絞ってあるので、
-  別のエンドポイントを使う場合は `manifest.json` の
-  `host_permissions` も書き換えて再読み込みが必要です。
+  自分でデプロイしたWorkerのURLを入れてください。Saveを押すと、
+  ブラウザがそのoriginへの送信許可を求めるので「許可」します
+  （許可するのはこのoriginだけです。エンドポイントを変えると、
+  以前のoriginへの許可は取り消されます）。
 - **Exclusion list**: 記録したくないタイトル/ドメインの部分文字列を
   1行に1つ（大文字小文字は区別しません）。一致した区間は
   `app:"excluded"` で時間だけ残ります。
@@ -135,7 +136,9 @@ device idとトークンが未設定の間は記録しません。
 ## 構成とテスト
 
 - `manifest.json` — MV3。権限は `tabs` / `alarms` / `idle` /
-  `storage` と送信先originのhost permissionのみ。content scriptなし。
+  `storage` のみ。送信先originのhost permissionは
+  `optional_host_permissions` として宣言し、オプションページで
+  設定したoriginだけを実行時に要求します。content scriptなし。
 - `src/logic.js` — 純粋ロジック（区間化、除外判定、ドメイン抽出、
   キュー上限、再送間隔、設定検証）。`chrome.*` に触れません。
 - `src/background.js` — service worker。状態はすべて

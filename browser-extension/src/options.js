@@ -14,7 +14,8 @@
  */
 
 import {
-  DEFAULT_ENDPOINT, parseExclusionText, validateOptions,
+  DEFAULT_ENDPOINT, hostPermissionPattern, parseExclusionText,
+  validateOptions,
 } from './logic.js';
 
 const OPTIONS_KEY = 'options';
@@ -105,8 +106,25 @@ async function load() {
 }
 
 /**
+ * Revokes host permissions for endpoints no longer in use, so the
+ * extension only ever holds access to the one configured origin.
+ * @param {string} keepPattern Pattern for the current endpoint.
+ * @return {!Promise<void>}
+ */
+async function revokeOtherOrigins(keepPattern) {
+  const granted = await chrome.permissions.getAll();
+  const stale = (granted.origins || [])
+      .filter((origin) => origin !== keepPattern);
+  if (stale.length > 0) {
+    await chrome.permissions.remove({origins: stale});
+  }
+}
+
+/**
  * Saves the form, then wakes the background worker to sample with
- * the new settings, heartbeat, and drain the queue.
+ * the new settings, heartbeat, and drain the queue. Must be called
+ * directly from the click handler: chrome.permissions.request() is
+ * only allowed during a user gesture, so it runs before any await.
  * @return {!Promise<void>}
  */
 async function save() {
@@ -121,6 +139,15 @@ async function save() {
     showMessage('Not saved: ' + errors.join('; ') + '.', true);
     return;
   }
+  const pattern = hostPermissionPattern(options.endpoint);
+  const granted = await chrome.permissions.request({origins: [pattern]})
+      .catch(() => false);
+  if (!granted) {
+    showMessage('Not saved: permission to send to ' + pattern +
+        ' was not granted.', true);
+    return;
+  }
+  await revokeOtherOrigins(pattern);
   await chrome.storage.local.set({[OPTIONS_KEY]: options});
   el('exclude').value = options.exclude.join('\n');
   showMessage('Saved. Sending heartbeat and queued records…');

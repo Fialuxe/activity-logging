@@ -42,8 +42,8 @@
 
 import {
   ACTIVE_MS, AFK_MS, BATCH_SIZE, IntervalBuilder, backoffDelayMs,
-  enqueueRecords, partitionQueueByDevice, shouldFlush,
-  shouldHeartbeat, validateOptions,
+  enqueueRecords, hostPermissionPattern, partitionQueueByDevice,
+  shouldFlush, shouldHeartbeat, validateOptions,
 } from './logic.js';
 
 const OPTIONS_KEY = 'options';
@@ -318,6 +318,19 @@ async function cycle(args = {}) {
   }
   // Queue is durable before any network attempt.
   await saveRuntime(runtime);
+
+  // The endpoint's host permission is granted from the options page.
+  // Without it fetch would fail with an opaque network error, so say
+  // what to do instead and keep the queue for when it is granted.
+  const pattern = hostPermissionPattern(options.endpoint);
+  if (!(await chrome.permissions.contains({origins: [pattern]}))) {
+    const message = 'no permission to send to ' + pattern +
+        '; open the options page and press Save';
+    runtime.lastSendError = message;
+    runtime.lastHeartbeatError = message;
+    await saveRuntime(runtime);
+    return;
+  }
 
   const nowMs = Date.now();
   if (shouldHeartbeat({

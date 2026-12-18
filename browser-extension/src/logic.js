@@ -278,9 +278,9 @@ export function shouldHeartbeat(args) {
 
 /**
  * Validates and normalizes options-page values. The endpoint must be
- * https (http only for localhost development); note the manifest's
- * host_permissions cover only the default endpoint's origin, so a
- * different endpoint also needs a manifest edit (see README).
+ * https (http only for localhost development). Sending also needs the
+ * endpoint's host permission, which the options page requests at
+ * runtime (see hostPermissionPattern).
  * @param {!Object} raw {device, token, endpoint, exclude,
  *     allowFullUrl} as stored / entered.
  * @return {{options: !Object, errors: !Array<string>}} options is
@@ -321,6 +321,30 @@ export function validateOptions(raw) {
     },
     errors,
   };
+}
+
+/**
+ * Host permission match pattern covering an endpoint, for
+ * chrome.permissions.request/contains. Only the endpoint's origin is
+ * requested, never all sites; the manifest declares the broader
+ * patterns as optional so each user can point the extension at their
+ * own self-hosted Worker. Match patterns ignore ports, so
+ * http://localhost:8787 maps to http://localhost/*.
+ * @param {string} endpoint Normalized endpoint from validateOptions.
+ * @return {?string} Pattern such as 'https://example.com/*', or null
+ *     when the endpoint is not a valid http(s) URL.
+ */
+export function hostPermissionPattern(endpoint) {
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  return parsed.protocol + '//' + parsed.hostname + '/*';
 }
 
 /**

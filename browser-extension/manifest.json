@@ -4,12 +4,14 @@
     "type": "module"
   },
   "description": "Records the focused window's active tab (title and domain) as activity intervals for the activity-logging base. No page contents, no incognito.",
-  "host_permissions": [
-    "https://activity.example.workers.dev/*"
-  ],
   "incognito": "not_allowed",
   "manifest_version": 3,
   "name": "Activity Log (browser)",
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "options_ui": {
     "open_in_tab": true,
     "page": "src/options.html"
