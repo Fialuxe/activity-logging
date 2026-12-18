@@ -63,3 +63,13 @@ CREATE TABLE IF NOT EXISTS daily_reports (
   report TEXT NOT NULL,           -- JSON
   created_at_ms INTEGER NOT NULL
 );
+
+-- Per-device persona config (observed / increase / decrease app lists,
+-- blocks.js persona mode), written by PUT /persona from the phone app
+-- so the lists can change without a redeploy. config is the JSON
+-- config object; absent row = PERSONA_CONFIG env fallback.
+CREATE TABLE IF NOT EXISTS persona_configs (
+  device TEXT PRIMARY KEY,
+  config TEXT NOT NULL,          -- JSON persona config
+  updated_at_ms INTEGER NOT NULL
+);

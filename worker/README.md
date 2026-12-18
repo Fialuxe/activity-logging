@@ -23,6 +23,8 @@ test/               node --test suites (D1 stub = node:sqlite + real schema)
 | `GET /blocks?device&date` | read token | blocks for a JST date (stored, or computed on demand) + coverage |
 | `GET /report/latest` | read token | latest nightly coverage + silent-device report |
 | `GET /status?device=...` | that device's write token | app-facing status: own last ingest/heartbeat, recent coverage days, silent device names, calendar writer state (DESIGN.md §17) |
+| `GET /persona?device=...` | that device's write token | persona lists in force (stored device config, else `PERSONA_CONFIG` env fallback) + today's afternoon focus (increase + observed apps, active ms from 12:00 JST to now, computed from today's blocks) |
+| `PUT /persona?device=...` | that device's write token | replace that device's persona lists (`{enabled, observed, increase, decrease, genericLabel?, genericGapMs?}`); stored in D1 `persona_configs`, wins over env from the next block computation. Names are trimmed/de-duplicated; an app in two lists is a 400 |
 
 Record shape is DESIGN.md section 3 (`start`/`end` ISO strings or
 `start_ms`/`end_ms`; `idempotency_key` recommended — a deterministic

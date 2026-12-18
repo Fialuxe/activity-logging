@@ -445,3 +445,12 @@ test('eventBodyForBlock: annotation in machine section, memo kept', () => {
       body.description.indexOf('---\nメモ'));
   assert.match(body.description, /---\nメモ\n自分のメモ$/);
 });
+
+test('displayTimes singleLine: smartphone spans never overlap', () => {
+  const out = displayTimes(
+      [block(0, 30, 'Slack'), block(5, 30, 'LINE'),
+        block(10, 30, 'Muse')], {singleLine: true});
+  for (let i = 1; i < out.length; i++) {
+    assert.ok(out[i].display_start_ms >= out[i - 1].display_end_ms);
+  }
+});

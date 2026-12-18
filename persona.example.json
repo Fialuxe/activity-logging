@@ -1,1 +1,1 @@
-{"enabled": true, "genericLabel": "スマホ利用", "genericGapMs": 900000, "observed": ["Slack", "LINE"], "increase": ["Muse"], "decrease": ["Bumble", "勉強より、パパ活。"]}
+{"enabled": true, "genericLabel": "スマホ利用", "genericGapMs": 900000, "observed": ["Slack", "LINE"], "increase": [], "decrease": ["勉強より、パパ活。"]}

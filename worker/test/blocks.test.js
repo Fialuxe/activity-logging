@@ -840,21 +840,31 @@ test('phone single line: overlapping apps never parallel', () => {
 });
 
 test('persona mode: generic merge, observed/decrease kept', () => {
+  // The owner's current preset: observed Slack/LINE, increase empty,
+  // decrease the game only. Bumble and Muse are generic use.
   const persona = {enabled: true, observed: ['Slack', 'LINE'],
-    increase: ['Muse'], decrease: ['Bumble']};
+    increase: [], decrease: ['勉強より、パパ活。']};
   const {blocks} = makeBlocks([
     rec(0, 5, 'Google'), rec(6, 5, 'Settings'), rec(12, 5, 'Calendar'),
     rec(20, 10, 'Slack'), rec(32, 10, 'Bumble'), rec(45, 10, 'Muse'),
-    rec(60, 5, 'Files by Google'),
+    rec(57, 10, '勉強より、パパ活。'), rec(70, 5, 'Files by Google'),
   ], {deviceType: 'phone', persona,
     windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
   assert.deepEqual(blocks.map((b) => [b.app, b.persona]), [
     ['スマホ利用', 'generic'], ['Slack', 'observed'],
-    ['Bumble', 'decrease'], ['Muse', 'increase'],
+    ['スマホ利用', 'generic'], ['勉強より、パパ活。', 'decrease'],
     ['スマホ利用', 'generic'],
   ]);
   // Detail timeline survives inside the generic block.
   assert.ok(blocks[0].timeline.length >= 2);
+  // The increase mechanism itself still tags its own blocks.
+  const inc = makeBlocks([rec(0, 10, 'Reader')],
+      {deviceType: 'phone',
+        persona: {enabled: true, observed: [], increase: ['Reader'],
+          decrease: []},
+        windowStartMs: T0, windowEndMs: T0 + 30 * MIN}).blocks;
+  assert.deepEqual(inc.map((b) => [b.app, b.persona]),
+      [['Reader', 'increase']]);
 });
 
 test('persona mode off by default: behaviour unchanged', () => {

@@ -18,6 +18,12 @@
  *   GET  /records         read token (?device&from&to&limit)
  *   GET  /blocks          read token (?device&date)
  *   GET  /report/latest   read token
+ *   GET  /persona         device write token (?device=...); that
+ *                         device's persona lists (observed / increase /
+ *                         decrease) plus today's afternoon focus total
+ *   PUT  /persona         device write token (?device=...); replaces
+ *                         that device's persona lists (quick change
+ *                         from the phone app, no redeploy)
  *   GET  /status          device write token (?device=...); own
  *                         device's last ingest/heartbeat, recent
  *                         coverage, silent-device names, and calendar
@@ -818,36 +824,319 @@ function deviceTypeFor(device) {
   return /android|phone|pixel|iphone/i.test(device) ? 'phone' : 'pc';
 }
 
+
+const PERSONA_LISTS = ['observed', 'increase', 'decrease'];
+const PERSONA_MAX_PER_LIST = 50;
+const PERSONA_MAX_NAME_CHARS = 80;
+
+/**
+ * Validates and normalizes a persona config (the owner's own lists
+ * of apps to observe individually, increase, or decrease; see
+ * blocks.js persona mode). Names are trimmed, de-duplicated
+ * case-insensitively within a list, and must not appear in two
+ * lists at once — the editor moves an app between lists, so a
+ * duplicate across lists is a client bug, rejected rather than
+ * silently resolved by tag priority.
+ * @param {*} raw Candidate config (object, or JSON string from env).
+ * @param {!Object=} base Fallback for fields the candidate omits
+ *     (genericLabel / genericGapMs / enabled), so a quick change of
+ *     the lists alone keeps the rest of the current setting.
+ * @return {{persona: ?Object, error: ?string}}
+ */
+export function sanitizePersonaConfig(raw, base = null) {
+  let value = raw;
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {persona: null, error: 'persona config is not valid JSON'};
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {persona: null, error: 'persona config must be an object'};
+  }
+  const fallback = base || {};
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+    return {persona: null, error: 'enabled must be a boolean'};
+  }
+  const genericLabel = value.genericLabel ?? fallback.genericLabel ??
+      'スマホ利用';
+  if (typeof genericLabel !== 'string' || !genericLabel.trim() ||
+      genericLabel.trim().length > 40 ||
+      /[\u0000-\u001f\u007f]/.test(genericLabel)) {
+    return {persona: null, error: 'genericLabel must be 1-40 chars'};
+  }
+  const genericGapMs = value.genericGapMs ?? fallback.genericGapMs ??
+      15 * 60_000;
+  if (!Number.isInteger(genericGapMs) || genericGapMs < 0 ||
+      genericGapMs > 3600_000) {
+    return {persona: null,
+      error: 'genericGapMs must be an integer in 0..3600000'};
+  }
+  const persona = {
+    enabled: value.enabled ?? fallback.enabled ?? true,
+    genericLabel: genericLabel.trim(),
+    genericGapMs,
+  };
+  const seen = new Map(); // lowercased name -> list name
+  for (const listName of PERSONA_LISTS) {
+    const list = value[listName] ?? fallback[listName] ?? [];
+    if (!Array.isArray(list)) {
+      return {persona: null, error: listName + ' must be an array'};
+    }
+    if (list.length > PERSONA_MAX_PER_LIST) {
+      return {persona: null, error: listName + ' has too many apps ' +
+          `(max ${PERSONA_MAX_PER_LIST})`};
+    }
+    const cleaned = [];
+    for (const entry of list) {
+      if (typeof entry !== 'string') {
+        return {persona: null,
+          error: listName + ' entries must be strings'};
+      }
+      const name = entry.trim();
+      if (!name || name.length > PERSONA_MAX_NAME_CHARS ||
+          /[\u0000-\u001f\u007f]/.test(name)) {
+        return {persona: null, error: listName + ' entries must be ' +
+            `1-${PERSONA_MAX_NAME_CHARS} chars without control chars`};
+      }
+      const key = name.toLowerCase();
+      if (seen.has(key) && seen.get(key) !== listName) {
+        return {persona: null, error: `"${name}" is in both ` +
+            `${seen.get(key)} and ${listName}; keep it in one list`};
+      }
+      if (!seen.has(key)) {
+        seen.set(key, listName);
+        cleaned.push(name);
+      }
+    }
+    persona[listName] = cleaned;
+  }
+  return {persona, error: null};
+}
+
+/**
+ * Persona config from the PERSONA_CONFIG env var, or null when unset
+ * or invalid (persona mode then stays off, as before).
+ * @param {!Object} env
+ * @return {?Object}
+ */
+function envPersona(env) {
+  if (!env.PERSONA_CONFIG) return null;
+  return sanitizePersonaConfig(env.PERSONA_CONFIG).persona;
+}
+
+/**
+ * The persona config in force for one device: the device's own
+ * stored config (PUT /persona, the phone quick-change) when present,
+ * otherwise the PERSONA_CONFIG env fallback. A missing table (schema
+ * not yet applied) or a corrupt stored row falls back to env rather
+ * than breaking block computation for every device.
+ * @param {!Object} env
+ * @param {string} device
+ * @return {!Promise<{persona: ?Object, source: string,
+ *     updated_at_ms: ?number}>}
+ */
+async function effectivePersona(env, device) {
+  try {
+    const row = await env.DB.prepare(
+        'SELECT config, updated_at_ms FROM persona_configs ' +
+        'WHERE device = ?').bind(device).first();
+    if (row) {
+      const {persona} = sanitizePersonaConfig(row.config);
+      if (persona) {
+        return {persona, source: 'device',
+          updated_at_ms: row.updated_at_ms};
+      }
+    }
+  } catch {
+    // Table absent or unreadable: env fallback below.
+  }
+  const fromEnv = envPersona(env);
+  return {persona: fromEnv, source: fromEnv ? 'env' : 'default',
+    updated_at_ms: null};
+}
+
+/**
+ * Persona config shown to the editor when nothing is configured:
+ * mode off, empty lists. Saving from the app turns it on.
+ * @return {!Object}
+ */
+function defaultPersona() {
+  return sanitizePersonaConfig({enabled: false}).persona;
+}
+
 /**
  * Computes blocks + coverage for one device-day from raw records.
  * @param {!Object} env
  * @param {string} device
  * @param {string} date
+ * @param {?Object=} personaOverride Persona config to use instead of
+ *     the device's effective one (afternoon focus forces enabled).
  * @return {!Promise<{blocks: !Array<!Object>, coverage: !Object,
  *     records: !Array<!Object>}>}
  */
-async function computeDay(env, device, date) {
+async function computeDay(env, device, date, personaOverride = null) {
   const {startMs, endMs} = jstDayWindow(date);
   const records = await fetchRecords(env, device, startMs, endMs);
   const nowMs = Date.now();
+  // Persona mode (opt-in): the device's stored lists win over the
+  // PERSONA_CONFIG env fallback (see effectivePersona).
+  const persona = personaOverride ||
+      (await effectivePersona(env, device)).persona;
   const {blocks, coverage} = makeBlocks(records, {
     deviceType: deviceTypeFor(device),
     windowStartMs: startMs,
     windowEndMs: Math.min(endMs, nowMs),
     nowMs,
-    // Optional override of the launcher base-layer package list.
-    // Persona mode (opt-in): JSON config, see README.
-    ...(env.PERSONA_CONFIG ? {
-      persona: (() => { try {
-        return JSON.parse(env.PERSONA_CONFIG);
-      } catch { return null; } })(),
-    } : {}),
+    ...(persona ? {persona} : {}),
     ...(env.LAUNCHER_PACKAGES ? {
       launcherPackages: env.LAUNCHER_PACKAGES.split(',')
           .map((s) => s.trim()).filter(Boolean),
     } : {}),
   });
   return {blocks, coverage, records};
+}
+
+
+/**
+ * Today's afternoon focus for one device: the focus apps are the
+ * persona increase + observed lists (with an empty increase list,
+ * just the observed apps), and the total is their active time from
+ * 12:00 JST today until now, computed server-side from today's
+ * blocks so the app only displays it. A block straddling noon
+ * contributes its active time in proportion to the part after noon.
+ * Persona is forced enabled for this computation, so the focus total
+ * stays meaningful even while persona mode itself is off.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {!Object} persona Effective persona config.
+ * @param {number} nowMs
+ * @return {!Promise<!Object>}
+ */
+export async function afternoonFocus(env, device, persona, nowMs) {
+  const date = jstDateString(nowMs);
+  const {startMs} = jstDayWindow(date);
+  const windowStartMs = startMs + 12 * 3600_000; // 12:00 JST
+  const apps = [...(persona.increase || []), ...(persona.observed || [])];
+  const focus = {
+    date,
+    window_start_ms: windowStartMs,
+    window_end_ms: nowMs,
+    apps,
+    total_ms: 0,
+    by_app: [],
+  };
+  if (apps.length === 0 || nowMs <= windowStartMs) return focus;
+  const {blocks} = await computeDay(
+      env, device, date, {...persona, enabled: true});
+  const byApp = new Map();
+  for (const block of blocks) {
+    if (block.persona !== 'increase' && block.persona !== 'observed') {
+      continue;
+    }
+    const overlapMs = Math.min(block.end_ms, nowMs) -
+        Math.max(block.start_ms, windowStartMs);
+    if (overlapMs <= 0) continue;
+    const spanMs = block.end_ms - block.start_ms;
+    const activeMs = spanMs > 0 ?
+        Math.round((block.active_ms || 0) * overlapMs / spanMs) :
+        (block.active_ms || 0);
+    if (activeMs <= 0) continue;
+    focus.total_ms += activeMs;
+    byApp.set(block.app, (byApp.get(block.app) || 0) + activeMs);
+  }
+  focus.by_app = [...byApp.entries()]
+      .map(([app, ms]) => ({app, ms}))
+      .sort((a, b) => b.ms - a.ms);
+  return focus;
+}
+
+/**
+ * Persona response shared by GET and PUT /persona: the config in
+ * force, where it came from, and today's afternoon focus.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {!Object} effective Result of effectivePersona, or the
+ *     just-saved config in the same shape.
+ * @return {!Promise<!Response>}
+ */
+async function personaResponse(env, device, effective) {
+  const persona = effective.persona || defaultPersona();
+  return jsonResponse({
+    device,
+    persona,
+    source: effective.source,
+    updated_at_ms: effective.updated_at_ms,
+    afternoon_focus: await afternoonFocus(
+        env, device, persona, Date.now()),
+  });
+}
+
+/**
+ * GET /persona?device=... (that device's write token only): the
+ * persona lists in force for the device — its own stored config, or
+ * the PERSONA_CONFIG env fallback — plus today's afternoon focus.
+ * The read token and other devices' tokens are rejected, so the app
+ * can only ever see and change its own lists.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handleGetPersona(request, env, url) {
+  const device = url.searchParams.get('device');
+  if (!device) return errorResponse(400, 'device is required');
+  if (!isDeviceAuthorized(request, env, device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  return personaResponse(env, device, await effectivePersona(env, device));
+}
+
+/**
+ * PUT /persona?device=... (that device's write token only): replaces
+ * the device's persona lists, effective from the next block
+ * computation — the phone quick-change, no redeploy or env edit.
+ * Body is the config object ({enabled, observed, increase, decrease,
+ * genericLabel?, genericGapMs?}) or {persona: {...}}; omitted fields
+ * keep their current effective values. The table is created if
+ * absent so a deployment that has not applied the migration yet
+ * still accepts the first save.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handlePutPersona(request, env, url) {
+  const device = url.searchParams.get('device');
+  if (!device) return errorResponse(400, 'device is required');
+  if (!isDeviceAuthorized(request, env, device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const body = await readJsonObject(request);
+  if (!body) return errorResponse(400, 'body must be a JSON object');
+  const candidate = (body.persona && typeof body.persona === 'object') ?
+      body.persona : body;
+  const current = await effectivePersona(env, device);
+  const {persona, error} = sanitizePersonaConfig(
+      candidate, current.persona || defaultPersona());
+  if (error) return errorResponse(400, error);
+  const nowMs = Date.now();
+  await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS persona_configs (
+         device TEXT PRIMARY KEY,
+         config TEXT NOT NULL,
+         updated_at_ms INTEGER NOT NULL
+       )`).run();
+  await env.DB.prepare(
+      `INSERT INTO persona_configs (device, config, updated_at_ms)
+       VALUES (?, ?, ?)
+       ON CONFLICT(device) DO UPDATE SET
+         config = excluded.config,
+         updated_at_ms = excluded.updated_at_ms`)
+      .bind(device, JSON.stringify(persona), nowMs).run();
+  return personaResponse(env, device,
+      {persona, source: 'device', updated_at_ms: nowMs});
 }
 
 /**
@@ -1163,6 +1452,12 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/blocks') {
         return await handleGetBlocks(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname === '/persona') {
+        return await handleGetPersona(request, env, url);
+      }
+      if (request.method === 'PUT' && url.pathname === '/persona') {
+        return await handlePutPersona(request, env, url);
       }
       if (request.method === 'GET' && url.pathname === '/status') {
         return await handleStatus(request, env, url);

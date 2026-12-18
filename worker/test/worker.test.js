@@ -12,7 +12,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import worker, {runNightly} from '../index.js';
+import worker, {afternoonFocus, runNightly,
+  sanitizePersonaConfig} from '../index.js';
 import {makeD1Stub} from './d1-stub.js';
 
 const MIN = 60_000;
@@ -510,4 +511,127 @@ test('muse-annotation ingest: defaults, date+range idempotency, ' +
   assert.equal(json.records[0].kind, 'annotation');
   assert.equal(json.records[0].app, 'Muse');
   assert.equal(json.records[0].title, '直した要約');
+});
+
+test('persona: env fallback, device-token-only auth, PUT overrides ' +
+    'env for blocking', async () => {
+  const env = makeEnv({PERSONA_CONFIG: JSON.stringify({
+    enabled: true, observed: ['Slack', 'LINE'], increase: [],
+    decrease: ['勉強より、パパ活。'],
+  })});
+  // GET falls back to env before any device save.
+  const before = await callJson(env, '/persona?device=android',
+      {token: ANDROID_TOKEN});
+  assert.equal(before.status, 200, JSON.stringify(before.json));
+  assert.equal(before.json.source, 'env');
+  assert.deepEqual(before.json.persona.observed, ['Slack', 'LINE']);
+  assert.deepEqual(before.json.persona.increase, []);
+  assert.deepEqual(before.json.persona.decrease, ['勉強より、パパ活。']);
+  // Afternoon focus = increase + observed (observed only here).
+  assert.deepEqual(before.json.afternoon_focus.apps, ['Slack', 'LINE']);
+  // Read token, another device's token, no token: all rejected.
+  for (const token of [READ_TOKEN, WIN_TOKEN, undefined]) {
+    assert.equal((await callJson(env, '/persona?device=android',
+        {token})).status, 401);
+    assert.equal((await callJson(env, '/persona?device=android', {
+      method: 'PUT', token, body: {observed: ['Slack']},
+    })).status, 401);
+  }
+  assert.equal((await callJson(env, '/persona',
+      {token: ANDROID_TOKEN})).status, 400);
+  // Quick change: Bumble becomes observed, game stays decrease.
+  const put = await callJson(env, '/persona?device=android', {
+    method: 'PUT', token: ANDROID_TOKEN,
+    body: {enabled: true, observed: ['Slack', 'LINE', 'Bumble'],
+      increase: [], decrease: ['勉強より、パパ活。']},
+  });
+  assert.equal(put.status, 200, JSON.stringify(put.json));
+  assert.equal(put.json.source, 'device');
+  assert.ok(put.json.updated_at_ms > 0);
+  const after = await callJson(env, '/persona?device=android',
+      {token: ANDROID_TOKEN});
+  assert.equal(after.json.source, 'device');
+  assert.deepEqual(after.json.persona.observed,
+      ['Slack', 'LINE', 'Bumble']);
+  // Blocking uses the stored lists, not env: Bumble is observed now.
+  const base = Date.parse('2026-12-17T09:00:00+09:00');
+  const phoneRec = (startMin, app) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start: new Date(base + startMin * MIN).toISOString(),
+    end: new Date(base + (startMin + 10) * MIN).toISOString(),
+    app, idempotency_key: `android:${startMin}:${app}`,
+  });
+  const ing = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android',
+      records: [phoneRec(0, 'Bumble'), phoneRec(20, 'Muse')]},
+  });
+  assert.equal(ing.status, 200, JSON.stringify(ing.json));
+  const blocks = await callJson(env,
+      '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
+  assert.deepEqual(blocks.json.blocks.map((b) => [b.app, b.persona]),
+      [['Bumble', 'observed'], ['スマホ利用', 'generic']]);
+});
+
+test('persona validation: cross-list duplicate, bad shapes rejected; ' +
+    'names trimmed and de-duplicated', async () => {
+  const env = makeEnv();
+  const put = (body) => callJson(env, '/persona?device=android',
+      {method: 'PUT', token: ANDROID_TOKEN, body});
+  assert.equal((await put({observed: ['Slack'],
+    decrease: ['slack']})).status, 400);
+  assert.equal((await put({observed: 'Slack'})).status, 400);
+  assert.equal((await put({observed: [42]})).status, 400);
+  assert.equal((await put({observed: ['  ']})).status, 400);
+  assert.equal((await put({enabled: 'yes'})).status, 400);
+  assert.equal((await put({genericGapMs: -1})).status, 400);
+  assert.equal((await put(
+      {observed: Array.from({length: 51}, (_, i) => 'App' + i)}))
+      .status, 400);
+  const ok = await put({enabled: true,
+    observed: [' Slack ', 'Slack', 'LINE'], increase: [],
+    decrease: ['勉強より、パパ活。']});
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.deepEqual(ok.json.persona.observed, ['Slack', 'LINE']);
+  // Sanitizer alone: env JSON string in, normalized config out.
+  const {persona, error} = sanitizePersonaConfig(
+      '{"enabled":true,"observed":["Slack"]}');
+  assert.equal(error, null);
+  assert.equal(persona.genericLabel, 'スマホ利用');
+  assert.deepEqual(persona.increase, []);
+});
+
+test('afternoon focus: observed time from 12:00 JST to now, ' +
+    'server-computed from blocks', async () => {
+  const env = makeEnv();
+  const at = (hhmm) => Date.parse(`2026-12-17T${hhmm}:00+09:00`);
+  const phoneRec = (start, end, app) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start: new Date(at(start)).toISOString(),
+    end: new Date(at(end)).toISOString(),
+    app, idempotency_key: `android:${start}:${app}`,
+  });
+  const ing = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android', records: [
+      phoneRec('11:00', '11:30', 'Slack'), // morning: excluded
+      phoneRec('12:30', '13:00', 'Slack'), // 30 min of focus
+      phoneRec('13:10', '13:25', 'LINE'), // 15 min of focus
+      phoneRec('13:30', '14:00', 'Muse'), // generic: excluded
+    ]},
+  });
+  assert.equal(ing.status, 200, JSON.stringify(ing.json));
+  const persona = {enabled: true, observed: ['Slack', 'LINE'],
+    increase: [], decrease: ['勉強より、パパ活。']};
+  const focus = await afternoonFocus(
+      env, 'android', persona, at('15:00'));
+  assert.equal(focus.date, '2026-12-17');
+  assert.deepEqual(focus.apps, ['Slack', 'LINE']);
+  assert.equal(focus.total_ms, 45 * MIN);
+  assert.deepEqual(focus.by_app,
+      [{app: 'Slack', ms: 30 * MIN}, {app: 'LINE', ms: 15 * MIN}]);
+  // Before noon the window is empty, not negative.
+  const morning = await afternoonFocus(
+      env, 'android', persona, at('09:00'));
+  assert.equal(morning.total_ms, 0);
 });

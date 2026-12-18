@@ -188,9 +188,24 @@ recedes (graphite). The system makes no judgement — the lists
 are yours.
 
 Copy `persona.example.json`, edit the lists, and set it as the
-Worker env `PERSONA_CONFIG` (JSON string). Remove the env var
-to return to the default view; records are untouched either
-way, so switching is reversible.
+Worker env `PERSONA_CONFIG` (JSON string). The shipped example
+observes Slack and LINE, increases nothing, and decreases one
+game; every other app — Bumble and Muse included — is generic
+use. Remove the env var to return to the default view; records
+are untouched either way, so switching is reversible.
+
+Quick change from the phone: ScreenTime Bridge (v2.2+) has a
+persona editor — pick an installed app, put it in 観察する
+(observe), 増やす (increase), or 減らす (decrease), and save.
+Saving calls `PUT /persona?device=android` with that device's
+write token and stores the lists in D1 (`persona_configs`),
+effective from the next block computation, no redeploy. The
+stored device lists win over `PERSONA_CONFIG`, which remains
+the fallback for devices that have never saved. `GET /persona`
+returns the lists in force plus today's afternoon focus: the
+increase + observed apps (observed only when increase is
+empty) and their active time from 12:00 JST to now, computed
+server-side from today's blocks and shown in the app.
 
 ## Where it stands, and what is next
 
