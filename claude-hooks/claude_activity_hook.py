@@ -13,9 +13,13 @@ sending means a killed hook (SessionEnd hooks share a 1.5-second budget)
 or a failed POST never loses the record: the next hook call flushes it,
 and the server deduplicates by idempotency_key.
 
-Privacy (DESIGN.md section 9): prompt and response text are never read
-into a record. Only the event name, session id, project directory name,
-and timestamps are recorded.
+Privacy (DESIGN.md section 9): only the first non-empty line of a
+prompt, truncated to 60 characters, is recorded as the record title
+(the calendar label "Claude Code: <title>"). The full prompt and the
+response text are never recorded. Set "capture_prompt_head": false in
+the config to record no prompt text at all, and "exclude_patterns"
+(a list of substrings, case-insensitive) to suppress heads containing
+any of them.
 
 Failure policy: this script must never break or visibly slow Claude
 Code. Every error is swallowed, nothing is printed in hook mode, and the
@@ -28,6 +32,8 @@ Config (JSON), searched in this order:
 Fields: device (required), token (required), endpoint (your Worker's
 /ingest URL; the built-in default is only a placeholder, so set it),
 timeout_seconds (optional),
+capture_prompt_head (optional bool, default true),
+exclude_patterns (optional list of substrings suppressing the head),
 sync (optional bool; when true, flush inline instead of detaching --
 used by tests and manual verification).
 
@@ -117,6 +123,12 @@ def load_config() -> dict[str, Any] | None:
             "endpoint": endpoint,
             "timeout_seconds": float(timeout),
             "sync": bool(config.get("sync")),
+            "capture_prompt_head":
+                config.get("capture_prompt_head") is not False,
+            "exclude_patterns": [
+                pattern for pattern in
+                (config.get("exclude_patterns") or [])
+                if isinstance(pattern, str) and pattern],
         }
     return None
 
@@ -134,6 +146,43 @@ def project_name(cwd: Any) -> str | None:
         return None
     parts = [p for p in cwd.replace("\\", "/").split("/") if p]
     return parts[-1] if parts else None
+
+
+PROMPT_HEAD_MAX_CHARS = 60
+
+
+def prompt_head(text: Any, config: dict[str, Any]) -> str | None:
+    """Returns the record title for a prompt, or None.
+
+    The title is the first non-empty line, stripped and truncated to
+    60 characters. Returns None when capture is disabled, the text is
+    not a usable string, the head looks like injected markup (a line
+    starting with "<", e.g. system reminders in transcripts), or an
+    exclude pattern matches (case-insensitive substring).
+
+    Args:
+        text: Prompt text (hook payload or transcript content).
+        config: Validated config from load_config().
+
+    Returns:
+        The head line, or None to record no title.
+    """
+    if not config.get("capture_prompt_head", True):
+        return None
+    if not isinstance(text, str):
+        return None
+    head = None
+    for line in text.splitlines():
+        if line.strip():
+            head = line.strip()
+            break
+    if not head or head.startswith("<"):
+        return None
+    lowered = head.lower()
+    for pattern in config.get("exclude_patterns") or []:
+        if pattern.lower() in lowered:
+            return None
+    return head[:PROMPT_HEAD_MAX_CHARS]
 
 
 def isoformat(moment: datetime.datetime) -> str:
@@ -164,6 +213,7 @@ def make_record(
     input_active: bool,
     meta: dict[str, Any],
     idempotency_key: str,
+    title: str | None = None,
 ) -> dict[str, Any]:
     """Builds one record in the common ingest schema (DESIGN.md section 3)."""
     record: dict[str, Any] = {
@@ -181,6 +231,8 @@ def make_record(
     }
     if project:
         record["project"] = project
+    if title:
+        record["title"] = title
     return record
 
 
@@ -296,11 +348,13 @@ def build_record_for_event(
     now_iso = isoformat(now)
 
     if event == "UserPromptSubmit":
+        title = prompt_head(payload.get("prompt"), config)
         with file_lock(state_path.with_suffix(".lock")):
             state = read_state(state_path)
             state[session_id] = {
                 "prompt_start": now_iso,
                 "project": project,
+                "title": title,
                 "updated_ts": now.timestamp(),
             }
             write_state(state_path, state, now.timestamp())
@@ -309,10 +363,12 @@ def build_record_for_event(
             passive=False, input_active=True, meta=meta,
             idempotency_key="%s:claude-hook:%s:UserPromptSubmit:%s"
             % (device, session_id, now_iso),
+            title=title,
         )
 
     if event == "Stop":
         prompt_start = None
+        title = None
         with file_lock(state_path.with_suffix(".lock")):
             state = read_state(state_path)
             entry = state.pop(session_id, None)
@@ -321,12 +377,15 @@ def build_record_for_event(
                 prompt_start = parse_iso(entry.get("prompt_start"))
                 if not project:
                     project = entry.get("project")
+                if isinstance(entry.get("title"), str):
+                    title = entry["title"]
         if prompt_start is not None and prompt_start <= now:
             return make_record(
                 device, "session", prompt_start, now, project,
                 passive=True, input_active=False, meta=meta,
                 idempotency_key="%s:claude-hook:%s:Stop:%s"
                 % (device, session_id, isoformat(prompt_start)),
+                title=title,
             )
         return make_record(
             device, "session", now, now, project,

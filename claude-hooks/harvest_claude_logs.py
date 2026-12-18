@@ -22,14 +22,19 @@ hooks were installed (or while they were broken); where hooks ran, the
 hook records are the finer-grained truth and harvest spans overlap
 them by design.
 
-Privacy: only timestamp, cwd, sessionId, and entry type are read.
-Message content is never copied into a record.
+Privacy: timestamp, cwd, sessionId, entry type, and the first
+non-empty line of each user prompt (truncated to 60 characters, the
+record title) are read. Full prompt and response content are never
+copied into a record. The config's capture_prompt_head /
+exclude_patterns settings apply exactly as in the hook, so re-running
+the harvest backfills titles onto records sent before title capture
+existed (the Worker fills a null title on re-ingest).
 
 history.jsonl (~/.claude/history.jsonl) is not harvested by default:
 its prompt timestamps duplicate what hooks/transcripts already give,
-and each line carries the prompt text (which this tool must not
-record). Pass --include-history to additionally emit prompt point
-events from it (timestamps and project only), e.g. for sessions whose
+and each line carries the prompt text. Pass --include-history to
+additionally emit prompt point events from it (timestamp, project,
+and prompt head only), e.g. for sessions whose
 transcripts were already deleted by cleanupPeriodDays.
 
 Idempotency keys include both segment start and end, so re-running
@@ -77,6 +82,30 @@ def parse_entry_timestamp(value: Any) -> datetime.datetime | None:
     return parsed.astimezone() if parsed is not None else None
 
 
+def user_prompt_text(entry: dict[str, Any]) -> str | None:
+    """Returns the text of a transcript user entry, or None.
+
+    Handles both content shapes: a plain string, and a list of blocks
+    (only {"type": "text"} blocks count; tool_result blocks are not
+    prompts). Meta entries are not prompts either.
+    """
+    if entry.get("type") != "user" or entry.get("isMeta"):
+        return None
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [block.get("text") for block in content
+                 if isinstance(block, dict)
+                 and block.get("type") == "text"
+                 and isinstance(block.get("text"), str)]
+        return "\n".join(texts) if texts else None
+    return None
+
+
 def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
     """Collects per-session entry timestamps and cwd from transcripts.
 
@@ -85,7 +114,8 @@ def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
 
     Returns:
         Mapping session_id -> {timestamps: sorted list, cwd: str|None,
-        entry_count: int, user_entry_count: int}. Corrupt lines and
+        entry_count: int, user_entry_count: int,
+        prompts: [(moment, text)] sorted}. Corrupt lines and
         entries without a parseable timestamp are skipped.
     """
     sessions: dict[str, dict[str, Any]] = {}
@@ -124,17 +154,22 @@ def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
                 "cwd_counts": Counter(),
                 "entry_count": 0,
                 "user_entry_count": 0,
+                "prompts": [],
             })
             session["timestamps"].append(moment)
             session["entry_count"] += 1
             if entry.get("type") == "user":
                 session["user_entry_count"] += 1
+                text = user_prompt_text(entry)
+                if text:
+                    session["prompts"].append((moment, text))
             cwd = entry.get("cwd")
             if isinstance(cwd, str) and cwd:
                 session["cwd_counts"][cwd] += 1
                 cwd_counts[cwd] += 1
     for session in sessions.values():
         session["timestamps"].sort()
+        session["prompts"].sort(key=lambda item: item[0])
         counts = session.pop("cwd_counts")
         session["cwd"] = counts.most_common(1)[0][0] if counts else None
     return sessions
@@ -158,6 +193,7 @@ def session_records(
     sessions: dict[str, dict[str, Any]],
     gap_minutes: float,
     since: datetime.datetime | None,
+    config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Builds one span record per session segment.
 
@@ -166,6 +202,8 @@ def session_records(
         sessions: Output of scan_transcripts().
         gap_minutes: Idle gap that splits a session into segments.
         since: Drop segments ending before this moment (None = keep all).
+        config: Hook config for prompt-head capture settings; capture
+            defaults on when omitted.
 
     Returns:
         Records sorted by start time.
@@ -188,12 +226,19 @@ def session_records(
                 "session_entry_count": session["entry_count"],
                 "session_user_entry_count": session["user_entry_count"],
             }
+            title = None
+            for moment, text in session.get("prompts", []):
+                if start <= moment <= end:
+                    title = hook.prompt_head(text, config or {})
+                    if title:
+                        break
             record = hook.make_record(
                 device, "session", start, end, project,
                 passive=False, input_active=False, meta=meta,
                 idempotency_key="%s:log-harvest:%s:%s:%s" % (
                     device, session_id,
                     hook.isoformat(start), hook.isoformat(end)),
+                title=title,
             )
             record["source"] = SOURCE
             records.append(record)
@@ -205,11 +250,13 @@ def history_records(
     device: str,
     history_path: Path,
     since: datetime.datetime | None,
+    config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Builds prompt point records from history.jsonl (text never read).
+    """Builds prompt point records from history.jsonl.
 
-    Only the timestamp, project path, and sessionId fields are used;
-    the display/pastedContents fields carrying prompt text are ignored.
+    Only the timestamp, project path, sessionId, and the prompt head
+    (first line of display, truncated) are used; pastedContents and
+    the rest of the prompt text are ignored.
 
     Args:
         device: Device ID for the records.
@@ -250,6 +297,7 @@ def history_records(
                   "session_id": session_id},
             idempotency_key="%s:log-harvest:history:%s:%s" % (
                 device, session_id, hook.isoformat(moment)),
+            title=hook.prompt_head(entry.get("display"), config or {}),
         )
         record["source"] = SOURCE
         records.append(record)
@@ -305,11 +353,11 @@ def main(argv: list[str]) -> int:
     root = Path(args.root) if args.root else (
         Path.home() / ".claude" / "projects")
     sessions = scan_transcripts(root)
-    records = session_records(device, sessions, args.gap_minutes, since)
+    records = session_records(device, sessions, args.gap_minutes, since, config)
     if args.include_history:
         history_path = Path(args.history) if args.history else (
             Path.home() / ".claude" / "history.jsonl")
-        records += history_records(device, history_path, since)
+        records += history_records(device, history_path, since, config)
         records.sort(key=lambda r: r["start"])
 
     print("scanned %d session(s) under %s; %d record(s)%s" % (

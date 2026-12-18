@@ -381,7 +381,11 @@ async function readJsonObject(request) {
  * send). Replacement also allows shrinking: a collector that once
  * closed an ongoing session at day end (phantom stretch) is
  * corrected by its own later, capped re-send instead of the false
- * end being kept forever by an extend-only rule.
+ * end being kept forever by an extend-only rule. A re-sent record
+ * also backfills title when the stored title is null (records sent
+ * before a collector captured titles, e.g. Claude Code prompt heads,
+ * are fixed by re-running its harvest); a stored title is never
+ * overwritten.
  * @param {!Request} request
  * @param {!Object} env
  * @return {!Promise<!Response>}
@@ -432,8 +436,10 @@ async function handleIngest(request, env) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(idempotency_key) DO UPDATE SET
            end_ms = excluded.end_ms,
+           title = COALESCE(records.title, excluded.title),
            received_at_ms = excluded.received_at_ms
-         WHERE excluded.end_ms != records.end_ms`)
+         WHERE excluded.end_ms != records.end_ms
+            OR (records.title IS NULL AND excluded.title IS NOT NULL)`)
         .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
             r.title, r.domain, r.project, r.input_active, r.passive,
             r.schema_version, r.clock_offset_ms, r.idempotency_key,

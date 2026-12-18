@@ -1,5 +1,7 @@
 {
   "device": "win-home",
   "token": "REPLACE_WITH_DEVICE_TOKEN",
-  "endpoint": "https://activity.example.workers.dev/ingest"
+  "endpoint": "https://activity.example.workers.dev/ingest",
+  "capture_prompt_head": true,
+  "exclude_patterns": []
 }

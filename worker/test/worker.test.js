@@ -162,6 +162,30 @@ test('ingest stores records, computes clock offset, is idempotent',
       assert.ok(Math.abs(json.records[0].clock_offset_ms - 5000) < 2000);
     });
 
+test('re-ingest backfills a null title, never overwrites one',
+    async () => {
+      const env = makeEnv();
+      const base = {...record(0, 30, 'Claude Code'),
+        idempotency_key: 'win-home:log-harvest:s1:backfill'};
+      await ingest(env, [base]);
+      // Same key, now with a title: stored title fills in.
+      const filled = await ingest(env,
+          [{...base, title: 'implement title capture'}]);
+      assert.equal(filled.inserted, 1);
+      let {json} = await callJson(env,
+          '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+          {token: READ_TOKEN});
+      assert.equal(json.count, 1);
+      assert.equal(json.records[0].title, 'implement title capture');
+      // A later re-send with a different title does not overwrite.
+      const again = await ingest(env, [{...base, title: 'other'}]);
+      assert.equal(again.inserted, 0);
+      ({json} = await callJson(env,
+          '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+          {token: READ_TOKEN}));
+      assert.equal(json.records[0].title, 'implement title capture');
+    });
+
 test('ingest rejects invalid records individually, keeps valid ones',
     async () => {
       const env = makeEnv();

@@ -15,18 +15,20 @@ Two pieces, both Python 3 standard library only (Windows and Mac):
 
 | Event | Record |
 |---|---|
-| `UserPromptSubmit` | `kind: "prompt"` point event, `input_active: true` |
-| `Stop` | `kind: "session"`, `passive: true`, interval from the matching prompt to now (Claude-running time). No matching prompt → point event |
+| `UserPromptSubmit` | `kind: "prompt"` point event, `input_active: true`, `title` = prompt head |
+| `Stop` | `kind: "session"`, `passive: true`, interval from the matching prompt to now (Claude-running time), inheriting its `title`. No matching prompt → point event |
 | `SessionStart` / `SessionEnd` | `kind: "session"` point events |
 
 All records: `source: "claude-hook"`, `app: "Claude Code"`,
 `project` = basename of the session cwd, `meta: {event, session_id}`.
 
-**Privacy:** prompt and response text are never recorded — the hook
-payload's `prompt` / `last_assistant_message` fields are not read into
-any record, and the harvester reads only `timestamp`, `cwd`,
-`sessionId`, and entry `type` from transcripts. This follows DESIGN.md
-§9 (no page/form content; titles/domains only).
+**Privacy:** the only prompt text recorded is its first non-empty
+line, truncated to 60 characters, as the record `title` — the calendar
+label reads "Claude Code: <title>". The full prompt and the response
+text are never recorded. Config `"capture_prompt_head": false` turns
+title capture off entirely; `"exclude_patterns": ["password"]`
+suppresses heads containing any listed substring (case-insensitive).
+The same settings govern the harvester.
 
 Reliability: the hook appends its record to
 `~/.activity-log/claude-hook-queue.jsonl` first, then starts a detached
@@ -126,11 +128,16 @@ segment start+end, so unchanged transcripts insert nothing twice.
 `~/.claude/history.jsonl` is **not** harvested by default: its prompt
 timestamps duplicate the transcripts, and each line contains the
 prompt text. `--include-history` additionally emits prompt point
-events from it (timestamp + project only, text never read) — useful
+events from it (timestamp + project + prompt head) — useful
 for sessions whose transcripts cleanup already deleted.
 
 Where hooks were running, harvest spans overlap hook records by
 design; harvest is backfill, hooks are the finer-grained truth.
+Each segment record carries `title` = head of the first user prompt
+in the segment. Re-running the harvest after updating also backfills
+titles onto records sent before title capture existed: the Worker
+fills a null title on re-ingest (same idempotency key) and never
+overwrites a stored one.
 
 ## Tests
 
@@ -139,8 +146,8 @@ cd claude-hooks
 python3 -m unittest test_claude_hooks -v
 ```
 
-Covers payload building (including that prompt/response text never
-enters a record), prompt→Stop pairing across concurrent sessions,
+Covers payload building (prompt head only, opt-out and exclude
+patterns), prompt→Stop pairing across concurrent sessions,
 queue flush failure/retry, and harvest parsing on fixture JSONL.
 
 ## Troubleshooting

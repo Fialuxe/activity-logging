@@ -24,6 +24,8 @@ CONFIG = {
     "endpoint": "https://example.invalid/ingest",
     "timeout_seconds": 1.0,
     "sync": True,
+    "capture_prompt_head": True,
+    "exclude_patterns": [],
 }
 NOW = datetime.datetime(2026, 12, 18, 9, 0, 0,
                         tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
@@ -57,14 +59,15 @@ class BuildRecordTest(unittest.TestCase):
         return hook.build_record_for_event(
             CONFIG, payload, now, self.state_path)
 
-    def test_prompt_point_event_no_text(self):
+    def test_prompt_point_event_carries_head_only(self):
         record = self.build({
             "hook_event_name": "UserPromptSubmit",
             "session_id": "s1",
             "cwd": "/home/u/example-project",
-            "prompt": "secret prompt text",
+            "prompt": "\n  fix the login bug  \nsecret second line",
             "transcript_path": "/home/u/.claude/projects/x/s1.jsonl",
         })
+        self.assertEqual(record["title"], "fix the login bug")
         self.assertEqual(record["kind"], "prompt")
         self.assertEqual(record["source"], "claude-hook")
         self.assertEqual(record["app"], "Claude Code")
@@ -80,7 +83,8 @@ class BuildRecordTest(unittest.TestCase):
 
     def test_stop_pairs_with_prompt_as_passive_interval(self):
         self.build({"hook_event_name": "UserPromptSubmit",
-                    "session_id": "s1", "cwd": "/home/u/example-project"})
+                    "session_id": "s1", "cwd": "/home/u/example-project",
+                    "prompt": "implement title capture"})
         later = NOW + datetime.timedelta(minutes=7)
         record = self.build(
             {"hook_event_name": "Stop", "session_id": "s1",
@@ -92,6 +96,7 @@ class BuildRecordTest(unittest.TestCase):
         self.assertFalse(record["input_active"])
         self.assertEqual(hook.parse_iso(record["start"]), NOW)
         self.assertEqual(hook.parse_iso(record["end"]), later)
+        self.assertEqual(record["title"], "implement title capture")
         self.assertNotIn("secret", json.dumps(record))
         # State consumed: a second Stop is a point event.
         again = self.build(
@@ -137,6 +142,24 @@ class BuildRecordTest(unittest.TestCase):
         record = self.build({"hook_event_name": "Stop"})
         self.assertEqual(record["meta"]["session_id"], "unknown")
         self.assertNotIn("project", record)
+
+
+class PromptHeadTest(unittest.TestCase):
+    def test_first_nonempty_line_truncated(self):
+        head = hook.prompt_head("\n\n" + "x" * 100 + "\nrest", CONFIG)
+        self.assertEqual(head, "x" * 60)
+
+    def test_opt_out_and_exclude_patterns(self):
+        off = dict(CONFIG, capture_prompt_head=False)
+        self.assertIsNone(hook.prompt_head("hello", off))
+        excl = dict(CONFIG, exclude_patterns=["Password"])
+        self.assertIsNone(hook.prompt_head("my password is x", excl))
+        self.assertEqual(hook.prompt_head("hello", excl), "hello")
+
+    def test_markup_and_missing(self):
+        self.assertIsNone(hook.prompt_head("<system-reminder>hi", CONFIG))
+        self.assertIsNone(hook.prompt_head(None, CONFIG))
+        self.assertIsNone(hook.prompt_head("  \n ", CONFIG))
 
 
 class QueueFlushTest(unittest.TestCase):
@@ -263,7 +286,8 @@ class HarvestTest(unittest.TestCase):
         self.assertEqual(
             hook.parse_iso(first["end"]) - hook.parse_iso(first["start"]),
             datetime.timedelta(minutes=5))
-        self.assertNotIn("secret", json.dumps(records))
+        self.assertEqual(first["title"], "secret prompt")
+        self.assertNotIn("secret reply", json.dumps(records))
         # Deterministic keys: re-harvest yields identical records.
         again = harvest.session_records(
             "win-home", harvest.scan_transcripts(self.root), 30, None)
@@ -288,7 +312,7 @@ class HarvestTest(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["kind"], "prompt")
         self.assertEqual(records[0]["project"], "example-project")
-        self.assertNotIn("secret", json.dumps(records))
+        self.assertEqual(records[0]["title"], "secret prompt")
 
 
 if __name__ == "__main__":
