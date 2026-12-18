@@ -93,8 +93,12 @@ struct Config: Codable {
     if let queueDir, !queueDir.isEmpty {
       return URL(fileURLWithPath: (queueDir as NSString).expandingTildeInPath)
     }
-    let support = FileManager.default.urls(
-      for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let support =
+      FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+      ).first
+      ?? URL(fileURLWithPath: NSHomeDirectory())
+      .appendingPathComponent("Library/Application Support")
     return support.appendingPathComponent("activity-log")
   }
 
@@ -107,6 +111,15 @@ struct Config: Codable {
   }
 }
 
-enum ConfigError: Error {
+/// A config.json problem, with a message naming the offending field.
+enum ConfigError: LocalizedError, CustomStringConvertible {
   case message(String)
+
+  var errorDescription: String? { description }
+
+  var description: String {
+    switch self {
+    case .message(let text): return text
+    }
+  }
 }

@@ -6,18 +6,30 @@ import Foundation
 /// One interval in the common ingest schema (DESIGN.md section 3).
 /// Mirrors the Windows agent's Record field for field.
 struct Record: Codable, Equatable {
+  /// Device ID from the config, e.g. "mac-home".
   var device: String
-  var source: String  // always "pc-agent"
-  var kind: String  // "foreground" | "afk"
-  var start: String  // ISO 8601
+  /// Always "pc-agent".
+  var source: String
+  /// "foreground" or "afk" (`IntervalBuilder.Kind` raw values).
+  var kind: String
+  /// Interval start, ISO 8601.
+  var start: String
+  /// Interval end, ISO 8601.
   var end: String
-  var app: String  // app name, "excluded", "(none)", or "" for afk
+  /// App name, "excluded", "(none)", or "" for afk.
+  var app: String
+  /// Focused window title; "" for afk and excluded intervals.
   var title: String
+  /// Whether there was input within the last minute during the interval.
   var inputActive: Bool
-  var passive: Bool  // always false in v1
+  /// Passive (e.g. media playback) activity; always false in v1.
+  var passive: Bool
+  /// Ingest schema version; currently 1.
   var schemaVersion: Int
+  /// Server-side dedupe key: device, start, and app (or "afk").
   var idempotencyKey: String
-  var meta: [String: String]?  // afk only: ["reason": "idle" | "lock"]
+  /// For afk only: ["reason": "idle" | "lock"].
+  var meta: [String: String]?
 
   enum CodingKeys: String, CodingKey {
     case device, source, kind, start, end, app, title, passive, meta
@@ -29,10 +41,15 @@ struct Record: Codable, Equatable {
 
 /// One poll of the foreground state, produced by the platform layer.
 struct Sample {
+  /// When the sample was taken.
   var at: Date
-  var app: String  // frontmost app name; "" if none
-  var title: String  // focused window title; "" without Accessibility permission
+  /// Frontmost app name; "" if none.
+  var app: String
+  /// Focused window title; "" without Accessibility permission.
+  var title: String
+  /// Seconds since the last keyboard or mouse input.
   var idleSeconds: TimeInterval
+  /// Whether the screen is locked.
   var locked: Bool
 }
 
@@ -42,6 +59,12 @@ struct Sample {
 /// cut bounds crash/power-off loss to `splitAfter`. Pure logic, unit
 /// tested; identical semantics to the Windows agent's Builder.
 final class IntervalBuilder {
+  /// Interval kinds, serialized as `Record.kind`.
+  enum Kind: String {
+    case foreground
+    case afk
+  }
+
   private let device: String
   private let exclude: [String]
   private let afkThreshold: TimeInterval
@@ -50,7 +73,7 @@ final class IntervalBuilder {
   private let splitAfter: TimeInterval
 
   private struct OpenInterval {
-    var kind: String
+    var kind: Kind
     var app: String
     var title: String
     var reason: String
@@ -97,7 +120,7 @@ final class IntervalBuilder {
       }
       // AFK by idle is retroactive: foreground ends at last input.
       var end = sample.at
-      if desired.kind == "afk" && desired.reason == "idle" && open.kind == "foreground" {
+      if desired.kind == .afk && desired.reason == "idle" && open.kind == .foreground {
         end = sample.at.addingTimeInterval(-sample.idleSeconds)
         if end < open.start { end = open.start }
       }
@@ -122,21 +145,21 @@ final class IntervalBuilder {
     let inputActive = sample.idleSeconds < activeThreshold
     if sample.locked {
       return OpenInterval(
-        kind: "afk", app: "", title: "", reason: "lock",
+        kind: .afk, app: "", title: "", reason: "lock",
         start: sample.at, inputActive: false)
     }
     if sample.idleSeconds >= afkThreshold {
       return OpenInterval(
-        kind: "afk", app: "", title: "", reason: "idle",
+        kind: .afk, app: "", title: "", reason: "idle",
         start: sample.at, inputActive: false)
     }
     if isExcluded(app: sample.app, title: sample.title) {
       return OpenInterval(
-        kind: "foreground", app: "excluded", title: "", reason: "",
+        kind: .foreground, app: "excluded", title: "", reason: "",
         start: sample.at, inputActive: inputActive)
     }
     return OpenInterval(
-      kind: "foreground",
+      kind: .foreground,
       app: sample.app.isEmpty ? "(none)" : sample.app,
       title: String(sample.title.prefix(512)), reason: "",
       start: sample.at, inputActive: inputActive)
@@ -152,13 +175,13 @@ final class IntervalBuilder {
   private func close(_ open: OpenInterval, end: Date) -> Record {
     let formatter = ISO8601DateFormatter()
     let start = formatter.string(from: open.start)
-    let keySuffix = open.kind == "afk" ? "afk" : open.app
+    let keySuffix = open.kind == .afk ? "afk" : open.app
     return Record(
-      device: device, source: "pc-agent", kind: open.kind,
+      device: device, source: "pc-agent", kind: open.kind.rawValue,
       start: start, end: formatter.string(from: max(end, open.start)),
       app: open.app, title: open.title, inputActive: open.inputActive,
       passive: false, schemaVersion: 1,
       idempotencyKey: "\(device):\(start):\(keySuffix)",
-      meta: open.kind == "afk" ? ["reason": open.reason] : nil)
+      meta: open.kind == .afk ? ["reason": open.reason] : nil)
   }
 }

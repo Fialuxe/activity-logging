@@ -6,6 +6,7 @@ import Foundation
 /// Posts queued records to {endpoint}/ingest and liveness pings to
 /// {endpoint}/heartbeat (DESIGN.md section 14-2 dead-man switch).
 final class Sender {
+  /// Agent version reported in heartbeat pings.
   static let agentVersion = "1.0.0"
   private static let batchSize = 500
 
@@ -75,6 +76,15 @@ final class Sender {
   }
 }
 
-enum SenderError: Error {
+/// A failed request to the ingest Worker (non-2xx or bad response).
+enum SenderError: LocalizedError, CustomStringConvertible {
   case message(String)
+
+  var errorDescription: String? { description }
+
+  var description: String {
+    switch self {
+    case .message(let text): return text
+    }
+  }
 }

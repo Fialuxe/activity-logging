@@ -9,6 +9,30 @@ import Foundation
 // Records app name, window title, idle and lock state only — never
 // keystrokes, screenshots, page content or URLs (DESIGN.md section 9).
 
+/// Retry delay for queue flushes, shared between the poll loop and the
+/// flush tasks it starts. Lock-protected so a flush finishing on another
+/// thread can reset it without a data race.
+final class FlushBackoff: @unchecked Sendable {
+  private let lock = NSLock()
+  private var delay: TimeInterval = 60
+
+  /// Returns the current delay and doubles it for next time (max 30m).
+  func next() -> TimeInterval {
+    lock.lock()
+    defer { lock.unlock() }
+    let current = delay
+    delay = min(delay * 2, 1800)
+    return current
+  }
+
+  /// Resets the delay after a successful flush.
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    delay = 60
+  }
+}
+
 /// Appends one line to agent.log in the state directory.
 func logLine(_ message: String, directory: URL) {
   let stamp = ISO8601DateFormatter().string(from: Date())
@@ -68,7 +92,7 @@ let flushSeconds = TimeInterval(config.flushSeconds ?? 300)
 let heartbeatSeconds = TimeInterval(config.heartbeatSeconds ?? 900)
 var nextFlush = Date()
 var nextHeartbeat = Date()
-var retryDelay: TimeInterval = 60
+let backoff = FlushBackoff()
 
 while true {
   let now = Date()
@@ -91,15 +115,14 @@ while true {
     Task {
       do {
         try await sender.flush()
-        retryDelay = 60
+        backoff.reset()
       } catch {
         logLine("flush failed: \(error)", directory: stateDirectory)
       }
     }
     // Backoff is approximated by the flush interval; the queue keeps
     // everything until a 2xx, so nothing is lost (server dedupes).
-    nextFlush = now.addingTimeInterval(max(flushSeconds, retryDelay))
-    retryDelay = min(retryDelay * 2, 1800)
+    nextFlush = now.addingTimeInterval(max(flushSeconds, backoff.next()))
   }
 
   Thread.sleep(forTimeInterval: pollSeconds)

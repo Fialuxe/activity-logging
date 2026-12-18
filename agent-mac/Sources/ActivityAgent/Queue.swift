@@ -60,6 +60,7 @@ final class Queue {
     try writeLines(lines)
   }
 
+  /// Number of queued records (0 if the queue file cannot be read).
   var count: Int {
     lock.lock()
     defer { lock.unlock() }

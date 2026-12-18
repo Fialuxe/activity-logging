@@ -63,6 +63,8 @@ enum Platform {
       let window = windowRef
     else { return "" }
     var titleRef: CFTypeRef?
+    // The focused-window attribute is always an AXUIElement, and CF
+    // types cannot be checked with `as?`, so the force cast is safe.
     guard
       AXUIElementCopyAttributeValue(
         window as! AXUIElement, kAXTitleAttribute as CFString, &titleRef)
