@@ -753,3 +753,42 @@ test('D1-shaped records: meta JSON string is parsed', () => {
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].active_ms, 10 * MIN);
 });
+
+test('timeline interleaves main stretches and folded detours', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 10, 'Muse'),
+    rec(10, 1, 'Amazon Alexa'),
+    rec(11, 19, 'Muse'),
+  ], {windowStartMs: T0, windowEndMs: T0 + 30 * MIN});
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(
+      blocks[0].timeline.map((e) => [e.app, e.start_ms - T0]),
+      [['Muse', 0], ['Amazon Alexa', 10 * MIN], ['Muse', 11 * MIN]]);
+});
+
+test('rapid Slack/LINE swap: separate blocks, no overlap', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 4, 'Slack'),
+    rec(4, 3, 'LINE'),
+    rec(7, 4, 'Slack'),
+    rec(11, 3, 'LINE'),
+    rec(14, 5, 'Slack'),
+  ], {windowStartMs: T0, windowEndMs: T0 + 30 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Slack', 'LINE', 'Slack', 'LINE', 'Slack']);
+  for (let i = 1; i < blocks.length; i++) {
+    assert.ok(blocks[i].start_ms >= blocks[i - 1].end_ms,
+        'foreground blocks must not overlap');
+  }
+});
+
+test('foreground-service background never absorbs foreground', () => {
+  const {blocks} = makeBlocks([
+    {start_ms: T0, end_ms: T0 + 600 * MIN, app: 'BuzzKill',
+      kind: 'background', passive: true,
+      meta: {source: 'foreground-service', package: 'com.buzzkill'}},
+    rec(10, 5, 'Slack'),
+    rec(20, 5, 'LINE'),
+  ], {windowStartMs: T0, windowEndMs: T0 + 600 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Slack', 'LINE']);
+});

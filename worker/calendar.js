@@ -135,12 +135,62 @@ export function markerFor(device, date) {
   return `activity-log:${device}:${date}`;
 }
 
+export const MEMO_HEADER = '---\nメモ';
+
+/**
+ * Extracts the user-written memo from an existing event
+ * description. Machine section ends at the marker line; the
+ * memo section follows MEMO_HEADER. Text a user appended after
+ * the marker without the header is also preserved as memo.
+ * @param {?string} description
+ * @return {string} Memo text ('' when none).
+ */
+export function extractMemo(description) {
+  if (!description) return '';
+  const headerAt = description.indexOf(MEMO_HEADER);
+  if (headerAt >= 0) {
+    return description.slice(headerAt + MEMO_HEADER.length)
+        .replace(/^\n/, '').trimEnd();
+  }
+  const marker = description.match(/^activity-log:[^\n]*$/m);
+  if (marker) {
+    const rest = description.slice(marker.index + marker[0].length)
+        .replace(/^\n+/, '').trimEnd();
+    if (rest && rest !== '---' && rest !== 'メモ') return rest;
+  }
+  return '';
+}
+
+/**
+ * Appends the memo section to a machine description.
+ * @param {string} description Machine section (ends with marker).
+ * @param {string} memo
+ * @return {string}
+ */
+export function withMemo(description, memo) {
+  return description + '\n' + MEMO_HEADER + '\n' + (memo || '');
+}
+
 /**
  * Formats a duration as Japanese minutes for descriptions:
  * "45秒", "1分", "1.5分", "62分".
  * @param {number} ms
  * @return {string}
  */
+const TIME_JST = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit',
+  hour12: false,
+});
+
+/**
+ * Formats an epoch-ms instant as HH:MM in Asia/Tokyo.
+ * @param {number} ms
+ * @return {string}
+ */
+export function formatTimeJst(ms) {
+  return TIME_JST.format(new Date(ms));
+}
+
 export function formatDurationJa(ms) {
   if (ms < 60_000) return `${Math.round(ms / 1000)}秒`;
   const minutes = ms / 60_000;
@@ -276,11 +326,29 @@ export function eventBodyForBlock(device, date, block) {
   if (block.span_ms > block.active_ms + 60_000) {
     lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
   }
-  for (const detour of block.detours || []) {
-    const base = detour.domain || detour.app || '不明';
-    const label = detour.title ? `${base}「${detour.title}」` : base;
-    const candidate = detour.detour_candidate ? '（detour候補）' : '';
-    lines.push(`↪ ${label} ${formatDurationJa(detour.active_ms)}${candidate}`);
+  // Constituents as a chronological mini-timeline (HH:MM App
+  // duration), main stretches interleaved with folded detours,
+  // instead of an aggregated app list (2026-12-18). Legacy
+  // blocks without a timeline fall back to their detour notes
+  // in time order.
+  const timeline = (block.timeline && block.timeline.length) ?
+    block.timeline :
+    [...(block.detours || [])]
+        .sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0))
+        .map((d) => ({
+          app: d.domain || d.app || '不明',
+          title: d.title || null,
+          start_ms: d.start_ms ?? null,
+          active_ms: d.active_ms,
+          detour_candidate: Boolean(d.detour_candidate),
+        }));
+  for (const entry of timeline) {
+    const label = entry.title ? `${entry.app}「${entry.title}」` : entry.app;
+    const candidate = entry.detour_candidate ? '（detour候補）' : '';
+    const time = entry.start_ms != null ?
+      `${formatTimeJst(entry.start_ms)} ` : '';
+    lines.push(`${time}${label} ${formatDurationJa(entry.active_ms)}` +
+        candidate);
   }
   for (const rel of block.related || []) {
     const t = rel.title ? `「${rel.title}」` : '';
@@ -289,6 +357,9 @@ export function eventBodyForBlock(device, date, block) {
   }
   if (block.detour_candidate) lines.push('detour候補');
   lines.push(markerFor(device, date));
+  // Separated human section: user memo lives below this header
+  // and is preserved across rewrites (see syncBlocksToCalendar).
+  lines.push('---', 'メモ', block.memo || '');
   // Title = dominant app name + highest-importance detail.
   const app = block.app || '不明';
   const detail = titleDetailForBlock(block);
@@ -456,6 +527,25 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   }
   const existing = await listMarkerEvents(
       calendarId, device, date, accessToken, fetchFn);
+  // Preserve user memos: matched by block identity (extended
+  // property key), the memo from the existing event is carried
+  // into the desired body, so a rewrite never overwrites it and
+  // an otherwise-unchanged event with a memo is kept as-is.
+  for (const event of existing) {
+    const key = event.extendedProperties &&
+        event.extendedProperties.private &&
+        event.extendedProperties.private.activityLogBlockKey;
+    if (key && desired.has(key)) {
+      const memo = extractMemo(event.description);
+      if (memo) {
+        const body = desired.get(key);
+        body.description = withMemo(
+            body.description.slice(
+                0, body.description.indexOf('\n' + MEMO_HEADER)),
+            memo);
+      }
+    }
+  }
 
   const kept = [];
   const toDelete = []; // event ids: stale or changed

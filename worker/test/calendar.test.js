@@ -138,6 +138,7 @@ test('enabled sync inserts blocks with marker + active time, and ' +
     block(0, 60, 'Unity', {
       span_ms: 70 * MIN, active_ms: 55 * MIN, category: 'unity',
       detours: [{app: 'Chrome', domain: 'amazon.co.jp',
+        start_ms: T0 + 20 * MIN, end_ms: T0 + 21 * MIN,
         active_ms: 1 * MIN, detour_candidate: true}],
     }),
     block(70, 10, 'Slack'),
@@ -157,7 +158,7 @@ test('enabled sync inserts blocks with marker + active time, and ' +
   const [unityEvent] = [...mock.events.values()];
   assert.equal(unityEvent.summary, 'Unity');
   assert.match(unityEvent.description, /実利用 55分/);
-  assert.match(unityEvent.description, /↪ amazon\.co\.jp 1分/);
+  assert.match(unityEvent.description, /09:20 amazon\.co\.jp 1分/);
   assert.match(unityEvent.description,
       /activity-log:win-home:2026-12-17/);
   assert.ok(!unityEvent.description.includes('Secret window title'));
@@ -376,4 +377,59 @@ test('displayTimes: minute rounding + overlap shift, deterministic', () => {
   assert.equal(starts[1] - starts[0], 60_000);
   assert.equal(starts[2] - starts[0], 120_000);
   assert.deepEqual(displayTimes(blocks), out);
+});
+
+test('description constituents are a chronological mini-timeline',
+    () => {
+      const body = eventBodyForBlock('android', DATE, block(0, 30, 'Muse', {
+        timeline: [
+          {app: 'Muse', start_ms: T0, end_ms: T0 + 10 * MIN,
+            active_ms: 10 * MIN, detour: false},
+          {app: 'Amazon Alexa', start_ms: T0 + 10 * MIN,
+            end_ms: T0 + 11 * MIN, active_ms: 1 * MIN, detour: true},
+          {app: 'Muse', start_ms: T0 + 11 * MIN,
+            end_ms: T0 + 30 * MIN, active_ms: 19 * MIN, detour: false},
+        ],
+        detours: [{app: 'Amazon Alexa', start_ms: T0 + 10 * MIN,
+          active_ms: 1 * MIN, detour_candidate: false}],
+      }));
+      const lines = body.description.split('\n');
+      const timeline = lines.filter((l) => /^\d{2}:\d{2} /.test(l));
+      assert.deepEqual(timeline, [
+        '09:00 Muse 10分',
+        '09:10 Amazon Alexa 1分',
+        '09:11 Muse 19分',
+      ]);
+      assert.equal(body.summary, 'Muse');
+    });
+
+test('user memo survives rewrite and repeated sync', async () => {
+  const mock = makeGoogleMock();
+  const blocks = [block(0, 30, 'Slack')];
+  await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  let [event] = [...mock.events.values()];
+  assert.match(event.description, /---\nメモ\n$/);
+  // User writes a memo in Google Calendar.
+  event.description = event.description + '会議メモ: 次回までに資料';
+  // Same blocks again: kept, memo untouched, no writes.
+  const again = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(again.kept.length, 1);
+  assert.equal(again.inserted.length, 0);
+  assert.equal(again.deleted.length, 0);
+  // Block changes (active time): rewrite carries the memo over.
+  const changed = [block(0, 30, 'Slack', {active_ms: 25 * MIN})];
+  const third = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
+  assert.equal(third.inserted.length, 1);
+  [event] = [...mock.events.values()];
+  assert.match(event.description, /実利用 25分/);
+  assert.match(event.description, /---\nメモ\n会議メモ: 次回までに資料$/);
+  // And once more: stable, kept.
+  const fourth = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
+  assert.equal(fourth.kept.length, 1);
+  assert.equal(fourth.inserted.length, 0);
+  assert.equal(fourth.deleted.length, 0);
 });

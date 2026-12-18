@@ -999,6 +999,122 @@ function resolveDominant(blocks, opts) {
 }
 
 /**
+ * Rapid app swapping (Slack/LINE alternating) must not produce
+ * overlapping parallel events: foreground blocks keep separate
+ * titles (different purposes never merge), but spans are trimmed
+ * to actual foreground so each block ends where the next begins.
+ * Passive/detail blocks may overlap; they are not the main thread.
+ * @param {!Array<!Object>} blocks Sorted.
+ * @return {!Array<!Object>}
+ */
+function trimForegroundOverlaps(blocks) {
+  const sorted = [...blocks].sort((a, b) => a.start_ms - b.start_ms);
+  const out = [];
+  for (const block of sorted) {
+    if (!block.passive) {
+      for (let i = out.length - 1; i >= 0; i--) {
+        const prev = out[i];
+        if (prev.passive || prev.end_ms <= block.start_ms) continue;
+        // Trim the earlier span to where this foreground begins;
+        // its intervals/active time stay as recorded.
+        prev.end_ms = block.start_ms;
+        if (prev.end_ms - prev.start_ms < 10_000) {
+          block.detours.unshift(detourNote(prev), ...prev.detours);
+          out.splice(i, 1);
+        }
+      }
+    }
+    out.push(block);
+  }
+  return out.sort((a, b) => a.start_ms - b.start_ms);
+}
+
+/**
+ * Chronological mini-timeline of a block's constituents
+ * (2026-12-18): main-app stretches interleaved with folded
+ * detours in time order, so the description reads as what
+ * happened when instead of an aggregated app list. Series
+ * blocks already carry every constituent as a detour note, so
+ * their timeline is the detours alone (main intervals would
+ * duplicate them). Empty when nothing was folded in.
+ * @param {!Object} seg
+ * @return {!Array<!Object>}
+ */
+function timelineFor(seg) {
+  const detours = [...(seg.detours || [])]
+      .sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0));
+  if (!detours.length) return [];
+  const entries = detours.map((d) => ({
+    app: d.domain || d.app || '不明',
+    title: d.title || null,
+    start_ms: d.start_ms ?? null,
+    end_ms: d.end_ms ?? null,
+    active_ms: d.active_ms,
+    detour: true,
+    detour_candidate: Boolean(d.detour_candidate),
+  }));
+  if (!seg.apps) {
+    // Main-app stretches: own intervals with detour spans cut
+    // out, adjacent pieces merged across short gaps.
+    let pieces = (seg.intervals || []).map(([s, e]) => [s, e]);
+    for (const d of detours) {
+      if (d.start_ms == null || d.end_ms == null) continue;
+      const next = [];
+      for (const [s, e] of pieces) {
+        if (e <= d.start_ms || s >= d.end_ms) {
+          next.push([s, e]);
+        } else {
+          if (s < d.start_ms) next.push([s, d.start_ms]);
+          if (e > d.end_ms) next.push([d.end_ms, e]);
+        }
+      }
+      pieces = next;
+    }
+    pieces.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (const [s, e] of pieces) {
+      const last = merged[merged.length - 1];
+      if (last && s - last.end_ms <= 60_000 &&
+          !detours.some((d) => d.start_ms >= last.end_ms &&
+              d.start_ms < s)) {
+        last.end_ms = Math.max(last.end_ms, e);
+        last.active_ms += e - s;
+      } else {
+        merged.push({start_ms: s, end_ms: e, active_ms: e - s});
+      }
+    }
+    for (const piece of merged) {
+      if (piece.active_ms < 10_000) continue;
+      entries.push({
+        app: seg.domain || seg.app || '不明',
+        title: null,
+        start_ms: piece.start_ms,
+        end_ms: piece.end_ms,
+        active_ms: piece.active_ms,
+        detour: false,
+        detour_candidate: false,
+      });
+    }
+  }
+  entries.sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0) ||
+      (a.detour === b.detour ? 0 : a.detour ? 1 : -1));
+  // Merge consecutive entries of the same app across short gaps.
+  const out = [];
+  for (const entry of entries) {
+    const last = out[out.length - 1];
+    if (last && last.app === entry.app && !entry.title &&
+        entry.start_ms != null && last.end_ms != null &&
+        entry.start_ms - last.end_ms <= 60_000) {
+      last.end_ms = Math.max(last.end_ms, entry.end_ms ?? entry.start_ms);
+      last.active_ms += entry.active_ms;
+    } else {
+      out.push({...entry});
+    }
+  }
+  return out.slice(0, 60);
+}
+
+/**
  * Final block shape (JSON-serializable; stored in D1 blocks table).
  * @param {!Object} seg
  * @return {!Object}
@@ -1022,7 +1138,9 @@ function toBlock(seg) {
     active_ms: active,
     passive: Boolean(seg.passive),
     detour_ms: detourMs,
-    detours: seg.detours,
+    detours: [...seg.detours].sort(
+        (a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0)),
+    timeline: timelineFor(seg),
     context: seg.context || null,
     gap_before_ms: seg.gap_before_ms ?? null,
     gap_before_kind: seg.gap_before_kind ?? null,
@@ -1340,7 +1458,12 @@ export function makeBlocks(records, options = {}) {
     }
   }
   const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
-  const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app);
+  const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app &&
+      // Foreground-service background intervals are evidence, not
+      // activity: an always-on service (e.g. BuzzKill) would
+      // otherwise become one giant block absorbing the day.
+      !(r.kind === 'background' && r.meta &&
+        r.meta.source === 'foreground-service'));
 
   // 1. heartbeat merge + flood.
   let segments = heartbeatMerge(activity, opts);
@@ -1362,7 +1485,7 @@ export function makeBlocks(records, options = {}) {
   segments = mergeShortSeries(segments, gapMarkers, opts);
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
-  segments = resolveDominant(segments, opts);
+  segments = trimForegroundOverlaps(resolveDominant(segments, opts));
   segments.sort((a, b) => a.start_ms - b.start_ms);
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);
