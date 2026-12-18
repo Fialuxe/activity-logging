@@ -2,93 +2,133 @@
 
 **Your whole day, recorded — without willpower.**
 
-Phone, PC, browser, and eventually voice: everything you do flows
-into one timeline and lands on Google Calendar as blocks, so the day
-is simply there afterwards. Nobody has to remember it, reconstruct
-it, or write it down. And it runs on free tiers — **¥0, no metered
-billing, always on.**
-
 [日本語](README.ja.md) · [Design document](DESIGN.md) ·
 [Privacy policy](PRIVACY.md)
 
 ![Cost: ¥0](https://img.shields.io/badge/cost-%C2%A50%20(free%20tiers)-brightgreen)
 ![Always on](https://img.shields.io/badge/always-on-blue)
 
-## The idea
+## What you get
 
-People mostly live on their phone and their PC. People talk. People
-exist on a timeline. If those streams are captured automatically and
-merged well, "what did I actually do today?" stops being a memory
-test and becomes something you just look at.
+Open Google Calendar in the morning and yesterday is already there,
+as blocks:
 
-That is the base this project builds:
-
-- **Every source, one record shape.** Phone sessions, PC foreground
-  windows, browser tabs, Claude Code hooks, harvested logs — all
-  enter as timestamped activity records through one ingest endpoint.
-  Audio transcripts, environmental sound, and morning plans plug
-  into the same shape, so the base grows by adding sources, never by
-  redesigning the pipeline.
-- **One timeline, on your calendar.** Records are blocked and written
-  to dedicated Google Calendars. One app per block, never
-  over-fragmented: short detours fold into the neighbouring block's
-  description, longer ones stand as their own block. Detours stay
-  visible instead of being averaged away.
-- **Honest time.** A block's span and the actual foreground time
-  inside it are kept separate, so "7 hours on the phone" style
-  misreadings never happen.
-- **Coverage you can watch shrink.** "Record everything" is measured
-  daily — recorded time over waking time, gaps classified as sleep /
-  AFK / unknown. The unknown gap shrinking is the definition of
-  done, and it is a number, not a feeling.
-- **It notices when it stops.** Every device sends heartbeats. A
-  device that goes silent is reported the next morning, instead of
-  the gap surfacing weeks later.
-- **Deterministic core.** Ingest, blocking, and calendar writing are
-  plain code that runs whether or not any AI is awake. An LLM can
-  add daily summaries and classification help on top, in a position
-  where its failure cannot lose a single record.
-- **¥0 by construction.** Cloudflare Workers + D1 free tiers and the
-  Google Calendar API. Exceeding a free limit errors instead of
-  billing, so the cost cannot silently grow. Flat or free, never
-  metered.
-
-## Architecture
-
-```mermaid
-flowchart LR
-  A[Android<br/>ScreenTime Bridge] --> I
-  B[Win/Mac<br/>agents] --> I
-  C[Browser extension<br/>tab title/URL] --> I
-  D[Claude Code hooks] --> I
-  E[Log harvest<br/>JSONL/Unity/history] --> I
-  I[Cloudflare Worker<br/>POST /ingest<br/>per-device write token] --> DB[(D1<br/>raw records)]
-  DB --> CRON[Cron, nightly, split runs<br/>blocking, deterministic]
-  CRON --> CAL[Google Calendar<br/>dedicated calendars<br/>idempotent writes]
+```text
+00:00–08:00  Sleep
+09:00–12:00  Unity — project work        (Claude Code session inside)
+12:20–13:00  Lunch
+13:10–16:00  Unity — project work        (12 min detour: shopping site)
+17:40–18:25  Discord
+23:10–23:40  Phone — Mercari, then reading
 ```
 
-Raw records stay in D1, so blocking is recomputed server-side: improve
-the algorithm and past days are rewritten idempotently. The record
-shape already carries the connection point for audio — transcript,
-speaker, confidence, and a reference to the audio itself — so voice
-joins the same timeline when it arrives.
+Nobody wrote that down. Nobody reconstructed it from memory. It
+accumulated while the day happened, on the phone and computers you
+already use — and it keeps accumulating, ¥0, on free tiers, with no
+metered billing.
+
+Three things make it more than a screen-time report:
+
+- **Plan versus actual, on the same calendar.** Your morning plan
+  and what actually happened sit side by side, so the gap is
+  something you see, not something you estimate.
+- **Blanks are distinguished, not averaged away.** Sleep, away from
+  the desk, and genuinely unknown are different things. Coverage —
+  recorded time over waking time — is measured daily, and the
+  unknown blank shrinking is the definition of done.
+- **Detours stay visible.** One app per block, never
+  over-fragmented: a short detour folds into the neighbouring
+  block, a long one stands on its own. Span and actual foreground
+  time are kept separate, so "7 hours on the phone" misreadings
+  never happen.
+
+## The whole system
+
+Two layers capture, one server merges, your calendar receives:
+
+```mermaid
+flowchart TB
+  subgraph BASE["Base layer — the shape of the day"]
+    P[Phone<br/>app sessions]
+    M[Mac agent<br/>frontmost app · idle · lock]
+    W[Windows agent<br/>foreground app · idle · lock]
+  end
+  subgraph DETAIL["Detail layer — what filled it"]
+    B[Browser extension<br/>domains · audible]
+    C[Claude Code hooks<br/>sessions · running intervals]
+    H[Log harvest<br/>JSONL · Unity · history]
+  end
+  A[Audio — joining next<br/>voice · conversation · ambient sound]
+  BASE --> I
+  DETAIL --> I
+  A -.-> I
+  I[Your Cloudflare Worker<br/>one ingest endpoint, per-device tokens] --> DB[(Your D1<br/>raw records, one shape)]
+  DB --> BL[Blocking — deterministic code<br/>one app per block, detours folded]
+  BL --> CAL[Your Google Calendar<br/>dedicated calendars, diff-written]
+  DB --> HB[Heartbeat monitoring<br/>a silent device is reported]
+```
+
+Every source enters as the same timestamped record shape, so the
+system grows by adding sources, never by redesigning the pipeline.
+Raw records stay in D1 and blocking is recomputed server-side:
+improve the algorithm and past days are rewritten, diff-based, with
+no duplicates. Ingest, blocking, and calendar writing are plain
+deterministic code that runs whether or not any AI is awake; an LLM
+can add daily summaries on top, in a position where its failure
+cannot lose a single record.
+
+## Why layers
+
+The base layer alone gives the shape of the day: which app held
+your time, when you were away, when you slept. That already
+answers "what did I do today?" at the level most days need.
+
+The detail layer fills what the base cannot see. A browser is one
+app to the base; the extension knows which domains filled it and
+whether something was playing. An editor is one app; the hooks know
+where sessions began and what ran in parallel. Each detail source
+shrinks the unknown blank a little further.
+
+Audio is the same move, one level up: people talk, and people exist
+on a timeline. The record shape already carries its connection
+point — transcript, speaker, confidence, and a reference to the
+audio itself — so voice joins the same timeline when it arrives,
+next to the blocks it happened between.
+
+## Your data stays yours
+
+Recording everything only works because the data is yours:
+
+- It rests only in **your** Cloudflare account and **your** Google
+  Calendar. There is no third-party server in the middle, and
+  nothing to subscribe to.
+- Capture is app, window/tab title, domain, and idle state — never
+  keystrokes, screenshots, page body text, or form input.
+  Incognito/Private windows stay private, and URLs are reduced to
+  their domain by default.
+- An exclusion list drops matching records at ingest; excluded
+  intervals keep only their time span, so coverage stays honest.
+- Per-device write-only tokens: a leaked token can inject fake data
+  for that one device, but cannot read history. Revocation is
+  replacing one secret.
 
 ## Components
 
-| Component | What it does |
-|---|---|
-| [`worker/`](worker/README.md) | Ingest, D1 storage, heartbeat monitoring, blocking, coverage, Calendar writer, nightly cron. Deployed and smoke-tested; 38 tests |
-| [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app + window title + idle, local queue, batch upload, autostart; 21 tests |
-| [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, Accessibility window title, idle, launchd |
-| ScreenTime Bridge (Android) | Phone usage sessions dual-written into ingest, plus heartbeat |
-| [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3 extension: tab title/domain, audible flag, exclusion list; 26 tests |
-| [`claude-hooks/`](claude-hooks/README.md) | Claude Code hooks (prompt points, passive running intervals) + JSONL harvest; 15 tests |
-| Audio | 24h recording → transcript and environmental-sound records in the same schema — the step that completes the picture |
+| Layer | Component | Role |
+|---|---|---|
+| Base | ScreenTime Bridge (Android) | Phone app sessions, same-day and daily, plus heartbeat |
+| Base | [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, window title, idle, lock; launchd |
+| Base | [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app, window title, idle; autostart |
+| Detail | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3: domains, audible flag, exclusion list |
+| Detail | [`claude-hooks/`](claude-hooks/README.md) | Claude Code hooks + JSONL harvest of past sessions |
+| Server | [`worker/`](worker/README.md) | Ingest, D1, heartbeat monitoring, blocking, coverage, Calendar writer |
+| Next | Audio | Voice and ambient sound into the same schema and timeline |
 
 ## Quick start
 
-Your own Cloudflare account (free tier is enough) and a Google
-account for Calendar output.
+Your own Cloudflare account (the free tier is enough — expected
+load is a few hundred requests a day) and a Google account for
+Calendar output.
 
 ```sh
 # 1. Server: create D1, apply schema, set secrets, deploy.
@@ -101,64 +141,33 @@ npx wrangler secret put DEVICE_TOKENS   # JSON: {"win-home":"<token>", ...}
 npx wrangler secret put READ_TOKEN
 npx wrangler deploy
 
-# 2. One agent per PC (see each component README for config):
-#    Windows: agent-windows/README.md
+# 2. Base layer, one agent per device (config in each README):
 #    macOS:   agent-mac/README.md
+#    Windows: agent-windows/README.md
+#    Android: ScreenTime Bridge
+
+# 3. Detail layer, where you want it:
+#    browser-extension/README.md · claude-hooks/README.md
 ```
 
-Then `GET /health/devices` with the read token shows each device and
-its latest heartbeat. Calendar writing activates once the Google
-secrets are configured; publish the OAuth consent screen to
-production before consenting, so the refresh token does not expire
-after 7 days ([`worker/README.md`](worker/README.md) walks through
-it).
-
-## Privacy, by design
-
-Recording everything only works if the data is yours:
-
-- Data rests only in **your** Cloudflare account and **your** Google
-  Calendar. There is no third-party server in the middle.
-- The agents capture app, window/tab title, and idle state — never
-  keystrokes, screenshots, page body text, or form input.
-  Incognito/Private windows stay private.
-- URLs are reduced to their domain by default.
-- An exclusion list drops matching records at ingest; excluded
-  intervals keep only their time span, so coverage stays honest.
-- Calendar descriptions carry app name, active time, and detour
-  notes — title text stays in your database.
-- Per-device write-only tokens: a leaked device token can inject
-  fake data for that device, but cannot read history. Revocation is
-  replacing one secret.
-
-## Cost
-
-| Item | Cost |
-|---|---|
-| Cloudflare Workers + D1 + Cron | ¥0 (free tier; overage errors, does not bill) |
-| Google Calendar API | ¥0 |
-| Agents / extension (self-built) | ¥0 |
-| Optional LLM subscription for summaries | Existing plan; the base runs without it |
-
-Expected load is a few hundred requests and ~10k records per day —
-well inside the free tiers (design document §6).
+Then `GET /health/devices` with the read token shows each device
+and its latest heartbeat, and blocks appear on your dedicated
+calendars. Publish the OAuth consent screen to production before
+consenting, so the refresh token does not expire after 7 days
+([`worker/README.md`](worker/README.md) walks through it).
 
 ## Where it stands, and what is next
 
 The base is built and the server is live: ingest, heartbeat
-monitoring, blocking with span/active separation, coverage, and the
-Calendar writer are deployed and unit-tested, and agents for
-Windows, Mac, and Android are ready to install.
+monitoring, blocking with span/active separation, coverage, and
+diff-based Calendar writing are deployed and unit-tested, and the
+phone, Mac, and Windows agents plus the browser extension and
+Claude Code hooks are ready to install.
 
-Next steps, in order:
-
-1. Install the agents on real devices and watch the first full days
-   land on the calendar.
-2. Unity/OS log backfill.
-3. Classification-rule upkeep, retention pruning, past-data
-   migration.
-4. Audio joins the same schema — voice, conversation, and
-   environmental sound on the same timeline as everything else.
+Next, in order: watch the first full days land on the calendar;
+Unity/OS log backfill; classification-rule upkeep and retention
+pruning; then audio, completing the picture — voice, conversation,
+and ambient sound on the same timeline as everything else.
 
 ## Documentation
 
@@ -166,7 +175,9 @@ Next steps, in order:
   platform matrix, blocking algorithm, privacy, cost, build order.
 - Component READMEs: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
-  [agent-mac](agent-mac/README.md)
+  [agent-mac](agent-mac/README.md) ·
+  [browser-extension](browser-extension/README.md) ·
+  [claude-hooks](claude-hooks/README.md)
 
 ## Contributing
 
