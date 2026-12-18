@@ -38,6 +38,13 @@ unless the record sets `meta.allow_full_url: true`; records matching
 `EXCLUDE_PATTERNS` (title/domain substring) are dropped and counted.
 Calendar event descriptions carry app name, active time and detour
 notes only — never window/tab title text (section 14-5).
+Claude Code titles show only the working directory after `~/`
+(prompt heads stay in the description). Long blanks before a
+block are labelled in its description by reason （画面OFF /
+ホーム画面 / 短い利用のみ / 記録なし）.  App/title names containing an adult-game
+keyword (default list in `calendar.js`, e.g. パパ活） display as
+ゲーム in the title and description timeline; override the list
+with env `GAME_TITLE_KEYWORDS` (JSON array or comma-separated).
 
 Cron: every 5 minutes 03:00–03:55 JST. Computes yesterday's blocks per
 device, stores them, writes calendars when configured (max 40 inserts

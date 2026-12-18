@@ -317,7 +317,8 @@ test('provisional record ending at day end is capped at run time', () => {
   // filled the future in the calendar (17:03-24:00).
   const nowMs = T0 + 30 * MIN;
   const {blocks} = makeBlocks(
-      [rec(0, 15 * 60, 'ScreenTime Bridge')],
+      [rec(0, 15 * 60, 'ScreenTime Bridge',
+          {input_active: true, meta: {interactions: 3}})],
       {deviceType: 'phone', nowMs,
         windowStartMs: T0, windowEndMs: T0 + 15 * 60 * MIN});
   assert.equal(blocks.length, 1);
@@ -978,4 +979,34 @@ test('short communication: 30s LINE exchange with many actions ' +
     rec(20, 10, 'Edge', phone),
   ], {deviceType: 'phone'}).blocks;
   assert.equal(quiet.some((b) => b.app === 'LINE'), false);
+});
+
+test('connectable: same app across small screen-off gap merges', () => {
+  const phone = {device: 'android', source: 'screentime-bridge'};
+  const {blocks} = makeBlocks([
+    rec(0, 20, 'GameApp', phone),
+    {kind: 'screen_off', start_ms: T0 + 20 * MIN,
+      end_ms: T0 + 23 * MIN, ...phone},
+    rec(23, 15, 'GameApp', phone),
+  ], {deviceType: 'phone'});
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].connected_gaps.length, 1);
+  assert.equal(blocks[0].connected_gaps[0].kind, 'screen_off');
+});
+
+test('idle ScreenTime Bridge foreground forms no block', () => {
+  const phone = {device: 'android', source: 'screentime-bridge'};
+  const idle = makeBlocks([
+    rec(0, 6, 'ScreenTime Bridge', {...phone, input_active: false,
+      meta: {package: 'jp.mu.screentimebridge', interactions: 0,
+        sessionized_from: 'event'}}),
+    rec(10, 10, 'Slack', phone),
+  ], {deviceType: 'phone'}).blocks;
+  assert.deepEqual(idle.map((b) => b.app), ['Slack']);
+  const used = makeBlocks([
+    rec(0, 6, 'ScreenTime Bridge', {...phone, input_active: true,
+      meta: {package: 'jp.mu.screentimebridge', interactions: 4,
+        sessionized_from: 'event'}}),
+  ], {deviceType: 'phone'}).blocks;
+  assert.deepEqual(used.map((b) => b.app), ['ScreenTime Bridge']);
 });

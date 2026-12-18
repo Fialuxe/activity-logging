@@ -255,11 +255,19 @@ test('diff sync: unchanged day performs zero calendar writes',
       assert.equal(third.deleted.length, 1);
     });
 
-test('eventBodyForBlock: media title in summary, window title stays out', () => {
+test('eventBodyForBlock: video title in description, not summary', () => {
   const body = eventBodyForBlock('android', DATE, block(0, 30, 'Edge', {
     media_titles: ['Some Video'],
+    media_plays: [
+      {app: 'Edge', title: 'Second', start_ms: T0 + 10 * MIN,
+        end_ms: T0 + 20 * MIN},
+      {app: 'Edge', title: 'Some Video', start_ms: T0,
+        end_ms: T0 + 10 * MIN},
+    ],
   }));
-  assert.equal(body.summary, 'Edge: Some Video');
+  assert.equal(body.summary, 'Edge');
+  assert.ok(body.description.indexOf('Some Video') <
+      body.description.indexOf('Second'));
   assert.ok(!body.description.includes('Secret window title'));
 });
 
@@ -358,7 +366,8 @@ test('Muse keeps distinct purple, overriding cluster colour', () => {
       block(0, 60, 'Slack', {cluster: 'Social・Work'})).colorId, '10');
 });
 
-test('eventBodyForBlock: Claude context in description, not title', () => {
+test('eventBodyForBlock: Claude directory after ~/ on title surface',
+    () => {
   const body = eventBodyForBlock('mac-home', DATE,
       block(0, 45, 'Claude Code', {
         titles: ['表示を直して'],
@@ -372,12 +381,76 @@ test('eventBodyForBlock: Claude context in description, not title', () => {
           commands: ['node --test'],
         },
       }));
-  assert.equal(body.summary, 'Claude Code: 表示を直して');
+  assert.equal(body.summary,
+      'Claude Code: activity-logging');
   assert.match(body.description, /作業ディレクトリ: \/Users\/u\/activity-logging/);
   assert.match(body.description, /- テストも足して/);
   assert.match(body.description, /触ったファイル: blocks\.js, calendar\.js/);
   assert.doesNotMatch(body.description, /ツール:|コマンド:|node --test/);
   assert.match(body.description, /実利用 45分/);
+});
+
+test('Claude title: directory alone when prompt trivial/absent', () => {
+  const trivial = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {
+        title: null, titles: ['/exit'],
+        context: {cwd: '~/work/app', prompts: [], files: []},
+      }));
+  assert.equal(trivial.summary, 'Claude Code: work/app');
+  const home = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {
+        title: null, titles: [],
+        context: {cwd: '/Users/u', prompts: [], files: []},
+      }));
+  assert.equal(home.summary, 'Claude Code: ~');
+  const noCwd = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {titles: ['表示を直して']}));
+  assert.equal(noCwd.summary, 'Claude Code: 表示を直して');
+  const legacy = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {
+        titles: ['表示を直して'], project: 'activity-logging',
+      }));
+  assert.equal(legacy.summary,
+      'Claude Code: activity-logging');
+});
+
+test('adult-game titles display as ゲーム in title and timeline', () => {
+  const body = eventBodyForBlock('android', DATE,
+      block(0, 60, '勉強より、パパ活。', {
+        title: null, titles: [],
+        timeline: [
+          {app: '勉強より、パパ活。', title: null, start_ms: T0,
+            active_ms: 50 * MIN},
+          {app: 'Muse', title: 'パパ活の話', start_ms: T0,
+            active_ms: 10 * MIN},
+        ],
+      }));
+  assert.equal(body.summary, 'ゲーム');
+  assert.doesNotMatch(body.description, /パパ活/);
+  assert.match(body.description, /ゲーム 50分/);
+  // Configurable list replaces defaults.
+  const custom = eventBodyForBlock('android', DATE,
+      block(0, 60, 'SecretGame', {title: null, titles: []}),
+      {gameKeywords: ['SecretGame']});
+  assert.equal(custom.summary, 'ゲーム');
+});
+
+test('long gap before block is labelled by reason', () => {
+  const off = eventBodyForBlock('android', DATE,
+      block(120, 30, 'Slack', {
+        gap_before_ms: 120 * MIN, gap_before_kind: 'screen_off',
+      }));
+  assert.match(off.description, /空白: 09:00–11:00 画面OFF（2時間）/);
+  const short = eventBodyForBlock('android', DATE,
+      block(120, 30, 'Slack', {
+        gap_before_ms: 10 * MIN, gap_before_kind: 'unknown',
+      }));
+  assert.doesNotMatch(short.description, /空白:/);
+  const unknown = eventBodyForBlock('android', DATE,
+      block(120, 30, 'Slack', {
+        gap_before_ms: 60 * MIN, gap_before_kind: 'unknown',
+      }));
+  assert.match(unknown.description, /記録なし/);
 });
 
 import {displayTimes} from '../calendar.js';
@@ -478,9 +551,9 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           start_ms: T0 + MIN, end_ms: T0 + 6 * MIN,
           overlap_ms: 5 * MIN, in_title: true}],
       }));
-  assert.equal(parallel.summary,
-      'Muse（並行: Edge「Some Video」）');
-  assert.ok(parallel.description.includes('並行再生: Edge'));
+  assert.equal(parallel.summary, 'Muse');
+  assert.ok(parallel.description.includes('視聴（並行）:'));
+  assert.ok(parallel.description.includes('Some Video'));
   const shortClip = eventBodyForBlock('android', DATE,
       block(0, 20, 'Muse', {
         parallel_media: [{app: 'Edge', title: 'Clip',

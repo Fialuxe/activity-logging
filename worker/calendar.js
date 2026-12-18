@@ -26,6 +26,8 @@
  * title text is NOT written by default; it stays in D1.
  */
 
+import {isTrivialTitle} from './blocks.js';
+
 export const MAX_INSERTS_PER_RUN = 40;
 /** Total calendar mutations per run, keeping subrequests under 50. */
 export const MAX_MUTATIONS_PER_RUN = 44;
@@ -114,6 +116,60 @@ export function resolveCalendarId(env, device, view = null) {
  * @param {!Object} block Block from blocks.js.
  * @return {string}
  */
+/**
+ * Adult-game title masking (2026-12-19): an app/title containing
+ * one of these keywords displays as ゲーム, never the actual
+ * name, in the event title and description timeline. Configurable
+ * via env GAME_TITLE_KEYWORDS (JSON array or comma-separated) or
+ * options.gameKeywords; records themselves are unchanged.
+ */
+export const DEFAULT_GAME_KEYWORDS = [
+  // So-called erotic / slang series enumeration (2026-12-19);
+  // this time パパ活. Extend via GAME_TITLE_KEYWORDS.
+  'パパ活', 'ママ活', '援交', '援助交際', 'セフレ', '出会い系',
+  'エロゲ', 'エッチ', 'アダルト', '18禁', 'R18', 'R-18',
+  '成人向け', '美少女ゲーム', '淫乱', '痴女', '巨乳', '爆乳',
+  'ハメ撮り', 'ヌード', '脱衣', '風俗', 'ソープランド',
+  'デリヘル', 'AV女優', '熟女', '人妻', '寝取', 'NTR',
+];
+
+/** Parses a keyword-list env value (JSON array or CSV). */
+export function parseGameKeywords(raw) {
+  if (Array.isArray(raw)) {
+    return raw.filter((k) => typeof k === 'string' && k.trim())
+        .map((k) => k.trim());
+  }
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parseGameKeywords(parsed);
+  } catch { /* fall through to CSV */ }
+  const list = raw.split(',').map((k) => k.trim()).filter(Boolean);
+  return list.length ? list : null;
+}
+
+/**
+ * Display name with adult-game titles masked as ゲーム.
+ * Compound names ("A ⇄ B", "A, B") mask per part.
+ * @param {?string} name
+ * @param {!Array<string>=} keywords
+ * @return {?string}
+ */
+export function maskGameTitle(name, keywords) {
+  if (!name || typeof name !== 'string') return name;
+  const list = keywords && keywords.length ?
+    keywords : DEFAULT_GAME_KEYWORDS;
+  const hit = (part) => list.some((k) =>
+    part.toLowerCase().includes(k.toLowerCase()));
+  for (const sep of [' ⇄ ', ', ']) {
+    if (name.includes(sep)) {
+      return name.split(sep)
+          .map((part) => hit(part) ? 'ゲーム' : part).join(sep);
+    }
+  }
+  return hit(name) ? 'ゲーム' : name;
+}
+
 export function blockKey(device, date, block) {
   // Google Calendar stores event times at second precision, so the
   // key uses the floored start second: a millisecond-exact key can
@@ -121,7 +177,7 @@ export function blockKey(device, date, block) {
   // and re-insert the whole day (duplicates when the mutation cap
   // defers the deletes).
   return `${device}:${date}:${Math.floor(block.start_ms / 1000)}:` +
-      `${block.app || ''}`;
+      `${maskGameTitle(block.app || '')}`;
 }
 
 /**
@@ -274,18 +330,58 @@ export function colorIdForApp(app) {
  */
 const IMPORTANT_DETOUR =
     /電話|call|paypay|支払|決済|bank|証券|確認|認証/i;
+
+/**
+ * Working-directory label for the Claude Code title surface:
+ * the path after "~/", so "/Users/<name>/work/app" and
+ * "~/work/app" both show as "work/app" (2026-12-19, Takuma:
+ * ディレクトリを表面に、~/ 以降). The home directory itself
+ * shows as "~". A path outside home is shown as-is.
+ * @param {?string} cwd
+ * @return {?string}
+ */
+export function directoryLabel(cwd) {
+  if (!cwd || typeof cwd !== 'string') return null;
+  const path = cwd.trim().replace(/\/+$/, '');
+  if (!path) return null;
+  if (path === '~') return '~';
+  if (path.startsWith('~/')) return path.slice(2) || '~';
+  const home = path.match(/^\/(?:Users|home)\/[^/]+(?:\/(.*))?$/);
+  if (home) return home[1] || '~';
+  const winHome = path.match(
+      /^[A-Za-z]:[\\/]Users[\\/][^\\/]+(?:[\\/](.*))?$/);
+  if (winHome) {
+    return winHome[1] ? winHome[1].replace(/\\/g, '/') : '~';
+  }
+  return path;
+}
+
 export function titleDetailForBlock(block) {
-  const media = (block.media_titles || []).find((t) => t);
-  if (media) return media;
+  // Video titles never go in the block title (2026-12-19):
+  // title stays the app name (Edge/YouTube), watched titles
+  // are listed chronologically in the description.
+  if ((block.media_titles || []).length ||
+      (block.media_plays || []).length) return null;
   if (block.app === 'Claude Code') {
-    const head = (block.titles || []).find((t) => t) || block.title;
+    // Directory only on the surface (2026-12-19): prompt heads
+    // are too long for a title and stay in the description.
+    // "Claude Code: projects/activity-logging".
+    // Records sent before meta.context existed carry only the
+    // project name (cwd basename); use it until re-harvest
+    // backfills the full cwd.
+    const dir = directoryLabel(block.context && block.context.cwd) ||
+        block.project || null;
+    const head = (block.titles || []).find(
+        (t) => t && !isTrivialTitle(t)) ||
+        (block.title && !isTrivialTitle(block.title) ?
+          block.title : null);
+    if (dir) return dir;
     if (head) return head;
   }
   for (const detour of block.detours || []) {
     // A folded media title from another app is parallel
     // playback, not this block's title (2026-12-19).
-    if (detour.title && !(detour.media_title &&
-        detour.app && detour.app !== block.app)) {
+    if (detour.title && !detour.media_title) {
       return detour.title;
     }
   }
@@ -338,21 +434,75 @@ export function displayTimes(blocks, options = {}) {
   return out;
 }
 
-export function eventBodyForBlock(device, date, block) {
+const GAP_LABELS = {
+  screen_off: '画面OFF',
+  lock: '画面OFF（ロック）',
+  sleep: '睡眠・画面OFF',
+  home: 'ホーム画面',
+  afk: '離席・無操作',
+  idle: '離席・無操作',
+  short_use: '短い利用のみ',
+  unknown: '記録なし',
+};
+
+export function eventBodyForBlock(device, date, block, options = {}) {
+  const gameKeywords = options.gameKeywords;
+  const mask = (name) => maskGameTitle(name, gameKeywords);
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
+  // Long blank before this block, labelled by reason so a bug
+  // (記録なし) reads differently from intentional non-use
+  // (画面OFF / ホーム / 短い利用のみ). Short gaps stay silent
+  // to avoid clutter (2026-12-19).
+  if (block.gap_before_ms >= 15 * 60_000 && block.gap_before_kind &&
+      block.gap_before_kind !== 'none' &&
+      // PC calendar merges devices; a per-device gap from
+      // midnight would mislabel other devices' activity.
+      !(device !== 'android' &&
+        formatTimeJst(block.start_ms - block.gap_before_ms) ===
+            '00:00')) {
+    const gapStart = block.start_ms - block.gap_before_ms;
+    const hours = block.gap_before_ms / 3600_000;
+    const duration = hours >= 1 ?
+      `${Math.round(hours * 10) / 10}時間` :
+      formatDurationJa(block.gap_before_ms);
+    lines.push(`空白: ${formatTimeJst(gapStart)}–` +
+        `${formatTimeJst(block.start_ms)} ` +
+        `${GAP_LABELS[block.gap_before_kind] || '記録なし'}` +
+        `（${duration}）`);
+  }
   if (block.project) lines.push(`プロジェクト: ${block.project}`);
   if (block.genre) lines.push(`ジャンル: ${block.genre}`);
   if (block.action_exception) {
     lines.push(`操作: ${block.action_count}回（短いやり取り）`);
   }
+  for (const gap of (block.connected_gaps || []).slice(0, 5)) {
+    lines.push(`接続: ${formatTimeJst(gap.start_ms)}–` +
+        `${formatTimeJst(gap.end_ms)} ` +
+        `${GAP_LABELS[gap.kind] || '記録なし'}`);
+  }
   if (block.pattern && block.pattern.type === 'round-trip') {
-    lines.push(`往復: ${block.pattern.apps.join(' ⇄ ')}` +
+    lines.push(`往復: ${block.pattern.apps.map(mask).join(' ⇄ ')}` +
         `（${block.pattern.switches}回切替）`);
   }
-  for (const media of block.parallel_media || []) {
-    lines.push(`並行再生: ${media.app}「${media.title}」 ` +
+  const plays = [
+    ...(block.media_plays || []).map((m) => ({...m, parallel: false})),
+    ...(block.parallel_media || []).map((m) => ({...m, parallel: true})),
+  ].sort((a, b) => a.start_ms - b.start_ms);
+  const seenPlays = new Set();
+  for (const media of plays) {
+    const key = `${media.start_ms}|${media.title}`;
+    if (seenPlays.has(key)) continue;
+    seenPlays.add(key);
+    lines.push(`視聴${media.parallel ? '（並行）' : ''}: ` +
         `${formatTimeJst(media.start_ms)}–` +
-        `${formatTimeJst(media.end_ms)}`);
+        `${formatTimeJst(media.end_ms)} ` +
+        `${mask(media.app)}「${mask(media.title)}」`);
+  }
+  // Legacy blocks without play times still list titles.
+  if (!plays.length) {
+    for (const title of block.media_titles || []) {
+      lines.push(`視聴: 「${mask(title)}」`);
+    }
   }
   const ctx = block.context;
   if (ctx) {
@@ -388,7 +538,8 @@ export function eventBodyForBlock(device, date, block) {
           detour_candidate: Boolean(d.detour_candidate),
         }));
   for (const entry of timeline) {
-    const label = entry.title ? `${entry.app}「${entry.title}」` : entry.app;
+    const label = entry.title ?
+        `${mask(entry.app)}「${mask(entry.title)}」` : mask(entry.app);
     const candidate = (entry.detour_candidate ? '（detour候補）' : '') +
         (entry.parallel ? '（並行）' : '');
     const time = entry.start_ms != null ?
@@ -400,9 +551,9 @@ export function eventBodyForBlock(device, date, block) {
     lines.push(`話したこと: ${ann.title}`);
   }
   for (const rel of block.related || []) {
-    const t = rel.title ? `「${rel.title}」` : '';
+    const t = rel.title ? `「${mask(rel.title)}」` : '';
     const proj = rel.project ? ` (${rel.project})` : '';
-    lines.push(`関連: ${rel.device} ${rel.app}${t}${proj}`);
+    lines.push(`関連: ${rel.device} ${mask(rel.app)}${t}${proj}`);
   }
   if (block.detour_candidate) lines.push('detour候補');
   lines.push(markerFor(device, date));
@@ -410,8 +561,11 @@ export function eventBodyForBlock(device, date, block) {
   // and is preserved across rewrites (see syncBlocksToCalendar).
   lines.push('---', 'メモ', block.memo || '');
   // Title = dominant app name + highest-importance detail.
-  const app = block.app || '不明';
-  const detail = titleDetailForBlock(block);
+  const app = mask(block.app || '不明');
+  let detail = titleDetailForBlock(block);
+  if (detail && mask(detail) !== detail) {
+    detail = app === 'ゲーム' ? null : 'ゲーム';
+  }
   // Persona emphasis: decrease is the most visible thing on
   // the calendar (tomato + prefix), increase is basil, generic
   // smartphone use recedes (graphite).
@@ -429,12 +583,9 @@ export function eventBodyForBlock(device, date, block) {
       'Social・Work': '10', 'Personal': '4', 'Economy': '5',
       'Other': '8'}[block.cluster] || null;
   const prefix = '';
-  const parallelTitle = (block.parallel_media || [])
-      .find((m) => m.in_title);
   return {
-    summary: prefix + (parallelTitle ?
-      `${app}（並行: ${parallelTitle.app}「${parallelTitle.title}」）` :
-      (detail && detail !== app ? `${app}: ${detail}` : app)),
+    summary: prefix +
+      (detail && detail !== app ? `${app}: ${detail}` : app),
     colorId: clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
@@ -594,7 +745,9 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   for (const block of displayTimes(blocks,
       {singleLine: options.singleLine ?? device === 'android'})) {
     desired.set(blockKey(device, date, block),
-        eventBodyForBlock(device, date, block));
+        eventBodyForBlock(device, date, block,
+            {gameKeywords: parseGameKeywords(
+                env.GAME_TITLE_KEYWORDS)}));
   }
   const existing = await listMarkerEvents(
       calendarId, device, date, accessToken, fetchFn);

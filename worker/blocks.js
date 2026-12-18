@@ -204,6 +204,28 @@ function isSystemIntrusion(r, opts) {
 }
 
 /**
+ * The collector's own app (ScreenTime Bridge): left in the
+ * foreground with the screen on and no interaction, it is not
+ * use — it is the measuring instrument sitting there
+ * (2026-12-19: 6min block, zero user_interaction events, ended
+ * by screen timeout). Without interaction evidence it reads
+ * as a home gap; with interactions it is real use and stays.
+ * @param {!Object} r Normalized record.
+ * @return {boolean}
+ */
+function isIdleSelfApp(r) {
+  const pkg = r.meta && typeof r.meta.package === 'string' ?
+      r.meta.package : null;
+  if (pkg !== 'jp.mu.screentimebridge' &&
+      r.app !== 'ScreenTime Bridge') return false;
+  const interactions = (r.meta && r.meta.interactions) || 0;
+  return interactions === 0 && r.input_active !== true ||
+      (interactions === 0 && r.source === 'screentime-bridge' &&
+       r.kind === 'foreground' && r.meta &&
+       r.meta.sessionized_from === 'event');
+}
+
+/**
  * Parses a time given as epoch ms, epoch seconds (small numbers are
  * still treated as ms — callers must not pass seconds), or ISO string.
  * @param {*} value
@@ -443,6 +465,9 @@ function segmentFrom(r) {
     // calendar block like the Claude Code prompt head.
     media_titles: (r.meta && r.meta.source === 'media-session' && r.title) ?
       [r.title] : [],
+    media_plays: (r.meta && r.meta.source === 'media-session' && r.title) ?
+      [{app: r.app, title: r.title,
+        start_ms: r.start_ms, end_ms: r.end_ms}] : [],
     domain: r.domain,
     project: r.project,
     kind: r.kind,
@@ -645,6 +670,12 @@ function mergeSameApp(segments, gapMarkers, opts) {
       const gapMs = seg.start_ms - last.end_ms;
       const gapKind = classifyGap(last.end_ms, seg.start_ms, gapMarkers);
       if (mergeAllowed(gapMs, gapKind, opts)) {
+        if (gapMs >= 60_000) {
+          (last.connected_gaps = last.connected_gaps || []).push({
+            start_ms: last.end_ms, end_ms: seg.start_ms,
+            kind: gapKind,
+          });
+        }
         last.end_ms = Math.max(last.end_ms, seg.end_ms);
         last.intervals.push(...seg.intervals);
         last.flood_ms += seg.flood_ms || 0;
@@ -655,8 +686,12 @@ function mergeSameApp(segments, gapMarkers, opts) {
         for (const t of seg.media_titles || []) {
           if (!last.media_titles.includes(t)) last.media_titles.push(t);
         }
+        last.media_plays = [...(last.media_plays || []),
+          ...(seg.media_plays || [])];
         last.context = mergeContext(last.context, seg.context);
         mergeParallelMedia(last, seg);
+        last.connected_gaps = [...(last.connected_gaps || []),
+          ...(seg.connected_gaps || [])];
         last.passive = last.passive && seg.passive;
         continue;
       }
@@ -690,6 +725,11 @@ function mergeTitles(dst, src) {
   }
   for (const t of src.media_titles || []) {
     if (!dst.media_titles.includes(t)) dst.media_titles.push(t);
+  }
+  dst.media_plays = dst.media_plays || [];
+  for (const play of src.media_plays || []) {
+    if (!dst.media_plays.some((x) => x.title === play.title &&
+        x.start_ms === play.start_ms)) dst.media_plays.push(play);
   }
 }
 
@@ -857,6 +897,7 @@ function mergeShortSeries(segments, gapMarkers, opts) {
       flood_ms: run.reduce((sum, s) => sum + (s.flood_ms || 0), 0),
       titles: [],
       media_titles: [],
+      media_plays: [],
       detours: [],
       passive: false,
       search_series: true,
@@ -1201,6 +1242,100 @@ function foldDetours(segments, gapMarkers, opts) {
 }
 
 
+
+/**
+ * Connectable adjacent blocks (2026-12-19): same app, a
+ * round-trip and one of its apps, or same cluster, separated
+ * by a small gap (<=5min, never sleep) merge into one block
+ * instead of fragments. The gap reason is kept in
+ * connected_gaps for the calendar description. Guards: an
+ * independent Edge stretch, a media-title block, or Claude
+ * Code in a different project does not merge across apps.
+ * @param {!Array<!Object>} segments Sorted.
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ * @param {!Array<!Object>} activity For short-use gap reasons.
+ * @return {!Array<!Object>}
+ */
+function mergeConnectable(segments, gapMarkers, opts, activity = []) {
+  const out = [];
+  const appsOf = (seg) => seg.pattern ? seg.pattern.apps :
+      (seg.apps || [seg.app]);
+  for (const seg of segments) {
+    const last = out[out.length - 1];
+    if (!last) { out.push(seg); continue; }
+    const gapMs = seg.start_ms - last.end_ms;
+    const gapKind = classifyGap(last.end_ms, seg.start_ms, gapMarkers);
+    const sameApp = identityKey(last) === identityKey(seg);
+    const patternLinked = appsOf(last).some((a) =>
+      appsOf(seg).includes(a)) && (last.pattern || seg.pattern);
+    // Same cluster alone merges only fragments: two substantial
+    // per-item blocks stay separate (2026-12-19 per-item rule).
+    const sameCluster = clusterFor(last) !== 'Other' &&
+        clusterFor(last) === clusterFor(seg) &&
+        gapMs <= 2 * 60_000 &&
+        Math.min(activeMs(last), activeMs(seg)) < 3 * 60_000;
+    const claudeProjectChange = last.app === 'Claude Code' &&
+        seg.app === 'Claude Code' && last.project && seg.project &&
+        last.project !== seg.project;
+    const connectable = gapMs <= (opts.connectGapMs ?? 5 * 60_000) &&
+        gapKind !== 'sleep' && !claudeProjectChange &&
+        (sameApp || patternLinked || sameCluster) &&
+        (sameApp || !(isIndependentEdge(last, opts) ||
+          isIndependentEdge(seg, opts))) &&
+        (sameApp || !((last.media_titles || []).length ||
+          (seg.media_titles || []).length));
+    if (!connectable) { out.push(seg); continue; }
+    if (gapMs >= 60_000) {
+      let kind = gapKind;
+      if (kind === 'unknown' && activity.some((r) =>
+        r.start_ms < seg.start_ms && r.end_ms > last.end_ms)) {
+        kind = 'short_use';
+      }
+      (last.connected_gaps = last.connected_gaps || []).push({
+        start_ms: last.end_ms, end_ms: seg.start_ms, kind,
+      });
+    }
+    const keepPattern = last.pattern || seg.pattern;
+    if (!sameApp && !keepPattern) {
+      // Joined-apps title; constituents become timeline notes.
+      if (!last.apps) last.detours.push(detourNote(last));
+      const apps = [...(last.apps || [last.app])];
+      for (const a of seg.apps || [seg.app]) {
+        if (!apps.includes(a)) apps.push(a);
+      }
+      last.apps = apps;
+      last.app = apps.join(', ');
+      last.domain = null;
+      last.project = null;
+      last.detours.push(detourNote(seg), ...seg.detours);
+    } else {
+      if (keepPattern && !last.pattern) {
+        last.app = seg.app;
+        last.pattern = seg.pattern;
+      } else if (last.pattern && seg.pattern) {
+        last.pattern = {...last.pattern,
+          switches: (last.pattern.switches || 0) +
+              (seg.pattern.switches || 0)};
+      }
+      last.detours.push(...seg.detours);
+    }
+    last.end_ms = Math.max(last.end_ms, seg.end_ms);
+    last.intervals.push(...seg.intervals);
+    last.flood_ms = (last.flood_ms || 0) + (seg.flood_ms || 0);
+    last.action_count = (last.action_count || 0) +
+        (seg.action_count || 0);
+    last.action_exception = Boolean(
+        last.action_exception || seg.action_exception);
+    last.passive = last.passive && seg.passive;
+    last.context = mergeContext(last.context, seg.context);
+    mergeTitles(last, seg);
+    last.connected_gaps = [...(last.connected_gaps || []),
+      ...(seg.connected_gaps || [])];
+  }
+  return out;
+}
+
 /**
  * Steps 5-6: session/sphere boundaries and detour-candidate flags,
  * applied in place on the final block list.
@@ -1208,16 +1343,27 @@ function foldDetours(segments, gapMarkers, opts) {
  * @param {!Array<!Object>} gapMarkers
  * @param {!Object} opts
  */
-function annotateBlocks(blocks, gapMarkers, opts) {
+function annotateBlocks(blocks, gapMarkers, opts, activity = []) {
   let sessionIndex = 0;
   let sphereIndex = 0;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     const prev = blocks[i - 1];
-    const gapMs = prev ? block.start_ms - prev.end_ms : null;
+    // First block: gap from the day window start, so a long
+    // morning blank is labelled too (2026-12-19 gap reasons).
+    const gapStart = prev ? prev.end_ms :
+      (opts.windowStartMs ?? null);
+    const gapMs = gapStart !== null && gapStart !== undefined ?
+        Math.max(0, block.start_ms - gapStart) : null;
     block.gap_before_ms = gapMs;
-    block.gap_before_kind = prev ?
-        classifyGap(prev.end_ms, block.start_ms, gapMarkers) : null;
+    block.gap_before_kind = gapMs ?
+        classifyGap(gapStart, block.start_ms, gapMarkers) : null;
+    // Unknown gap with activity records inside = only short
+    // use below the block threshold, not missing recording.
+    if (block.gap_before_kind === 'unknown' && activity.some((r) =>
+      r.start_ms < block.start_ms && r.end_ms > gapStart)) {
+      block.gap_before_kind = 'short_use';
+    }
     block.is_session_start = !prev || gapMs > opts.sessionGapMs;
     block.is_sphere_start = !prev || gapMs > opts.sphereGapMs;
     if (prev && block.is_session_start) sessionIndex++;
@@ -1702,6 +1848,8 @@ function toBlock(seg) {
     title: seg.title,
     titles: seg.titles.slice(0, 20),
     media_titles: (seg.media_titles || []).slice(0, 20),
+    media_plays: [...(seg.media_plays || [])]
+        .sort((a, b) => a.start_ms - b.start_ms).slice(0, 20),
     domain: seg.domain,
     project: seg.project,
     start_ms: seg.start_ms,
@@ -1725,6 +1873,7 @@ function toBlock(seg) {
     detour_candidate: Boolean(seg.detour_candidate),
     persona: null,
     pattern: seg.pattern || null,
+    connected_gaps: seg.connected_gaps || [],
     parallel_media: seg.parallel_media || [],
     action_count: seg.action_count || 0,
     action_exception: Boolean(seg.action_exception),
@@ -1751,7 +1900,8 @@ export function computeCoverage(
   const normalized = applyRawEvents(
       (records || []).map(normalizeRecord).filter(Boolean), windowEndMs)
       .map((r) => (isLauncherRecord(r, options) ||
-          isSystemIntrusion(r, options)) ? {...r, kind: 'home'} : r);
+          isSystemIntrusion(r, options) || isIdleSelfApp(r)) ?
+          {...r, kind: 'home'} : r);
   const markers = normalized.filter((r) => GAP_KINDS.has(r.kind));
   const clip = (s, e) => [Math.max(s, windowStartMs),
     Math.min(e, windowEndMs)];
@@ -2059,7 +2209,8 @@ export function makeBlocks(records, options = {}) {
   // across them obey the distance cap.
   for (let i = 0; i < deduped.length; i++) {
     if (isLauncherRecord(deduped[i], opts) ||
-        isSystemIntrusion(deduped[i], opts)) {
+        isSystemIntrusion(deduped[i], opts) ||
+        isIdleSelfApp(deduped[i])) {
       deduped[i] = {...deduped[i], kind: 'home'};
     }
   }
@@ -2119,8 +2270,9 @@ export function makeBlocks(records, options = {}) {
     segments = applyPersona(segments, opts);
   }
   segments.sort((a, b) => a.start_ms - b.start_ms);
+  segments = mergeConnectable(segments, gapMarkers, opts, activity);
   // 5-6. sessions + detour candidates.
-  annotateBlocks(segments, gapMarkers, opts);
+  annotateBlocks(segments, gapMarkers, opts, activity);
   const blocks = segments.map(toBlock);
   for (const ann of annotations) {
     let best = null;
