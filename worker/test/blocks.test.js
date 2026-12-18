@@ -716,6 +716,29 @@ test('raw events sessionize server-side (single-current, cuts, gaps)',
       assert.equal((off.end_ms - off.start_ms) / MIN, 30);
     });
 
+test('transient launcher over unpaused app does not lose session ' +
+    '(2026-12-19 00:45 regression)', () => {
+  // Game resumed, Pixel Launcher resumed for 1s and paused, game
+  // itself never paused until much later: the game is foreground
+  // again after the transient, with no new resumed event.
+  const events = [
+    ev(0, 'activity_resumed', 'Game', 'com.example.game'),
+    ev(30, 'activity_resumed', 'Pixel Launcher',
+        'com.google.android.apps.nexuslauncher'),
+    ev(30, 'activity_paused', 'Pixel Launcher',
+        'com.google.android.apps.nexuslauncher'),
+    ev(80, 'activity_paused', 'Game', 'com.example.game'),
+  ];
+  const intervals = sessionizeEvents(
+      events.map((r) => ({...r, domain: null, project: null,
+        input_active: null, passive: false, received_at_ms: null})),
+      T0 + 90 * MIN);
+  const game = intervals.filter((r) => r.app === 'Game');
+  assert.deepEqual(game.map((r) => [
+    (r.start_ms - T0) / MIN, (r.end_ms - T0) / MIN]),
+  [[0, 80]]);
+});
+
 test('event records supersede legacy intervals of same source; ' +
     'media detail kept; other sources unchanged', () => {
   const legacy = {device: 'android', source: 'screentime-bridge',

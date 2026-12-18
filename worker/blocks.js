@@ -1964,12 +1964,22 @@ export function computeCoverage(
  * stopped, screen_interactive/non_interactive, keyguard_shown/
  * hidden, user_interaction, notification_seen,
  * foreground_service_start/stop, device_shutdown/startup.
- * Single-current foreground model (see ScreenTime Bridge
- * UsageEventAnalyzer for the phantom-session history behind it):
- * a resumed closes the previous app; screen-off, keyguard-shown
- * and shutdown close at their timestamp; startup closes at the
- * last prior event. Open intervals close at windowEndMs (now for
- * today), never in the future.
+ * Foreground-stack model with transparent intrusions: Android can
+ * resume a transient activity (launcher/recents overlay, system
+ * sheet) over an app without pausing that app; when the transient
+ * pauses, the app underneath is foreground again with no new
+ * resumed event. A single-current model closed the underneath
+ * app at the transient's resume and lost the rest of its session
+ * (2026-12-19 00:45: Pixel Launcher resumed for 1s over a game
+ * that never paused until 01:35, and 49 minutes vanished).
+ * Launcher/system entries are therefore transparent: they do not
+ * suspend the app underneath, whose segment runs through them.
+ * Ordinary apps still suspend each other (the downstream
+ * heuristics are tuned to those segments), paused removes its
+ * entry wherever it sits, and screen-off, keyguard-shown and
+ * shutdown clear the stack at their timestamp; startup clears at
+ * the last prior event. Open intervals close at windowEndMs (now
+ * for today), never in the future.
  * @param {!Array<!Object>} events Normalized kind='event' records.
  * @param {number} windowEndMs Close open intervals here.
  * @return {!Array<!Object>} Interval records (foreground/background/
@@ -1979,26 +1989,54 @@ export function sessionizeEvents(events, windowEndMs) {
   const sorted = [...events].sort((a, b) =>
     a.start_ms - b.start_ms || a.end_ms - b.end_ms);
   const out = [];
-  let current = null; // {app,title,source,device,start_ms,interactions,transitions}
+  // Stack of resumed-but-not-paused apps; only the top is active.
+  // Entry: {app,title,genre,active_since,interactions,transitions,
+  // record}. active_since is null while suspended under another app.
+  const stack = [];
   let screenOffSince = null;
   let lockedSince = null;
   const services = new Map(); // package -> {app,start_ms,source,device}
   let lastEventMs = null;
   const base = (r) => ({device: r.device, source: r.source,
     domain: null, project: null, received_at_ms: null});
-  const closeCurrent = (endMs) => {
-    if (!current) return;
-    if (endMs > current.start_ms) {
-      out.push({...current.record, kind: 'foreground',
-        start_ms: current.start_ms, end_ms: endMs,
-        app: current.app, title: current.title,
-        input_active: current.interactions > 0, passive: false,
-        meta: {package: current.title,
-          interactions: current.interactions,
-          transitions: current.transitions || 0,
+  const top = () => stack[stack.length - 1] || null;
+  const closeSegment = (entry, endMs) => {
+    if (!entry || entry.active_since === null) return;
+    if (endMs > entry.active_since) {
+      out.push({...entry.record, kind: 'foreground',
+        start_ms: entry.active_since, end_ms: endMs,
+        app: entry.app, title: entry.title,
+        input_active: entry.interactions > 0, passive: false,
+        meta: {package: entry.title,
+          ...(entry.genre ? {genre: entry.genre} : {}),
+          interactions: entry.interactions,
+          transitions: entry.transitions || 0,
           sessionized_from: 'event'}});
     }
-    current = null;
+    entry.active_since = null;
+    entry.interactions = 0;
+    entry.transitions = 0;
+  };
+  const clearStack = (endMs) => {
+    for (const entry of stack) closeSegment(entry, endMs);
+    stack.length = 0;
+  };
+  const isTransparent = (pkg, app) =>
+    DEFAULT_LAUNCHER_PACKAGES.includes(pkg) ||
+    DEFAULT_SYSTEM_PACKAGES.includes(pkg) ||
+    DEFAULT_LAUNCHER_APPS.includes(app) ||
+    DEFAULT_SYSTEM_APPS.includes(app);
+  // Paused/stopped removes its entry wherever it sits; if it was
+  // the top, the app underneath (never paused) is foreground again.
+  const removeEntry = (pkg, t) => {
+    const idx = stack.findIndex((e) => e.title === pkg);
+    if (idx === -1) return;
+    const wasTop = idx === stack.length - 1;
+    closeSegment(stack[idx], t);
+    stack.splice(idx, 1);
+    if (wasTop && top() && top().active_since === null) {
+      top().active_since = t;
+    }
   };
   const closeGap = (kind, since, endMs, r) => {
     if (since !== null && endMs > since) {
@@ -2012,22 +2050,38 @@ export function sessionizeEvents(events, windowEndMs) {
     const type = r.meta && r.meta.event_type;
     const pkg = (r.meta && r.meta.package) || r.title;
     switch (type) {
-      case 'activity_resumed':
-        if (pkg && current && current.title === pkg) {
+      case 'activity_resumed': {
+        if (!pkg) break;
+        if (top() && top().title === pkg) {
           // In-app transition (chat list -> thread -> ...):
           // action evidence for short communication episodes.
-          current.transitions = (current.transitions || 0) + 1;
-        } else if (pkg) {
-          closeCurrent(t);
-          current = {app: r.app, title: pkg, start_ms: t,
-            interactions: 0, transitions: 0, record: base(r)};
+          top().transitions = (top().transitions || 0) + 1;
+          break;
+        }
+        if (!isTransparent(pkg, r.app)) {
+          // Ordinary app: suspend everything currently active
+          // (including a transparent overlay and the app under it).
+          for (const entry of stack) closeSegment(entry, t);
+        }
+        const idx = stack.findIndex((e) => e.title === pkg);
+        if (idx !== -1) {
+          const [entry] = stack.splice(idx, 1);
+          entry.app = r.app || entry.app;
+          entry.active_since = t;
+          stack.push(entry);
+        } else {
+          stack.push({app: r.app, title: pkg,
+            genre: (r.meta && r.meta.genre) || null,
+            active_since: t, interactions: 0, transitions: 0,
+            record: base(r)});
         }
         break;
+      }
       case 'activity_paused':
-        if (current && current.title === pkg) closeCurrent(t);
+        if (pkg) removeEntry(pkg, t);
         break;
       case 'screen_non_interactive':
-        closeCurrent(t);
+        clearStack(t);
         if (screenOffSince === null) screenOffSince = t;
         break;
       case 'screen_interactive':
@@ -2035,7 +2089,7 @@ export function sessionizeEvents(events, windowEndMs) {
         screenOffSince = null;
         break;
       case 'keyguard_shown':
-        closeCurrent(t);
+        clearStack(t);
         if (lockedSince === null) lockedSince = t;
         break;
       case 'keyguard_hidden':
@@ -2043,11 +2097,12 @@ export function sessionizeEvents(events, windowEndMs) {
         lockedSince = null;
         break;
       case 'user_interaction':
-      case 'notification_seen':
-        if (current && (!pkg || current.title === pkg)) {
-          current.interactions++;
-        }
+      case 'notification_seen': {
+        const entry = pkg ?
+          stack.find((e) => e.title === pkg) : top();
+        if (entry) entry.interactions++;
         break;
+      }
       case 'foreground_service_start':
         if (pkg && !services.has(pkg)) {
           services.set(pkg, {app: r.app, start_ms: t, record: base(r)});
@@ -2066,10 +2121,10 @@ export function sessionizeEvents(events, windowEndMs) {
         break;
       }
       case 'device_shutdown':
-        closeCurrent(t);
+        clearStack(t);
         break;
       case 'device_startup':
-        closeCurrent(lastEventMs ?? t);
+        clearStack(lastEventMs ?? t);
         break;
       default:
         break; // activity_stopped and unknowns: evidence only.
@@ -2078,7 +2133,7 @@ export function sessionizeEvents(events, windowEndMs) {
   }
   const end = Number.isFinite(windowEndMs) ? windowEndMs :
     (lastEventMs ?? 0);
-  closeCurrent(end);
+  for (const entry of stack) closeSegment(entry, end);
   if (sorted.length) {
     closeGap('screen_off', screenOffSince, end, sorted[0]);
     closeGap('lock', lockedSince, end, sorted[0]);
@@ -2198,6 +2253,12 @@ export function makeBlocks(records, options = {}) {
   const lastForegroundBySource = new Map();
   for (const r of deduped) {
     if (r.kind !== 'foreground' || r.passive) continue;
+    // Transparent intrusions (launcher/system overlay over an
+    // unpaused app, see sessionizeEvents) neither truncate the
+    // app underneath nor become the truncating foreground.
+    if (isLauncherRecord(r, opts) || isSystemIntrusion(r, opts)) {
+      continue;
+    }
     const prev = lastForegroundBySource.get(r.source);
     if (prev && prev.end_ms > r.start_ms && r.start_ms > prev.start_ms) {
       prev.end_ms = r.start_ms;
