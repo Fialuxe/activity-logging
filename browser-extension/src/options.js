@@ -58,7 +58,9 @@ function showMessage(text, isError = false) {
  */
 function renderStatus(runtime, options) {
   const current = el('status-current');
-  if (!options.device || !options.token) {
+  if (!options.enabled) {
+    current.textContent = 'paused (recording disabled)';
+  } else if (!options.device || !options.token) {
     current.textContent = 'not configured (device id / token missing)';
   } else if (!runtime || !runtime.current) {
     current.textContent = options.device +
@@ -76,17 +78,17 @@ function renderStatus(runtime, options) {
   }
   el('status-queue').textContent =
       String(runtime && Array.isArray(runtime.queue) ?
-        runtime.queue.length : 0);
+          runtime.queue.length : 0);
   el('status-dropped').textContent =
       String((runtime && runtime.droppedCount) || 0);
   el('status-send').textContent =
       formatTime(runtime && runtime.lastSendAtMs) +
       (runtime && runtime.lastSendError ?
-        ' — last error: ' + runtime.lastSendError : '');
+          ' — last error: ' + runtime.lastSendError : '');
   el('status-heartbeat').textContent =
       formatTime(runtime && runtime.lastHeartbeatAtMs) +
       (runtime && runtime.lastHeartbeatError ?
-        ' — last error: ' + runtime.lastHeartbeatError : '');
+          ' — last error: ' + runtime.lastHeartbeatError : '');
 }
 
 /**
@@ -102,6 +104,7 @@ async function load() {
   el('endpoint').value = options.endpoint || DEFAULT_ENDPOINT;
   el('exclude').value = options.exclude.join('\n');
   el('allow-full-url').checked = options.allowFullUrl;
+  el('enabled').checked = options.enabled;
   renderStatus(stored[RUNTIME_KEY] || null, options);
 }
 
@@ -134,6 +137,7 @@ async function save() {
     endpoint: el('endpoint').value,
     exclude: parseExclusionText(el('exclude').value),
     allowFullUrl: el('allow-full-url').checked,
+    enabled: el('enabled').checked,
   });
   if (errors.length > 0) {
     showMessage('Not saved: ' + errors.join('; ') + '.', true);
