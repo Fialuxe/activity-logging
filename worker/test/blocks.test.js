@@ -792,3 +792,15 @@ test('foreground-service background never absorbs foreground', () => {
   ], {windowStartMs: T0, windowEndMs: T0 + 600 * MIN});
   assert.deepEqual(blocks.map((b) => b.app), ['Slack', 'LINE']);
 });
+
+test('8h background media without corroboration is capped', () => {
+  const {blocks} = makeBlocks([
+    {start_ms: T0, end_ms: T0 + 8 * 60 * MIN, app: 'Edge',
+      title: 'long video', kind: 'foreground', passive: true,
+      meta: {source: 'media-session', package: 'com.microsoft.emmx'}},
+  ], {windowStartMs: T0, windowEndMs: T0 + 8 * 60 * MIN});
+  assert.equal(blocks.length, 1);
+  assert.ok(blocks[0].span_ms <= 2 * 60 * MIN,
+      `span ${blocks[0].span_ms}`);
+  assert.deepEqual(blocks[0].media_titles, ['long video']);
+});

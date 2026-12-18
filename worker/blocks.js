@@ -1439,6 +1439,26 @@ export function makeBlocks(records, options = {}) {
       r.end_ms = Math.max(r.start_ms, r.received_at_ms);
     }
   }
+  // Media-session cap: a background video whose pause/stop/
+  // destroyed callback was missed (or whose provisional interval
+  // kept being resent) must not stretch for hours. Without
+  // foreground corroboration of the same app, a media interval
+  // ends at most 2h after it starts; foreground use of the app
+  // corroborates playback up to its end plus a 15-minute grace.
+  for (const r of deduped) {
+    if (!(r.meta && r.meta.source === 'media-session')) continue;
+    let corroboratedEnd = r.start_ms;
+    for (const other of deduped) {
+      if (other === r || other.kind !== 'foreground' ||
+          other.passive || other.app !== r.app) continue;
+      if (other.start_ms < r.end_ms && other.end_ms > r.start_ms) {
+        corroboratedEnd = Math.max(corroboratedEnd, other.end_ms);
+      }
+    }
+    const cap = Math.max(r.start_ms + 2 * 3600_000,
+        corroboratedEnd + 15 * 60_000);
+    if (r.end_ms > cap) r.end_ms = cap;
+  }
   const lastForegroundBySource = new Map();
   for (const r of deduped) {
     if (r.kind !== 'foreground' || r.passive) continue;
