@@ -1192,8 +1192,38 @@ function timelineFor(seg) {
 }
 
 
+
 /**
- * Persona / 4-calendar paradigm (2026-12-19, opt-in): the phone
+ * Four display clusters (2026-12-19, Takuma): Internet Browsing,
+ * Social・Work, Personal (LINE/Bumble...), Economy. Cluster is a
+ * colour/attribute only — blocks stay per-item (per app), titles
+ * stay app names. Simulation on 2026-12-17/18 vs 15-minute
+ * dominant slices: similar counts, but slices cut at clock
+ * boundaries and hide short important items; per-item >=3min
+ * with cluster colour keeps real boundaries and titles.
+ */
+export const CLUSTERS = [
+  ['Economy', /mercari|amazon|paypay|bank|money|rakuten|shopping|wallet|finance|証券|銀行|メルカリ/i],
+  ['Personal', /line|bumble|messenger|instagram|whatsapp|telegram|勉強より|game|ゲーム|spotify|youtube|netflix|twitch/i],
+  ['Social・Work', /slack|gmail|docs|drive|calendar|discord|teams|zoom|muse|claude|notion|outlook|mail|カレンダー/i],
+  ['Internet Browsing', /edge|chrome|google|firefox|browser|search|safari/i],
+];
+export function clusterFor(seg) {
+  const name = [...(seg.apps || []), seg.app, seg.domain]
+      .filter(Boolean).join(' ');
+  for (const [cluster, pattern] of CLUSTERS) {
+    if (pattern.test(name)) return cluster;
+  }
+  return 'Other';
+}
+
+/**
+ * Persona / 4-calendar paradigm (REVERTED 2026-12-19: persona
+ * mode and 4-calendar duplication removed at Takuma's direction;
+ * classification below is retained only for afternoon-focus
+ * compatibility and no longer affects calendar blocks.
+ *
+ * Former paradigm: (2026-12-19, opt-in): the phone
  * day is written to up to three calendars plus PC — スマホ利用
  * (long generic bars, detail timeline inside), 適切な利用
  * (appropriate actions highlighted), 不適切な利用 (inappropriate
@@ -1286,17 +1316,8 @@ export function personaTagFor(seg, persona) {
 }
 
 function applyPersona(blocks, opts) {
-  const persona = opts.persona;
-  if (!persona || !persona.enabled || opts.deviceType !== 'phone') {
-    return blocks;
-  }
-  // Blocks stay individual here (coverage, afternoon focus, and
-  // the 適切/不適切 views need them); the long スマホ利用 bars
-  // are built per calendar view in phoneCalendarViews().
-  for (const block of blocks) {
-    block.genre = genreFor(block);
-    block.persona = personaTagFor(block, persona);
-  }
+  // Reverted 2026-12-19: persona never tags calendar blocks.
+  for (const block of blocks) block.persona = null;
   return blocks;
 }
 
@@ -1315,7 +1336,8 @@ function applyPersona(blocks, opts) {
  */
 export function phoneCalendarViews(blocks, persona) {
   const sorted = [...blocks].sort((a, b) => a.start_ms - b.start_ms);
-  if (!persona || !persona.enabled) {
+  // Reverted 2026-12-19: single smartphone timeline, no views.
+  if (true) {
     return {smartphone: sorted, appropriate: [], inappropriate: []};
   }
   const gapMs = persona.genericGapMs ?? 15 * 60_000;
@@ -1424,7 +1446,8 @@ function toBlock(seg) {
     is_session_start: Boolean(seg.is_session_start),
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
-    persona: seg.persona || null,
+    persona: null,
+    cluster: clusterFor(seg),
     genre: seg.genre || genreFor(seg),
   };
 }
@@ -1791,6 +1814,13 @@ export function makeBlocks(records, options = {}) {
   segments = trimForegroundOverlaps(resolveDominant(segments, opts));
   if (opts.deviceType === 'phone') {
     segments = singleLinePhone(segments, opts);
+    // Per-item, several-minutes-or-more (2026-12-19): phone
+    // blocks under 3min active are not calendar items; short
+    // important items already survive as timeline detours inside
+    // neighbours. Media-title blocks are exempt (important on top).
+    segments = segments.filter((seg) =>
+      activeMs(seg) >= (opts.minPhoneBlockMs ?? 3 * 60_000) ||
+      (seg.media_titles || []).length > 0);
     segments = applyPersona(segments, opts);
   }
   segments.sort((a, b) => a.start_ms - b.start_ms);

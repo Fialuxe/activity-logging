@@ -1012,7 +1012,7 @@ async function computeDay(env, device, date, personaOverride = null) {
     windowStartMs: startMs,
     windowEndMs: Math.min(endMs, nowMs),
     nowMs,
-    ...(persona ? {persona} : {}),
+    // Persona reverted 2026-12-19: never passed to blocking.
     ...(env.LAUNCHER_PACKAGES ? {
       launcherPackages: env.LAUNCHER_PACKAGES.split(',')
           .map((s) => s.trim()).filter(Boolean),
@@ -1051,12 +1051,12 @@ export async function afternoonFocus(env, device, persona, nowMs) {
     by_app: [],
   };
   if (apps.length === 0 || nowMs <= windowStartMs) return focus;
-  const {blocks} = await computeDay(
-      env, device, date, {...persona, enabled: true});
+  const {blocks} = await computeDay(env, device, date);
   const byApp = new Map();
   for (const block of blocks) {
-    if (block.persona !== 'appropriate' &&
-        block.persona !== 'observed') {
+    const names = [block.app, ...(block.apps || [])].filter(Boolean);
+    if (!apps.some((a) => names.some((n) =>
+      n.toLowerCase().includes(String(a).toLowerCase())))) {
       continue;
     }
     const overlapMs = Math.min(block.end_ms, nowMs) -
@@ -1389,10 +1389,12 @@ export async function runNightly(env, nowMs, options = {}) {
         // persona-off devices write their single calendar as
         // before. Views without a configured calendar id are
         // skipped (reported), never written to a wrong calendar.
-        const persona = computedByDevice[row.device].persona;
-        const views = deviceTypeFor(row.device) === 'phone' &&
-            persona && persona.enabled ?
-          Object.entries(phoneCalendarViews(blocks, persona)) :
+        // Reverted 2026-12-19: single smartphone timeline + PC.
+        // Appropriate/inappropriate views sync empty once, which
+        // deletes only system-marked events there (calendars kept).
+        const views = deviceTypeFor(row.device) === 'phone' ?
+          [[null, blocks], ['appropriate', []],
+            ['inappropriate', []]] :
           [[null, blocks]];
         calendar = {enabled: true, reason: null, views: {},
           inserted: 0, kept: 0, deleted: 0,

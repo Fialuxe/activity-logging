@@ -612,3 +612,21 @@ inventory, input/learning (productivity genre). Bumble is not
 decrease and Muse is not appropriate-by-list in Takuma's
 preset; lists are the owner's, changeable quickly from the
 phone because they change quickly.
+
+## Revert to per-item + cluster colour (2026-12-19)
+
+Takuma: persona/4-calendar duplication reverted. Competitors keep
+one timeline; judgement is colour/score, intervention separate.
+Phone blocks are per-item (per app), active >=3min (media-title
+exempt), single smartphone timeline + PC. Four clusters are a
+colour attribute only: Internet Browsing / Social・Work /
+Personal (LINE, Bumble) / Economy. Simulation on 2026-12-17/18
+vs 15-minute dominant slices: per-item >=3min 15/21 blocks,
+93-95% active coverage; cluster-merged 11/16; 15min slices
+11/17 after merging same-app neighbours but cut at clock
+boundaries, inflate spans to 15min, and hide short important
+items (Gmail/LINE/Calendar checks). Literature agrees: sessions
+are unlock-to-lock sequences and app episodes (van Berkel et al.
+CHI 2016; Zhu et al. 2018; Parry et al. primer), while 15-minute
+slots are a human-diary standardisation device (Japanese time-use
+surveys), not a natural boundary when exact logs exist.

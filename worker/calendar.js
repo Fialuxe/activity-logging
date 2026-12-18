@@ -397,15 +397,16 @@ export function eventBodyForBlock(device, date, block) {
   // Persona emphasis: decrease is the most visible thing on
   // the calendar (tomato + prefix), increase is basil, generic
   // smartphone use recedes (graphite).
-  const personaColor = {inappropriate: '11', decrease: '11',
-    appropriate: '10', increase: '10',
-    generic: '8'}[block.persona] || null;
-  const prefix = (block.persona === 'inappropriate' ||
-      block.persona === 'decrease') ? '▼ ' : '';
+  // Cluster colour (2026-12-19): judgement is an attribute,
+  // not duplicated calendar events.
+  const clusterColor = {'Internet Browsing': '9',
+    'Social・Work': '10', 'Personal': '3', 'Economy': '5',
+    'Other': '8'}[block.cluster] || null;
+  const prefix = '';
   return {
     summary: prefix + (detail && detail !== app ?
       `${app}: ${detail}` : app),
-    colorId: personaColor || colorIdForApp(block.app),
+    colorId: clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(block.display_start_ms ??

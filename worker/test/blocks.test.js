@@ -469,7 +469,7 @@ test('per-app blocks: no category merge across apps', () => {
   });
   const {blocks} = makeBlocks([
     rec('Chrome', 0, 10), rec('Google', 12, 20), rec('Chrome', 25, 40),
-    rec('Slack', 45, 50), rec('Gmail', 52, 54), rec('Slack', 56, 65),
+    rec('Slack', 45, 50), rec('Gmail', 52, 55), rec('Slack', 56, 65),
   ], {deviceType: 'phone'});
   assert.deepEqual(blocks.map((b) => b.app),
       ['Chrome', 'Google', 'Chrome', 'Slack', 'Gmail', 'Slack']);
@@ -513,7 +513,7 @@ test('adjacent apps stay separate blocks', () => {
   const {blocks} = makeBlocks([
     rec('Slack', 0, 8), rec('Docs', 8, 12), rec('Slack', 14, 23),
     rec('Bumble', 23, 26), rec('Slack', 26, 35),
-    rec('平戸バス', 40, 42),
+    rec('平戸バス', 40, 43),
   ], {deviceType: 'phone'});
   assert.deepEqual(blocks.map((b) => b.app),
       ['Slack', 'Docs', 'Slack', 'Bumble', 'Slack', '平戸バス']);
@@ -615,12 +615,12 @@ test('short search series merges into one joined-title block', () => {
       ['Google', 'Edge', 'Google']);
   // A long stretch breaks the series; intentional Edge stays alone.
   const long = makeBlocks([
-    rec('Google', 0, 2), rec('Edge', 2, 12), rec('Google', 12, 14),
+    rec('Google', 0, 3), rec('Edge', 3, 13), rec('Google', 13, 16),
   ], {deviceType: 'phone'}).blocks;
   assert.deepEqual(long.map((b) => b.app), ['Google', 'Edge', 'Google']);
   // Non-search app between short searches breaks the series.
   const broken = makeBlocks([
-    rec('Google', 0, 2), rec('Slack', 2, 12), rec('Edge', 12, 14),
+    rec('Google', 0, 3), rec('Slack', 3, 13), rec('Edge', 13, 16),
   ], {deviceType: 'phone'}).blocks;
   assert.deepEqual(broken.map((b) => b.app), ['Google', 'Slack', 'Edge']);
   // A lone short search stretch keeps ordinary detour behaviour.
@@ -661,8 +661,8 @@ test('brief Edge hop bridges a work series, personal does not', () => {
     input_active: true, passive: false, meta: {},
   });
   const {blocks} = makeBlocks([
-    rec('Slack', 0, 1), rec('Edge', 1, 1.2), rec('Gmail', 1.2, 2.5),
-    rec('LINE', 2.5, 3.5), rec('Slack', 3.5, 4.5), rec('Gmail', 4.5, 5.5),
+    rec('Slack', 0, 2), rec('Edge', 2, 2.2), rec('Gmail', 2.2, 4.5),
+    rec('LINE', 4.5, 7.5), rec('Slack', 7.5, 9.5), rec('Gmail', 9.5, 11.5),
   ], {deviceType: 'phone'});
   assert.deepEqual(blocks.map((b) => b.app),
       ['Slack, Gmail', 'LINE', 'Slack, Gmail']);
@@ -839,65 +839,28 @@ test('phone single line: overlapping apps never parallel', () => {
   }
 });
 
-test('persona 4-calendar: classification + long bars + views', () => {
-  // Owner preset: observed Slack/LINE, appropriate empty (Muse is
-  // NOT appropriate-by-list), decrease the game only (Bumble is
-  // NOT decrease). Calendar/Docs defaults are appropriate;
-  // game <=20min is observed, >20min inappropriate; video >60min
-  // inappropriate.
+test('persona reverted: per-item >=3min, cluster attribute, single view', () => {
   const persona = {enabled: true, observed: ['Slack', 'LINE'],
     appropriate: [], decrease: ['勉強より、パパ活。']};
   const {blocks} = makeBlocks([
-    rec(0, 5, 'Google'), rec(6, 5, 'Settings'), rec(12, 5, 'Calendar'),
-    rec(20, 10, 'Slack'), rec(32, 10, 'Bumble'), rec(45, 10, 'Muse'),
-    rec(57, 10, '勉強より、パパ活。'), rec(70, 5, 'Files by Google'),
+    rec(0, 5, 'Edge'), rec(6, 2, 'Gmail'), rec(9, 5, 'Slack'),
+    rec(15, 5, 'LINE'), rec(21, 5, 'Mercari'),
+    rec(27, 30, '勉強より、パパ活。'),
   ], {deviceType: 'phone', persona,
     windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
-  assert.deepEqual(blocks.map((b) => [b.app, b.persona]), [
-    ['Google', 'generic'], ['Settings', 'generic'],
-    ['Calendar', 'appropriate'], ['Slack', 'observed'],
-    ['Bumble', 'generic'], ['Muse', 'generic'],
-    ['勉強より、パパ活。', 'observed'],
-    ['Files by Google', 'generic'],
+  // Gmail 2min is below the several-minutes threshold; no
+  // persona tags, no generic bar, cluster is colour attribute.
+  assert.deepEqual(blocks.map((b) => [b.app, b.cluster, b.persona]), [
+    ['Edge', 'Internet Browsing', null],
+    ['Slack', 'Social・Work', null],
+    ['LINE', 'Personal', null],
+    ['Mercari', 'Economy', null],
+    ['勉強より、パパ活。', 'Personal', null],
   ]);
   const views = phoneCalendarViews(blocks, persona);
-  // One long スマホ利用 bar (gaps <=15min), timeline inside.
-  assert.equal(views.smartphone.length, 1);
-  assert.equal(views.smartphone[0].app, 'スマホ利用');
-  assert.ok(views.smartphone[0].timeline.length >= 5);
-  assert.deepEqual(views.appropriate.map((b) => b.app), ['Calendar']);
+  assert.equal(views.smartphone.length, blocks.length);
+  assert.deepEqual(views.appropriate, []);
   assert.deepEqual(views.inappropriate, []);
-  // Long game + long video are marked; short ones are not.
-  const long = makeBlocks([
-    rec(0, 30, '勉強より、パパ活。'), rec(40, 70, 'YouTube'),
-    rec(150, 30, 'YouTube'),
-  ], {deviceType: 'phone', persona,
-    windowStartMs: T0, windowEndMs: T0 + 200 * MIN}).blocks;
-  assert.deepEqual(long.map((b) => b.persona),
-      ['inappropriate', 'inappropriate', 'generic']);
-  // Genre attribute from the collector wins over heuristics.
-  const genred = makeBlocks([
-    rec(0, 30, 'SomeApp', {meta: {genre: 'game'}}),
-  ], {deviceType: 'phone', persona,
-    windowStartMs: T0, windowEndMs: T0 + 60 * MIN}).blocks;
-  assert.equal(genred[0].genre, 'game');
-  assert.equal(genred[0].persona, 'inappropriate');
-  // Aimless long stretch: >120min generic, nothing appropriate.
-  const aimless = makeBlocks(
-      [rec(0, 70, 'Google'), rec(75, 70, 'Settings')],
-      {deviceType: 'phone', persona,
-        windowStartMs: T0, windowEndMs: T0 + 180 * MIN}).blocks;
-  const aimlessViews = phoneCalendarViews(aimless, persona);
-  assert.equal(aimlessViews.inappropriate.length, 1);
-  assert.equal(aimlessViews.inappropriate[0].app, 'スマホ利用');
-  // Legacy increase list still means appropriate.
-  const inc = makeBlocks([rec(0, 10, 'Reader')],
-      {deviceType: 'phone',
-        persona: {enabled: true, observed: [], increase: ['Reader'],
-          decrease: []},
-        windowStartMs: T0, windowEndMs: T0 + 30 * MIN}).blocks;
-  assert.deepEqual(inc.map((b) => [b.app, b.persona]),
-      [['Reader', 'appropriate']]);
 });
 
 test('persona mode off by default: behaviour unchanged', () => {

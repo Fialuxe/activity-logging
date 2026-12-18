@@ -570,7 +570,7 @@ test('persona: env fallback, device-token-only auth, PUT overrides ' +
   const blocks = await callJson(env,
       '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
   assert.deepEqual(blocks.json.blocks.map((b) => [b.app, b.persona]),
-      [['Bumble', 'observed'], ['Muse', 'generic']]);
+      [['Bumble', null], ['Muse', null]]);
 });
 
 test('persona validation: cross-list duplicate, bad shapes rejected; ' +
