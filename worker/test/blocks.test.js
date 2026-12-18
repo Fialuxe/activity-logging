@@ -129,6 +129,33 @@ test('AFK marker >=5min cuts the overlapped span out of a block', () => {
       assert.equal(blocks[1].gap_before_kind, 'afk');
     });
 
+test('phone: screen-off gap with short use inside says both', () => {
+  // 2026-12-18 17:03-19:27 shape: long lock, short uses below
+  // the 3min phone threshold, then a real block. The gap must
+  // not read as pure screen-off.
+  const records = [
+    rec(0, 10, 'Game'),
+    {kind: 'lock', start_ms: T0 + 10 * MIN, end_ms: T0 + 100 * MIN},
+    rec(100, 1, 'Calendar'),
+    {kind: 'lock', start_ms: T0 + 101 * MIN, end_ms: T0 + 140 * MIN},
+    rec(140, 10, 'Muse'),
+  ];
+  const {blocks} = makeBlocks(records, {deviceType: 'phone'});
+  const muse = blocks.find((b) => b.app === 'Muse');
+  assert.equal(muse.gap_before_kind, 'lock_short_use');
+  // A sub-second blip inside the lock is not short use.
+  const blip = makeBlocks([
+    rec(0, 10, 'Game'),
+    {kind: 'lock', start_ms: T0 + 10 * MIN, end_ms: T0 + 100 * MIN},
+    {start_ms: T0 + 50 * MIN, end_ms: T0 + 50 * MIN + 500,
+      app: 'Silent Snap', kind: 'foreground'},
+    rec(100, 10, 'Muse'),
+  ], {deviceType: 'phone'});
+  assert.equal(
+      blip.blocks.find((b) => b.app === 'Muse').gap_before_kind,
+      'lock');
+});
+
 test('phone: no AFK trim (sessions end at screen-off)', () => {
       const records = [
         rec(0, 20, 'YouTube', {input_active: false, source: 'screentime'}),

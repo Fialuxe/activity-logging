@@ -1358,11 +1358,23 @@ function annotateBlocks(blocks, gapMarkers, opts, activity = []) {
     block.gap_before_ms = gapMs;
     block.gap_before_kind = gapMs ?
         classifyGap(gapStart, block.start_ms, gapMarkers) : null;
-    // Unknown gap with activity records inside = only short
-    // use below the block threshold, not missing recording.
-    if (block.gap_before_kind === 'unknown' && activity.some((r) =>
-      r.start_ms < block.start_ms && r.end_ms > gapStart)) {
+    // Activity strictly inside the gap = short use below the
+    // block threshold. A screen-off-dominated gap containing
+    // such use must say so: labelling 2026-12-18 17:02-19:27
+    // purely 画面OFF hid the 18:36/18:41/19:20 short uses.
+    // Require >=10s total: a 0.5s system blip inside an
+    // overnight lock (2026-12-18 01:49-12:09) is not short use.
+    const shortUseMs = gapMs ? activity
+        .filter((r) => r.start_ms >= gapStart &&
+            r.end_ms <= block.start_ms && r.end_ms > r.start_ms)
+        .reduce((sum, r) => sum + (r.end_ms - r.start_ms), 0) : 0;
+    const shortUseInside = shortUseMs >= 10_000;
+    if (shortUseInside && block.gap_before_kind === 'unknown') {
       block.gap_before_kind = 'short_use';
+    } else if (shortUseInside &&
+        ['screen_off', 'lock', 'sleep'].includes(
+            block.gap_before_kind)) {
+      block.gap_before_kind = `${block.gap_before_kind}_short_use`;
     }
     block.is_session_start = !prev || gapMs > opts.sessionGapMs;
     block.is_sphere_start = !prev || gapMs > opts.sphereGapMs;

@@ -442,6 +442,9 @@ const GAP_LABELS = {
   afk: '離席・無操作',
   idle: '離席・無操作',
   short_use: '短い利用のみ',
+  screen_off_short_use: '画面OFF＋短い利用のみ',
+  lock_short_use: '画面OFF（ロック）＋短い利用のみ',
+  sleep_short_use: '睡眠・画面OFF＋短い利用のみ',
   unknown: '記録なし',
 };
 
