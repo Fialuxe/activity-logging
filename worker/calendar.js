@@ -160,10 +160,16 @@ export function formatDurationJa(ms) {
  * @return {!Object}
  */
 const CATEGORY_LABELS = {
-  coding: '開発', unity: '開発', ai: 'AI対話', browsing: '調査・閲覧',
-  video: '動画視聴', music: '音楽', communication: 'コミュニケーション',
-  admin: '事務・メール', docs: '事務・メール', study: '学習',
-  shopping: '買い物', game: 'ゲーム', life: '生活', other: 'その他',
+  making: '制作・作業', dialogue: '相談・対話', research: '調べもの',
+  watching: '動画視聴', music: '音楽', lab: '研究室・連絡',
+  personal: '私的連絡', check: '確認・手続き', move: '移動',
+  rhythm: '生活リズム', study: '学習', shopping: '買い物',
+  game: 'ゲーム', other: 'その他',
+  // Pre-2026-12-18 stored blocks.
+  coding: '制作・作業', unity: '制作・作業', ai: '相談・対話',
+  browsing: '調べもの', video: '動画視聴',
+  communication: '連絡', admin: '確認・手続き', docs: '制作・作業',
+  life: '生活リズム',
 };
 
 /**
@@ -174,9 +180,11 @@ const CATEGORY_LABELS = {
  * 11 tomato.
  */
 const CATEGORY_COLORS = {
+  making: '9', dialogue: '3', research: '7', watching: '11',
+  music: '6', lab: '10', personal: '4', check: '5', move: '2',
+  rhythm: '2', study: '2', shopping: '4', game: '8', other: '8',
   coding: '9', unity: '9', ai: '3', browsing: '7', video: '11',
-  music: '6', communication: '10', admin: '5', docs: '5',
-  study: '2', shopping: '4', game: '8', life: '2', other: '8',
+  communication: '10', admin: '5', docs: '9', life: '2',
 };
 
 export function eventBodyForBlock(device, date, block) {
@@ -214,7 +222,7 @@ export function eventBodyForBlock(device, date, block) {
   return {
     summary: detail ? `${label}：${detail}` : label,
     colorId: CATEGORY_COLORS[block.category] ||
-        ((block.media_titles || []).length ? CATEGORY_COLORS.video : '8'),
+        ((block.media_titles || []).length ? CATEGORY_COLORS.watching : '8'),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(floorToSecondMs(block.start_ms)).toISOString(),

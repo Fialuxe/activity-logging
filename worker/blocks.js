@@ -55,6 +55,12 @@ export const DEFAULT_OPTIONS = {
   // Semantic merge (2026-12-18): adjacent blocks of the same
   // activity category merge across gaps up to this long.
   categoryMergeGapMs: 20 * 60_000,
+  // Edge foreground at/above this active time is intentional use
+  // (2026-12-18): it stays an independent block, never folded into
+  // or merged with neighbouring category blocks. Shorter Edge
+  // stretches fold/merge as before. 5min matches the AFK/absorb
+  // threshold already used in this pipeline.
+  edgeIndependentMs: 5 * 60_000,
   // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
   deviceType: 'pc',
 };
@@ -74,32 +80,45 @@ export const DEFAULT_RULES = [
   {
     field: 'domain',
     pattern: '(^|\\.)youtube\\.|(^|\\.)youtu\\.be$',
-    category: 'video',
+    category: 'watching',
   },
-  {field: 'domain', pattern: 'github\\.com$', category: 'coding'},
-  {field: 'domain', pattern: 'docs\\.google\\.com$', category: 'docs'},
-  {field: 'app', pattern: 'unity', category: 'unity'},
+  {field: 'domain', pattern: 'github\\.com$', category: 'making'},
+  {field: 'domain', pattern: 'docs\\.google\\.com$', category: 'making'},
+  {field: 'app', pattern: 'unity', category: 'making'},
   {
     field: 'app',
     pattern: 'code|visual studio|intellij|android studio',
-    category: 'coding',
+    category: 'making',
+  },
+  // Life units derived from 2026-12-17/18 records (DESIGN s20):
+  // lab contact and personal contact are different boundaries;
+  // transit apps mark movement, clock/alexa/sleep mark rhythm.
+  {field: 'app', pattern: '平戸バス|乗換|maps|transit', category: 'move'},
+  {
+    field: 'app',
+    pattern: 'clock|alexa|sleep|health|settings|files|play services',
+    category: 'rhythm',
+  },
+  {field: 'app', pattern: 'line|bumble|tinder|pairs', category: 'personal'},
+  {
+    field: 'app',
+    pattern: 'slack|discord|teams',
+    category: 'lab',
   },
   {
     field: 'app',
-    pattern: 'slack|discord|teams|line',
-    category: 'communication',
+    pattern: 'screentime bridge|nutrition bridge|activity log',
+    category: 'making',
   },
-  {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'browsing'},
-  {field: 'app', pattern: 'claude code', category: 'coding'},
-  {field: 'app', pattern: '\\bmuse\\b', category: 'ai'},
-  {field: 'app', pattern: 'gmail|mail|calendar|docs|drive|sheets|slides|notion', category: 'admin'},
-  {field: 'app', pattern: 'bumble|tinder|pairs', category: 'communication'},
-  {field: 'app', pattern: 'youtube|netflix|prime video|hulu|twitch', category: 'video'},
+  {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'research'},
+  {field: 'app', pattern: 'claude code', category: 'making'},
+  {field: 'app', pattern: '\\bmuse\\b', category: 'dialogue'},
+  {field: 'app', pattern: 'gmail|mail|calendar|drive|sheets|slides|notion|bank|証券|paypay|wallet', category: 'check'},
+  {field: 'app', pattern: 'docs', category: 'making'},
+  {field: 'app', pattern: 'youtube|netflix|prime video|hulu|twitch', category: 'watching'},
   {field: 'app', pattern: 'spotify|apple music|youtube music', category: 'music'},
-  {field: 'app', pattern: 'zoom|meet|webex', category: 'communication'},
-  {field: 'app', pattern: 'bank|証券|paypay|wallet', category: 'admin'},
-  {field: 'app', pattern: 'バス|clock|settings|files|alexa|play services|launcher', category: 'life'},
-  {field: 'app', pattern: 'google$', category: 'browsing'},
+  {field: 'app', pattern: 'zoom|meet|webex', category: 'lab'},
+  {field: 'app', pattern: 'google$', category: 'research'},
   {field: 'domain', pattern: 'spotify\\.|music\\.', category: 'music'},
   {field: 'domain', pattern: 'wikipedia|scholar|arxiv|qiita|zenn', category: 'study'},
   {field: 'title', pattern: 'amazon', category: 'shopping'},
@@ -107,19 +126,19 @@ export const DEFAULT_RULES = [
 
 /** Display labels for activity categories (calendar titles). */
 export const CATEGORY_LABELS = {
-  coding: '開発',
-  unity: '開発',
-  ai: 'AI対話',
-  browsing: '調査・閲覧',
-  video: '動画視聴',
+  making: '制作・作業',
+  dialogue: '相談・対話',
+  research: '調べもの',
+  watching: '動画視聴',
   music: '音楽',
-  communication: 'コミュニケーション',
-  admin: '事務・メール',
-  docs: '事務・メール',
+  lab: '研究室・連絡',
+  personal: '私的連絡',
+  check: '確認・手続き',
+  move: '移動',
+  rhythm: '生活リズム',
   study: '学習',
   shopping: '買い物',
   game: 'ゲーム',
-  life: '生活',
   other: 'その他',
 };
 
@@ -392,6 +411,22 @@ function activeMs(seg) {
 }
 
 /**
+ * Whether a segment/block is a protected independent Edge stretch:
+ * foreground (non-passive) Edge with at least edgeIndependentMs of
+ * active time. Such blocks are not folded into, absorbed by, or
+ * semantically merged with neighbours, and detours are not folded
+ * into them either, so their boundaries stay as recorded.
+ * @param {!Object} seg
+ * @param {!Object} opts
+ * @return {boolean}
+ */
+function isIndependentEdge(seg, opts) {
+  return Boolean(seg && !seg.passive && seg.app &&
+      /^(microsoft )?edge$/i.test(seg.app.trim()) &&
+      activeMs(seg) >= opts.edgeIndependentMs);
+}
+
+/**
  * Step 1: heartbeat merge. Same app+title (+domain) records whose gap
  * is <= heartbeatGapMs extend one segment; gaps <= floodMs also count
  * as active (flood). Overlapping records merge too.
@@ -606,7 +641,7 @@ function foldDetours(segments, gapMarkers, opts) {
     const cur = segments[i];
     const mid = segments[i + 1];
     const next = segments[i + 2];
-    if (mid && next &&
+    if (mid && next && !isIndependentEdge(cur, opts) &&
         identityKey(next) === identityKey(cur) &&
         mid.end_ms - mid.start_ms < opts.detourMaxMs &&
         mergeAllowed(next.start_ms - cur.end_ms,
@@ -634,7 +669,7 @@ function foldDetours(segments, gapMarkers, opts) {
     const block = aba[j];
     const isShort = block.end_ms - block.start_ms < opts.detourMaxMs;
     const prev = out[out.length - 1];
-    if (isShort && prev &&
+    if (isShort && prev && !isIndependentEdge(prev, opts) &&
         mergeAllowed(block.start_ms - prev.end_ms,
             classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
       prev.detours.push(detourNote(block), ...block.detours);
@@ -647,7 +682,7 @@ function foldDetours(segments, gapMarkers, opts) {
     // the previous block is beyond the distance cap (e.g. a short
     // block right after waking folds into the morning block, never
     // across the sleep gap into last night's block).
-    if (isShort && next &&
+    if (isShort && next && !isIndependentEdge(next, opts) &&
         next.end_ms - next.start_ms >= opts.detourMaxMs &&
         mergeAllowed(next.start_ms - block.end_ms,
             classifyGap(block.end_ms, next.start_ms, gapMarkers), opts)) {
@@ -693,6 +728,9 @@ function semanticMerge(blocks, opts, gapMarkers = []) {
     const cur = blocks[i];
     const next = blocks[i + 1];
     if (prev && next && prev.category && prev.category === next.category &&
+        !isIndependentEdge(prev, opts) && !isIndependentEdge(next, opts) &&
+        !isIndependentEdge(cur, opts) &&
+        !BOUNDARY_CATEGORIES.has(cur.category) &&
         cur.category !== prev.category &&
         activeMs(cur) < 5 * 60_000 &&
         next.start_ms - prev.end_ms <= 30 * 60_000) {
@@ -707,6 +745,7 @@ function semanticMerge(blocks, opts, gapMarkers = []) {
   for (const block of blocks) {
     const last = out[out.length - 1];
     if (last && last.category && block.category &&
+        !isIndependentEdge(last, opts) && !isIndependentEdge(block, opts) &&
         last.category === block.category &&
         block.start_ms - last.end_ms <= opts.categoryMergeGapMs &&
         block.start_ms - last.end_ms > -opts.categoryMergeGapMs &&
@@ -718,6 +757,65 @@ function semanticMerge(blocks, opts, gapMarkers = []) {
       last.detours.push(...block.detours);
       mergeTitles(last, block);
       if (!last.project && block.project) last.project = block.project;
+      last.parts.push(...(block.parts || [partOf(block)]));
+      last.passive = last.passive && block.passive;
+      continue;
+    }
+    block.parts = block.parts || [partOf(block)];
+    out.push(block);
+  }
+  return out;
+}
+
+/**
+ * Categories that bound a stretch of life rather than interleaving
+ * with work: personal contact, watching, movement and rhythm are
+ * never absorbed into a neighbouring work sphere (2026-12-18 data:
+ * Bumble folded into Slack, bus checks labelled generic life).
+ */
+const BOUNDARY_CATEGORIES = new Set(
+    ['personal', 'watching', 'move', 'rhythm']);
+/** Categories that interleave inside one work sphere. */
+const SPHERE_CATEGORIES = new Set(
+    ['making', 'dialogue', 'research', 'lab', 'check', 'study']);
+
+/**
+ * Step 4d: work-sphere merge. Real days interleave lab contact,
+ * docs, search, AI dialogue and mail checks inside one stretch
+ * (2026-12-18 12:09-13:51); category boundaries there are not life
+ * boundaries. Adjacent sphere blocks merge across a gap <= 15min
+ * when at least one side is a short interleaving piece (<10min
+ * active) — two long stretches of different kinds stay separate.
+ * Protected Edge and boundary categories break the sphere. The
+ * merged category is the dominant one by active time; parts keep
+ * the constituents for the description.
+ * @param {!Array<!Object>} blocks
+ * @param {!Object} opts
+ * @param {!Array<!Object>} gapMarkers
+ * @return {!Array<!Object>}
+ */
+function sphereMerge(blocks, opts, gapMarkers = []) {
+  const out = [];
+  for (const block of blocks) {
+    const last = out[out.length - 1];
+    const gap = last ? block.start_ms - last.end_ms : Infinity;
+    if (last && SPHERE_CATEGORIES.has(last.category) &&
+        SPHERE_CATEGORIES.has(block.category) &&
+        !isIndependentEdge(last, opts) && !isIndependentEdge(block, opts) &&
+        gap <= 15 * 60_000 && gap > -15 * 60_000 &&
+        Math.min(activeMs(last), activeMs(block)) < 10 * 60_000 &&
+        block.end_ms - last.start_ms <= 3 * 3600_000 &&
+        !['afk', 'sleep', 'screen_off'].includes(
+            classifyGap(last.end_ms, block.start_ms, gapMarkers))) {
+      const dominant = activeMs(block) > activeMs(last) ? block : last;
+      last.category = dominant.category;
+      last.app = dominant.app;
+      if (!last.project && block.project) last.project = block.project;
+      last.end_ms = Math.max(last.end_ms, block.end_ms);
+      last.intervals.push(...block.intervals);
+      last.flood_ms += block.flood_ms || 0;
+      last.detours.push(...block.detours);
+      mergeTitles(last, block);
       last.parts.push(...(block.parts || [partOf(block)]));
       last.passive = last.passive && block.passive;
       continue;
@@ -1018,7 +1116,7 @@ export function makeBlocks(records, options = {}) {
   // 3. classification.
   for (const seg of segments) {
     const {category, rescue} = classifyRecord(seg, rules);
-    seg.category = (seg.media_titles || []).length ? 'video' : category;
+    seg.category = (seg.media_titles || []).length ? 'watching' : category;
     seg.rescue = rescue;
   }
   // 4. noise drop, same-app merge, detour folding. Merge/fold can
@@ -1029,6 +1127,7 @@ export function makeBlocks(records, options = {}) {
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
   segments = semanticMerge(segments, opts, gapMarkers);
+  segments = sphereMerge(segments, opts, gapMarkers);
   segments.sort((a, b) => a.start_ms - b.start_ms);
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);

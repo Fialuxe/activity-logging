@@ -155,7 +155,7 @@ test('enabled sync inserts blocks with marker + active time, and ' +
   assert.ok(decodeURIComponent(listCall.url).includes(
       'activityLogMarker=activity-log:win-home:2026-12-17'));
   const [unityEvent] = [...mock.events.values()];
-  assert.equal(unityEvent.summary, '開発');
+  assert.equal(unityEvent.summary, '制作・作業');
   assert.match(unityEvent.description, /実利用 55分/);
   assert.match(unityEvent.description, /↪ amazon\.co\.jp 1分/);
   assert.match(unityEvent.description,

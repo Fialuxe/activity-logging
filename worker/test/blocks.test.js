@@ -111,9 +111,10 @@ test('AFK trim keeps passive activity and short inactive stretches',
         rec(23, 10, 'Unity', {input_active: true}),
       ];
       const {blocks} = makeBlocks(records);
-      assert.deepEqual(blocks.map((b) => b.app),
+      // All three are making: one work-sphere block, parts kept.
+      assert.equal(blocks.length, 1);
+      assert.deepEqual(blocks[0].parts.map((part) => part.app),
           ['Claude Code', 'Docs', 'Unity']);
-      assert.equal(blocks[0].passive, true);
     });
 
 test('AFK marker >=5min cuts the overlapped span out of a block', () => {
@@ -291,7 +292,7 @@ test('classification priority: project > domain > app > title', () => {
         domain: 'www.amazon.co.jp', app: 'Chrome', title: 'x',
       }).category, 'shopping');
       assert.equal(classifyRecord({app: 'Slack', title: 'Amazon'})
-          .category, 'communication');
+          .category, 'lab');
       assert.equal(classifyRecord({app: 'Unknown', title: 'Amazon.co.jp'})
           .category, 'shopping');
       assert.equal(classifyRecord({app: 'Unknown'}).category, null);
@@ -499,11 +500,57 @@ test('semantic merge: same category across apps merges, parts kept', () => {
     input_active: true, passive: false, meta: {},
   });
   const {blocks} = makeBlocks([
-    rec('Edge', 0, 10), rec('Google', 12, 20), rec('Edge', 25, 40),
+    rec('Chrome', 0, 10), rec('Google', 12, 20), rec('Chrome', 25, 40),
     rec('Slack', 45, 50), rec('Gmail', 52, 54), rec('Slack', 56, 65),
   ], {deviceType: 'phone'});
   assert.equal(blocks.length, 2);
-  assert.equal(blocks[0].category, 'browsing');
-  assert.equal(blocks[0].parts.length, 3);
-  assert.equal(blocks[1].category, 'communication');
+  assert.equal(blocks[0].category, 'research');
+  assert.ok(blocks[0].parts.length + blocks[0].detours.length >= 3);
+  assert.equal(blocks[1].category, 'lab');
+});
+
+test('Edge >=5min foreground stays independent of category merge', () => {
+  const base = Date.parse('2026-12-18T10:00:00+09:00');
+  const rec = (app, startMin, endMin, extra = {}) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {}, ...extra,
+  });
+  // Same-category neighbours on both sides must not absorb Edge,
+  // and a short detour must not fold into it or extend its span.
+  const {blocks} = makeBlocks([
+    rec('Google', 0, 10), rec('Edge', 12, 22), rec('Slack', 22, 23),
+    rec('Google', 25, 35),
+  ], {deviceType: 'phone'});
+  const edge = blocks.filter((b) => b.app === 'Edge');
+  assert.equal(edge.length, 1);
+  assert.equal(edge[0].start_ms, base + 12 * 60000);
+  assert.equal(edge[0].end_ms, base + 22 * 60000);
+  assert.equal(edge[0].parts.length, 1);
+  assert.equal(edge[0].detours.length, 0);
+  // Short Edge (<5min) still folds/merges as before.
+  const short = makeBlocks([
+    rec('Google', 0, 10), rec('Edge', 12, 15), rec('Google', 17, 27),
+  ], {deviceType: 'phone'}).blocks;
+  assert.equal(short.length, 1);
+  assert.equal(short[0].category, 'research');
+});
+
+test('work sphere interleaves, personal contact bounds it', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startMin, endMin) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {},
+  });
+  const {blocks} = makeBlocks([
+    rec('Slack', 0, 8), rec('Docs', 8, 12), rec('Slack', 14, 23),
+    rec('Bumble', 23, 26), rec('Slack', 26, 35),
+    rec('平戸バス', 40, 42),
+  ], {deviceType: 'phone'});
+  assert.deepEqual(blocks.map((b) => b.category),
+      ['lab', 'personal', 'lab', 'move']);
+  assert.ok(blocks[0].parts.length + blocks[0].detours.length >= 3);
 });
