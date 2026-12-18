@@ -25,8 +25,9 @@ Config (JSON), searched in this order:
   1. $ACTIVITY_LOG_CLAUDE_CONFIG (explicit path; mainly for tests)
   2. ~/.activity-log/claude-hooks.json
   3. claude-hooks.json next to this script
-Fields: device (required), token (required), endpoint (optional,
-defaults to the deployed Worker), timeout_seconds (optional),
+Fields: device (required), token (required), endpoint (your Worker's
+/ingest URL; the built-in default is only a placeholder, so set it),
+timeout_seconds (optional),
 sync (optional bool; when true, flush inline instead of detaching --
 used by tests and manual verification).
 
@@ -39,6 +40,8 @@ Manual modes (not used by Claude Code):
   --check   Print whether a usable config was found (never the token).
 """
 
+from __future__ import annotations
+
 import contextlib
 import datetime
 import json
@@ -48,8 +51,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any
 
 DEFAULT_ENDPOINT = "https://activity.example.workers.dev/ingest"
 APP_NAME = "Claude Code"
@@ -65,7 +69,7 @@ def state_dir() -> Path:
     return Path.home() / ".activity-log"
 
 
-def config_candidates() -> List[Path]:
+def config_candidates() -> list[Path]:
     """Returns config file paths in search order."""
     candidates = []
     env_path = os.environ.get("ACTIVITY_LOG_CLAUDE_CONFIG")
@@ -76,11 +80,16 @@ def config_candidates() -> List[Path]:
     return candidates
 
 
-def load_config() -> Optional[Dict[str, Any]]:
+def load_config() -> dict[str, Any] | None:
     """Loads and validates the config, or returns None if unusable.
 
     A config is usable only with non-empty string ``device`` and
-    ``token`` fields. ``endpoint`` defaults to DEFAULT_ENDPOINT.
+    ``token`` fields. ``endpoint`` falls back to DEFAULT_ENDPOINT, a
+    placeholder; real configs set it to their own Worker.
+
+    Returns:
+        The normalized config dict, or None if no candidate file holds
+        a usable config.
     """
     for path in config_candidates():
         try:
@@ -112,7 +121,7 @@ def load_config() -> Optional[Dict[str, Any]]:
     return None
 
 
-def project_name(cwd: Any) -> Optional[str]:
+def project_name(cwd: Any) -> str | None:
     """Returns the basename of a cwd path, handling / and \\ separators.
 
     Args:
@@ -128,13 +137,11 @@ def project_name(cwd: Any) -> Optional[str]:
 
 
 def isoformat(moment: datetime.datetime) -> str:
-    """Formats an aware datetime as ISO 8601 with offset, second precision
-    plus milliseconds when present."""
-    text = moment.isoformat(timespec="milliseconds")
-    return text
+    """Formats an aware datetime as ISO 8601 with milliseconds and offset."""
+    return moment.isoformat(timespec="milliseconds")
 
 
-def parse_iso(text: Any) -> Optional[datetime.datetime]:
+def parse_iso(text: Any) -> datetime.datetime | None:
     """Parses an ISO 8601 timestamp (accepting a trailing Z), or None."""
     if not isinstance(text, str):
         return None
@@ -152,14 +159,14 @@ def make_record(
     kind: str,
     start: datetime.datetime,
     end: datetime.datetime,
-    project: Optional[str],
+    project: str | None,
     passive: bool,
     input_active: bool,
-    meta: Dict[str, Any],
+    meta: dict[str, Any],
     idempotency_key: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Builds one record in the common ingest schema (DESIGN.md section 3)."""
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "device": device,
         "source": SOURCE,
         "kind": kind,
@@ -185,6 +192,13 @@ def file_lock(lock_path: Path, timeout: float = 0.5) -> Iterator[bool]:
     treated as stale (its owner was killed) and broken. On timeout the
     caller proceeds without the lock rather than blocking Claude Code;
     the worst case is a duplicated flush, which the server deduplicates.
+
+    Args:
+        lock_path: Lock file to create exclusively.
+        timeout: Seconds to keep retrying before giving up.
+
+    Yields:
+        True if the lock was acquired, False on timeout.
     """
     deadline = time.monotonic() + timeout
     acquired = False
@@ -214,7 +228,7 @@ def file_lock(lock_path: Path, timeout: float = 0.5) -> Iterator[bool]:
                 lock_path.unlink()
 
 
-def read_state(path: Path) -> Dict[str, Any]:
+def read_state(path: Path) -> dict[str, Any]:
     """Reads the per-session state dict; {} on any problem."""
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -224,7 +238,7 @@ def read_state(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def write_state(path: Path, state: Dict[str, Any], now_ts: float) -> None:
+def write_state(path: Path, state: dict[str, Any], now_ts: float) -> None:
     """Writes state atomically, pruning stale and excess entries."""
     fresh = {
         sid: entry
@@ -247,11 +261,11 @@ def write_state(path: Path, state: Dict[str, Any], now_ts: float) -> None:
 
 
 def build_record_for_event(
-    config: Dict[str, Any],
-    payload: Dict[str, Any],
+    config: dict[str, Any],
+    payload: dict[str, Any],
     now: datetime.datetime,
     state_path: Path,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Builds the record for one hook event, updating prompt state.
 
     UserPromptSubmit records a prompt point event and remembers the
@@ -278,7 +292,7 @@ def build_record_for_event(
     if not isinstance(session_id, str) or not session_id:
         session_id = "unknown"
     project = project_name(payload.get("cwd"))
-    meta: Dict[str, Any] = {"event": event, "session_id": session_id}
+    meta: dict[str, Any] = {"event": event, "session_id": session_id}
     now_iso = isoformat(now)
 
     if event == "UserPromptSubmit":
@@ -338,14 +352,14 @@ def build_record_for_event(
     )
 
 
-def append_to_queue(queue_path: Path, record: Dict[str, Any]) -> None:
+def append_to_queue(queue_path: Path, record: dict[str, Any]) -> None:
     """Appends one record as a JSON line to the queue file."""
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     with open(queue_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def read_queue(queue_path: Path) -> List[Dict[str, Any]]:
+def read_queue(queue_path: Path) -> list[dict[str, Any]]:
     """Reads queued records, skipping blank or corrupt lines."""
     records = []
     try:
@@ -366,7 +380,7 @@ def read_queue(queue_path: Path) -> List[Dict[str, Any]]:
 
 
 def post_records(
-    config: Dict[str, Any], records: List[Dict[str, Any]]
+    config: dict[str, Any], records: list[dict[str, Any]]
 ) -> bool:
     """POSTs records to /ingest in batches; True iff all were accepted.
 
@@ -416,12 +430,19 @@ def post_records(
     return True
 
 
-def flush_queue(config: Dict[str, Any], queue_path: Path) -> bool:
+def flush_queue(config: dict[str, Any], queue_path: Path) -> bool:
     """POSTs queued records and removes the accepted ones from the queue.
 
     Records appended while the POST was in flight are preserved by
     re-reading the queue and removing only the sent idempotency keys.
-    Returns True when the queue is empty afterwards.
+
+    Args:
+        config: Normalized config from load_config().
+        queue_path: The JSONL queue file.
+
+    Returns:
+        True when the queue is empty afterwards; False if records remain
+        or the queue lock could not be taken.
     """
     with file_lock(queue_path.with_suffix(".lock"), timeout=2.0) as locked:
         if not locked:
@@ -446,7 +467,7 @@ def flush_queue(config: Dict[str, Any], queue_path: Path) -> bool:
 
 def spawn_background_flush() -> None:
     """Starts a detached copy of this script in --flush mode."""
-    kwargs: Dict[str, Any] = {
+    kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -463,7 +484,7 @@ def spawn_background_flush() -> None:
         [sys.executable, os.path.abspath(__file__), "--flush"], **kwargs)
 
 
-def handle_hook_payload(payload: Dict[str, Any]) -> None:
+def handle_hook_payload(payload: dict[str, Any]) -> None:
     """Processes one hook payload: queue its record, then flush."""
     config = load_config()
     if config is None:
@@ -482,7 +503,7 @@ def handle_hook_payload(payload: Dict[str, Any]) -> None:
         spawn_background_flush()
 
 
-def main(argv: List[str]) -> int:
+def main(argv: list[str]) -> int:
     """Entry point. Hook mode always exits 0 and prints nothing."""
     if argv and argv[0] == "--flush":
         try:

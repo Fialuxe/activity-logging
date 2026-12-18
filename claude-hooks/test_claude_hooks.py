@@ -31,11 +31,13 @@ NOW = datetime.datetime(2026, 12, 18, 9, 0, 0,
 
 class ProjectNameTest(unittest.TestCase):
     def test_posix_and_windows_paths(self):
-        self.assertEqual(hook.project_name("/home/u/example-project"), "example-project")
+        self.assertEqual(
+            hook.project_name("/home/u/example-project"), "example-project")
         self.assertEqual(
             hook.project_name(r"C:\Users\u\activity-logging"),
             "activity-logging")
-        self.assertEqual(hook.project_name("/home/u/example-project/"), "example-project")
+        self.assertEqual(
+            hook.project_name("/home/u/example-project/"), "example-project")
 
     def test_missing(self):
         self.assertIsNone(hook.project_name(None))
@@ -82,7 +84,8 @@ class BuildRecordTest(unittest.TestCase):
         later = NOW + datetime.timedelta(minutes=7)
         record = self.build(
             {"hook_event_name": "Stop", "session_id": "s1",
-             "cwd": "/home/u/example-project", "last_assistant_message": "secret"},
+             "cwd": "/home/u/example-project",
+             "last_assistant_message": "secret"},
             now=later)
         self.assertEqual(record["kind"], "session")
         self.assertTrue(record["passive"])
@@ -214,7 +217,8 @@ class HarvestTest(unittest.TestCase):
         self.root = Path(self.tmp.name) / "projects"
         # Session s1: two bursts 2h apart -> two segments at 30min gap.
         write_jsonl(self.root / "-home-u-example-project" / "s1.jsonl", [
-            {"type": "user", "sessionId": "s1", "cwd": "/home/u/example-project",
+            {"type": "user", "sessionId": "s1",
+             "cwd": "/home/u/example-project",
              "timestamp": "2026-12-10T09:00:00.000Z",
              "message": {"content": "secret prompt"}},
             {"type": "assistant", "sessionId": "s1",
@@ -222,7 +226,8 @@ class HarvestTest(unittest.TestCase):
              "timestamp": "2026-12-10T09:05:00.000Z",
              "message": {"content": "secret reply"}},
             "corrupt line",
-            {"type": "user", "sessionId": "s1", "cwd": "/home/u/example-project",
+            {"type": "user", "sessionId": "s1",
+             "cwd": "/home/u/example-project",
              "timestamp": "2026-12-10T11:00:00.000Z"},
             {"type": "assistant", "sessionId": "s1",
              "timestamp": "2026-12-10T11:02:00.000Z"},
@@ -230,7 +235,8 @@ class HarvestTest(unittest.TestCase):
         ])
         # Subagent transcript must be ignored.
         write_jsonl(
-            self.root / "-home-u-example-project" / "s1" / "subagents" / "a.jsonl",
+            self.root / "-home-u-example-project" / "s1" / "subagents"
+            / "a.jsonl",
             [{"type": "assistant", "sessionId": "s1",
               "timestamp": "2026-12-10T23:00:00.000Z"}])
         # Session s2 on another day/project.

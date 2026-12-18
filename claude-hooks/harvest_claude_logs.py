@@ -49,6 +49,8 @@ Config is the same file the hook script uses (device/token/endpoint).
 nothing is queued locally -- re-running is safe by idempotency.
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
@@ -56,7 +58,7 @@ import os
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import claude_activity_hook as hook  # noqa: E402
@@ -64,7 +66,7 @@ import claude_activity_hook as hook  # noqa: E402
 SOURCE = "log-harvest"
 
 
-def parse_entry_timestamp(value: Any) -> Optional[datetime.datetime]:
+def parse_entry_timestamp(value: Any) -> datetime.datetime | None:
     """Parses a transcript timestamp: ISO string or epoch milliseconds."""
     if isinstance(value, (int, float)) and value > 0:
         # history.jsonl uses epoch ms; tolerate epoch seconds too.
@@ -75,7 +77,7 @@ def parse_entry_timestamp(value: Any) -> Optional[datetime.datetime]:
     return parsed.astimezone() if parsed is not None else None
 
 
-def scan_transcripts(root: Path) -> Dict[str, Dict[str, Any]]:
+def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
     """Collects per-session entry timestamps and cwd from transcripts.
 
     Args:
@@ -86,7 +88,7 @@ def scan_transcripts(root: Path) -> Dict[str, Dict[str, Any]]:
         entry_count: int, user_entry_count: int}. Corrupt lines and
         entries without a parseable timestamp are skipped.
     """
-    sessions: Dict[str, Dict[str, Any]] = {}
+    sessions: dict[str, dict[str, Any]] = {}
     if not root.is_dir():
         return sessions
     for path in sorted(root.rglob("*.jsonl")):
@@ -139,10 +141,10 @@ def scan_transcripts(root: Path) -> Dict[str, Dict[str, Any]]:
 
 
 def segment_timestamps(
-    timestamps: List[datetime.datetime], gap: datetime.timedelta
-) -> List[List[datetime.datetime]]:
+    timestamps: list[datetime.datetime], gap: datetime.timedelta
+) -> list[list[datetime.datetime]]:
     """Splits sorted timestamps into segments at gaps larger than `gap`."""
-    segments: List[List[datetime.datetime]] = []
+    segments: list[list[datetime.datetime]] = []
     for moment in timestamps:
         if segments and moment - segments[-1][-1] <= gap:
             segments[-1].append(moment)
@@ -153,10 +155,10 @@ def segment_timestamps(
 
 def session_records(
     device: str,
-    sessions: Dict[str, Dict[str, Any]],
+    sessions: dict[str, dict[str, Any]],
     gap_minutes: float,
-    since: Optional[datetime.datetime],
-) -> List[Dict[str, Any]]:
+    since: datetime.datetime | None,
+) -> list[dict[str, Any]]:
     """Builds one span record per session segment.
 
     Args:
@@ -202,12 +204,21 @@ def session_records(
 def history_records(
     device: str,
     history_path: Path,
-    since: Optional[datetime.datetime],
-) -> List[Dict[str, Any]]:
+    since: datetime.datetime | None,
+) -> list[dict[str, Any]]:
     """Builds prompt point records from history.jsonl (text never read).
 
     Only the timestamp, project path, and sessionId fields are used;
     the display/pastedContents fields carrying prompt text are ignored.
+
+    Args:
+        device: Device ID for the records.
+        history_path: Claude Code's history.jsonl.
+        since: Skip entries before this time; None keeps all.
+
+    Returns:
+        Point records (start == end) sorted by start; empty if the file
+        cannot be read.
     """
     records = []
     try:
@@ -246,7 +257,7 @@ def history_records(
     return records
 
 
-def parse_since(text: Optional[str]) -> Optional[datetime.datetime]:
+def parse_since(text: str | None) -> datetime.datetime | None:
     """Parses --since YYYY-MM-DD as local midnight, or None."""
     if not text:
         return None
@@ -255,7 +266,7 @@ def parse_since(text: Optional[str]) -> Optional[datetime.datetime]:
         day, datetime.time.min).astimezone()
 
 
-def main(argv: List[str]) -> int:
+def main(argv: list[str]) -> int:
     """Entry point; see module docstring for usage."""
     parser = argparse.ArgumentParser(
         description="Harvest Claude Code session spans from JSONL logs.")

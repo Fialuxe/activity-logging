@@ -88,9 +88,10 @@ are visible via `GET /records?device=<device>` with the read token.
 
 Config search order: `$ACTIVITY_LOG_CLAUDE_CONFIG`,
 `~/.activity-log/claude-hooks.json`, then `claude-hooks.json` next to
-the script. Optional config fields: `endpoint` (defaults to the
-deployed Worker), `timeout_seconds` (default 5), `sync` (flush inline
-instead of detaching; for debugging).
+the script. Set `endpoint` to your own Worker's `/ingest` URL (the
+built-in default is only a placeholder). Optional config fields:
+`timeout_seconds` (default 5), `sync` (flush inline instead of
+detaching; for debugging).
 
 ## cleanupPeriodDays
 
