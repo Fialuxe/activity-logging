@@ -7,7 +7,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>jp.mu.activity-agent</string>
+  <string>io.github.fialuxe.activity-agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>/Users/YOURNAME/activity-log/activity-agent</string>

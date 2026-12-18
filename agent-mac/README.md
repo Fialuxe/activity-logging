@@ -57,12 +57,12 @@ Windows版と同じ記録形式・同じconfig形式で、最前面のアプリ�
 
    ```sh
    # plist内の /Users/YOURNAME を自分のホームに書き換えてから:
-   cp jp.mu.activity-agent.plist ~/Library/LaunchAgents/
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/jp.mu.activity-agent.plist
+   cp io.github.fialuxe.activity-agent.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.fialuxe.activity-agent.plist
    ```
 
    止めるときは
-   `launchctl bootout gui/$(id -u)/jp.mu.activity-agent` です。
+   `launchctl bootout gui/$(id -u)/io.github.fialuxe.activity-agent` です。
    `KeepAlive`が付いているので、クラッシュしても再起動します。
 
 ## 動作確認
