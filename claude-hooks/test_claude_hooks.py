@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 """Unit tests for claude_activity_hook.py and harvest_claude_logs.py.
 
 Run: python3 -m unittest test_claude_hooks -v   (from this directory)

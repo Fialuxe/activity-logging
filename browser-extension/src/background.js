@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Activity-logging browser extension — background service worker
  * (DESIGN.md sections 5, 9, 11 step 5; one Chromium MV3 codebase for

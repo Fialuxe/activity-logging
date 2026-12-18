@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Pure logic for the activity-logging browser extension
  * (DESIGN.md sections 3, 5, 7, 9, 14; build step 5 in section 11).

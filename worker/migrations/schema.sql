@@ -1,3 +1,6 @@
+-- Copyright 2026 Fialuxe
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Activity-logging base (DESIGN.md sections 3, 6, 14).
 -- Apply with:
 --   wrangler d1 execute activity-logging --remote --file=migrations/schema.sql

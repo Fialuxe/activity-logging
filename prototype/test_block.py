@@ -1,3 +1,6 @@
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 from block import make_blocks, coverage
 def rec(s,e,app): return {"start":s,"end":e,"app":app}
 # synthetic PC day: Unity, 1min Amazon detour, back to Unity, long Slack, noise

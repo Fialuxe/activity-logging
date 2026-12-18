@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Block formation for the activity-logging base (DESIGN.md section 7,
  * with the section 14 additions). Pure deterministic code: records in,

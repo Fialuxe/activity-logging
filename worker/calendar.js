@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Google Calendar writer for the activity-logging base
  * (DESIGN.md sections 6, 7 step 8, 14-5).

@@ -1,3 +1,6 @@
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 """Block-formation prototype for the activity-logging base (DESIGN.md section 7).
 Pure deterministic code: records in, calendar blocks + coverage out.
 No network, no calendar writes. Records: dicts with start/end epoch sec, app, optional passive/input_active.

@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// Append-only JSONL queue on disk, same contract as the Windows agent:

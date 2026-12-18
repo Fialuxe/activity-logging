@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// On-disk config.json, same shape as the Windows agent's config so one

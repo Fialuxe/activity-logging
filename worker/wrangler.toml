@@ -1,3 +1,6 @@
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 # Activity-logging Worker — configuration template.
 # Full setup steps (D1 creation, schema, secrets, Google OAuth) are in
 # README.md. Never put real secret values in this file.

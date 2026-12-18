@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 // Activity agent for macOS (DESIGN.md sections 4, 5, 11 step 6).

@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// One interval in the common ingest schema (DESIGN.md section 3).

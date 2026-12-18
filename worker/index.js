@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Activity-logging base — receiving/processing Worker
  * (DESIGN.md sections 3, 6, 7, 9, 14, 16 server items).

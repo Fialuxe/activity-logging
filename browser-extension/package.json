@@ -1,8 +1,13 @@
 {
   "name": "activity-logging-browser-extension",
+  "description": "Chromium MV3 extension (Edge / Chrome) for the activity-logging base.",
+  "license": "Apache-2.0",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node --test"
-  },
-  "type": "module"
+  }
 }

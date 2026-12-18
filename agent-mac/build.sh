@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 # Builds the macOS activity agent and copies the binary next to this
 # script. Run on the Mac itself (Swift toolchain / Xcode required).
 set -eu

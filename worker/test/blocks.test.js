@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Tests for blocks.js (DESIGN.md section 7 + section 14 additions).
  * Times are epoch ms built from a JST morning base so durations read

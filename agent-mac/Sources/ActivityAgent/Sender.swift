@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// Posts queued records to {endpoint}/ingest and liveness pings to

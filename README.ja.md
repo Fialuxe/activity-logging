@@ -186,5 +186,4 @@ IssueとPull Requestを歓迎する。コードは各言語のGoogleコメント
 
 ## ライセンス
 
-ライセンスは所有者が決定する（TBD）。ライセンスファイルが追加
-されるまでは全権利留保とする。
+[Apache License, Version 2.0](LICENSE) で提供する。

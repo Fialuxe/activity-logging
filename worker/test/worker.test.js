@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Tests for the activity-logging Worker (index.js): auth separation,
  * ingest idempotency, exclusion list, domain stripping, heartbeat

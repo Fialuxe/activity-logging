@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 """Claude Code hook that records activity timestamps to the ingest Worker.
 
 Registered for the UserPromptSubmit, SessionStart, SessionEnd, and Stop

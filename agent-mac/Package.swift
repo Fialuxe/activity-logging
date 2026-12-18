@@ -1,4 +1,7 @@
 // swift-tools-version:5.7
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 import PackageDescription
 
 let package = Package(

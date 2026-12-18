@@ -197,5 +197,4 @@ Swift, Kotlin). Please run the component tests before submitting
 
 ## License
 
-License to be decided by the owner (TBD). Until a license file is
-added, all rights are reserved.
+Licensed under the [Apache License, Version 2.0](LICENSE).

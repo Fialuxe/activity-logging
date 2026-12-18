@@ -1,1 +1,13 @@
-{"name":"activity-logging-worker","private":true,"scripts":{"test":"node --test"},"type":"module"}
+{
+  "name": "activity-logging-worker",
+  "description": "Cloudflare Worker for the activity-logging base: ingest, block formation, and Google Calendar output.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

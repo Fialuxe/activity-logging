@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Fialuxe
+# SPDX-License-Identifier: Apache-2.0
+
 """Harvests past Claude Code session spans from local JSONL transcripts.
 
 Scans ~/.claude/projects/**/*.jsonl (skipping subagents/ transcripts,

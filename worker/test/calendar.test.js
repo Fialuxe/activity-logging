@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Tests for calendar.js with a mocked fetch: disabled configuration
  * (no network, no fake writes), enabled sync (token exchange, list by

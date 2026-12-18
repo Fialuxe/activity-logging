@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 // Command activity-agent is a Windows foreground-activity logger for the
 // activity-logging base (see ../DESIGN.md).
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Tests for the browser extension's pure logic (src/logic.js):
  * domain stripping, exclusion matching, interval building (change /

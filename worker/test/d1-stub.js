@@ -1,3 +1,6 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * In-memory D1 stub for tests, backed by node:sqlite (Node 24) with
  * the real migrations/schema.sql applied, so SQL errors, UNIQUE
