@@ -181,6 +181,9 @@ and ambient sound on the same timeline as everything else.
 
 - [DESIGN.md](DESIGN.md) — the full design: purpose, schema,
   platform matrix, blocking algorithm, privacy, cost, build order.
+  It is written in Japanese. Code comments cite it as "§N" or
+  "section N" for traceability; each comment also states its reason
+  on its own, so the code can be read without it.
 - Component READMEs: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
   [agent-mac](agent-mac/README.md) ·
@@ -189,11 +192,15 @@ and ambient sound on the same timeline as everything else.
 
 ## Contributing
 
-Issues and pull requests are welcome. Code follows Google's comment
-style and naming conventions for each language (JavaScript, Go,
-Swift, Kotlin). Please run the component tests before submitting
-(`node --test` in `worker/`, `go test ./...` in `agent-windows/`,
-`swift test` in `agent-mac/`).
+Issues and pull requests are welcome. Code follows the Google style
+guide for each language (JavaScript, Go, Swift, Python), including
+its comment and naming conventions. Please run the component tests
+before submitting:
+
+- `node --test` in `worker/` and in `browser-extension/`
+- `go test ./...` in `agent-windows/`
+- `swift test` in `agent-mac/`
+- `python3 -m unittest` in `claude-hooks/` and in `prototype/`
 
 ## License
 

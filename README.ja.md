@@ -179,10 +179,14 @@ span/active分離を含むブロック化、カバレッジ、差分Calendar
 
 ## Contributing
 
-IssueとPull Requestを歓迎する。コードは各言語のGoogleコメント
-様式・命名規約（JavaScript、Go、Swift、Kotlin）に従う。提出前に
-コンポーネントのテストを実行すること（`worker/` で `node --test`、
-`agent-windows/` で `go test ./...`、`agent-mac/` で `swift test`）。
+IssueとPull Requestを歓迎する。コードは各言語（JavaScript、Go、
+Swift、Python）のGoogleスタイルガイドに従い、コメント様式と命名規約
+もそれに揃える。提出前にコンポーネントのテストを実行すること:
+
+- `worker/` と `browser-extension/` で `node --test`
+- `agent-windows/` で `go test ./...`
+- `agent-mac/` で `swift test`
+- `claude-hooks/` と `prototype/` で `python3 -m unittest`
 
 ## ライセンス
 
