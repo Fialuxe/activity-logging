@@ -41,7 +41,10 @@ Three things make it more than a screen-time report:
   for as long as it is installed, on every machine and browser you
   put it in. Even incognito use becomes visible as time: an
   "Incognito" block shows that it happened and for how long, never
-  what was viewed.
+  what was viewed. On the phone, where browser extensions do not
+  reach, the media session does this job: what is playing — title
+  and source app — is recorded event-driven, so a video watched in
+  a phone browser lands on the calendar with its title.
 - **Detours stay visible.** One app per block, never
   over-fragmented: a short detour folds into the neighbouring
   block, a long one stands on its own. Span and actual foreground
@@ -132,7 +135,7 @@ Recording everything only works because the data is yours:
 
 | Layer | Component | Role |
 |---|---|---|
-| Base | ScreenTime Bridge (Android) | Phone app sessions, same-day and daily, plus heartbeat |
+| Base+Detail | ScreenTime Bridge (Android) | Phone app sessions, same-day and daily, plus heartbeat; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
 | Base | [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, window title, idle, lock; launchd |
 | Base | [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app, window title, idle; autostart |
 | Detail | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3: domains, audible flag, exclusion list |

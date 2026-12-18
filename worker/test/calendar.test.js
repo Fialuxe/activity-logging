@@ -245,3 +245,11 @@ test('diff sync: unchanged day performs zero calendar writes',
       assert.equal(third.inserted.length, 1);
       assert.equal(third.deleted.length, 1);
     });
+
+test('eventBodyForBlock: media title in summary, window title stays out', () => {
+  const body = eventBodyForBlock('android', DATE, block(0, 30, 'Edge', {
+    media_titles: ['Some Video'],
+  }));
+  assert.equal(body.summary, 'Edge: Some Video');
+  assert.ok(!body.description.includes('Secret window title'));
+});

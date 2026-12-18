@@ -133,9 +133,11 @@ export function formatDurationJa(ms) {
 }
 
 /**
- * Builds the Calendar event body for one block. Title = app name;
- * description = active time (section 14: span alone misleads),
- * detour notes, category, marker. No window-title text (14-5).
+ * Builds the Calendar event body for one block. Title = app name,
+ * plus the Claude Code prompt head or the media-session playing
+ * title when present (owner's choice); description = active time
+ * (section 14: span alone misleads), project, detour notes,
+ * category, marker. No other window-title text (14-5).
  * @param {string} device
  * @param {string} date
  * @param {!Object} block
@@ -143,6 +145,7 @@ export function formatDurationJa(ms) {
  */
 export function eventBodyForBlock(device, date, block) {
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
+  if (block.project) lines.push(`プロジェクト: ${block.project}`);
   if (block.span_ms > block.active_ms + 60_000) {
     lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
   }
@@ -154,8 +157,11 @@ export function eventBodyForBlock(device, date, block) {
   if (block.detour_candidate) lines.push('detour候補');
   if (block.category) lines.push(`カテゴリ: ${block.category}`);
   lines.push(markerFor(device, date));
+  const head = block.app === 'Claude Code' ?
+    (block.titles || []).find((t) => t) || block.title :
+    (block.media_titles || []).find((t) => t) || null;
   return {
-    summary: block.app || '不明',
+    summary: head ? `${block.app}: ${head}` : (block.app || '不明'),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(block.start_ms).toISOString(),

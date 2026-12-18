@@ -403,3 +403,17 @@ test('launcher list is configurable', () => {
     deviceType: 'phone', launcherPackages: ['com.example.home'],
   }).blocks, []);
 });
+
+test('media-session title rides the foreground block of the same app', () => {
+  const day = [
+    rec(0, 30, 'Edge', {title: 'com.microsoft.emmx',
+      meta: {package: 'com.microsoft.emmx'}}),
+    rec(2, 20, 'Edge', {title: 'Some Video', passive: true,
+      input_active: false,
+      meta: {package: 'com.microsoft.emmx', source: 'media-session'}}),
+  ];
+  const {blocks} = makeBlocks(day, {deviceType: 'phone'});
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].app, 'Edge');
+  assert.deepEqual(blocks[0].media_titles, ['Some Video']);
+});

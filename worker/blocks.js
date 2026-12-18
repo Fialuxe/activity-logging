@@ -324,6 +324,10 @@ function segmentFrom(r) {
     app: r.app,
     title: r.title,
     titles: r.title ? [r.title] : [],
+    // Media-session detail layer: playing titles, shown on the
+    // calendar block like the Claude Code prompt head.
+    media_titles: (r.meta && r.meta.source === 'media-session' && r.title) ?
+      [r.title] : [],
     domain: r.domain,
     project: r.project,
     kind: r.kind,
@@ -500,6 +504,9 @@ function mergeSameApp(segments, gapMarkers, opts) {
         for (const t of seg.titles) {
           if (!last.titles.includes(t)) last.titles.push(t);
         }
+        for (const t of seg.media_titles || []) {
+          if (!last.media_titles.includes(t)) last.media_titles.push(t);
+        }
         last.passive = last.passive && seg.passive;
         continue;
       }
@@ -557,6 +564,9 @@ function foldDetours(segments, gapMarkers, opts) {
       cur.detours.push(detourNote(mid), ...next.detours);
       for (const t of next.titles) {
         if (!cur.titles.includes(t)) cur.titles.push(t);
+      }
+      for (const t of next.media_titles || []) {
+        if (!cur.media_titles.includes(t)) cur.media_titles.push(t);
       }
       aba.push(cur);
       i += 3;
@@ -703,6 +713,7 @@ function toBlock(seg) {
     app: seg.app,
     title: seg.title,
     titles: seg.titles.slice(0, 20),
+    media_titles: (seg.media_titles || []).slice(0, 20),
     domain: seg.domain,
     project: seg.project,
     category: seg.category ?? null,
