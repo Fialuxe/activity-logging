@@ -68,6 +68,22 @@ export const DEFAULT_OPTIONS = {
   // "Google, Edge". Gaps between them must also be short.
   searchSeriesMaxMs: 3 * 60_000,
   searchSeriesGapMs: 2 * 60_000,
+  // Pattern detection (2026-12-19): rapid A-B-A(-B...) alternation
+  // is one round-trip episode; passive media overlapping a
+  // different foreground app is parallel playback, not that
+  // app's own title. See detectRoundTrips/attachParallelMedia.
+  roundTripGapMs: 90_000,
+  roundTripSegmentMaxMs: 3 * 60_000,
+  roundTripSpanMaxMs: 20 * 60_000,
+  parallelMediaTitleMinMs: 60_000,
+  // Short communication exception (2026-12-19): a LINE exchange
+  // finishes in ~30s, under the 3min phone threshold, but carries
+  // many actions (interactions, notification-seen, in-app
+  // transitions, rapid unlock-reply-lock fragments). Keep it as
+  // its own block when action count/density passes.
+  shortCommMinMs: 10_000,
+  shortCommActionMin: 5,
+  shortCommDensityPerMin: 6,
   // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
   deviceType: 'pc',
 };
@@ -444,6 +460,11 @@ function segmentFrom(r) {
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
     detours: [],
+    parallel_media: [],
+    pattern: null,
+    action_count: ((r.meta && r.meta.interactions) || 0) +
+        ((r.meta && r.meta.transitions) || 0),
+    action_exception: false,
   };
 }
 
@@ -499,6 +520,9 @@ function heartbeatMerge(records, opts) {
       if (gap > 0 && gap <= opts.floodMs) last.flood_ms += gap;
       last.end_ms = Math.max(last.end_ms, r.end_ms);
       last.intervals.push([r.start_ms, r.end_ms]);
+      last.action_count = (last.action_count || 0) +
+          ((r.meta && r.meta.interactions) || 0) +
+          ((r.meta && r.meta.transitions) || 0);
       last.passive = last.passive && r.passive;
       if (r.input_active === true) last.input_active = true;
       else if (last.input_active === null) last.input_active = r.input_active;
@@ -616,6 +640,7 @@ function mergeSameApp(segments, gapMarkers, opts) {
   for (const seg of segments) {
     const last = out[out.length - 1];
     if (last && !last.search_series && !seg.search_series &&
+        !last.pattern && !seg.pattern &&
         identityKey(last) === identityKey(seg)) {
       const gapMs = seg.start_ms - last.end_ms;
       const gapKind = classifyGap(last.end_ms, seg.start_ms, gapMarkers);
@@ -631,6 +656,7 @@ function mergeSameApp(segments, gapMarkers, opts) {
           if (!last.media_titles.includes(t)) last.media_titles.push(t);
         }
         last.context = mergeContext(last.context, seg.context);
+        mergeParallelMedia(last, seg);
         last.passive = last.passive && seg.passive;
         continue;
       }
@@ -640,6 +666,17 @@ function mergeSameApp(segments, gapMarkers, opts) {
   return out;
 }
 
+/** Merges parallel-media notes (dedupe by app+title+start). */
+function mergeParallelMedia(dst, src) {
+  dst.parallel_media = dst.parallel_media || [];
+  for (const item of src.parallel_media || []) {
+    if (!dst.parallel_media.some((x) => x.app === item.app &&
+        x.title === item.title && x.start_ms === item.start_ms)) {
+      dst.parallel_media.push(item);
+    }
+  }
+}
+
 /**
  * Copies titles/media titles from one segment into another.
  * @param {!Object} dst
@@ -647,6 +684,7 @@ function mergeSameApp(segments, gapMarkers, opts) {
  */
 function mergeTitles(dst, src) {
   dst.context = mergeContext(dst.context, src.context);
+  mergeParallelMedia(dst, src);
   for (const t of src.titles || []) {
     if (!dst.titles.includes(t)) dst.titles.push(t);
   }
@@ -674,6 +712,8 @@ function detourNote(seg) {
         (seg.app === 'Claude Code' ?
           (seg.titles || []).find((t) => t) : null) || null,
     detour_candidate: false,
+    passive: Boolean(seg.passive),
+    media_title: (seg.media_titles || []).find((t) => t) || null,
   };
 }
 
@@ -725,7 +765,8 @@ const SEARCH_DOMAIN =
  * @return {?string}
  */
 function shortSeriesOf(seg, opts) {
-  if (seg.passive || activeMs(seg) >= opts.searchSeriesMaxMs) {
+  if (seg.passive || seg.action_exception ||
+      activeMs(seg) >= opts.searchSeriesMaxMs) {
     return null;
   }
   const series = opts.series || DEFAULT_SERIES;
@@ -835,6 +876,232 @@ function mergeShortSeries(segments, gapMarkers, opts) {
   return out;
 }
 
+
+/**
+ * Short communication exception (2026-12-19): duration alone
+ * undervalues messaging — a LINE exchange is done in ~30s.
+ * A short (<3min, >=10s) foreground segment of a messaging
+ * app (work/personal series) with enough actions is kept as
+ * its own block instead of folding into a neighbour or falling
+ * under the phone threshold. Actions = user-interaction +
+ * notification-seen + in-app transitions (sessionizeEvents),
+ * plus heartbeat fragments as a proxy for legacy records
+ * (rapid unlock-reply-lock shows as many short fragments).
+ * @param {!Array<!Object>} segments
+ * @param {!Object} opts
+ * @return {!Array<!Object>} Same segments, marked in place.
+ */
+function markShortCommunication(segments, opts) {
+  if (opts.deviceType !== 'phone') return segments;
+  for (const seg of segments) {
+    if (seg.passive || !seg.app) continue;
+    // Messaging apps only: Drive/Docs/Gmail fragments are
+    // document work, not a short exchange.
+    if (!/^(line|slack|bumble|messenger|facebook messenger|whatsapp|telegram|signal|discord|instagram|threads|microsoft teams|teams|chatwork|google chat)$/i
+        .test(seg.app.trim())) continue;
+    const active = activeMs(seg);
+    if (active < opts.shortCommMinMs ||
+        active >= (opts.minPhoneBlockMs ?? 3 * 60_000)) continue;
+    const actions = (seg.action_count || 0) +
+        Math.max(0, (seg.intervals || []).length - 1);
+    seg.action_count = actions;
+    const density = actions / (active / 60_000);
+    if (actions >= opts.shortCommActionMin ||
+        (actions >= 3 && density >= opts.shortCommDensityPerMin)) {
+      seg.action_exception = true;
+    }
+  }
+  return segments;
+}
+
+/**
+ * Parallel passive media (2026-12-19): a media-session segment
+ * (video/audio playing) overlapping a DIFFERENT foreground app
+ * is parallel playback — e.g. foreground Muse while an Edge
+ * video plays in the background. Folding it in as a detour made
+ * the calendar title "Muse: <video title>", as if Muse were
+ * the video. Instead the media note attaches to the foreground
+ * segment as parallel_media (exact overlap range kept), the
+ * media segment leaves the main thread, and calendar.js marks
+ * title/description as 並行再生. Media whose own app is
+ * foreground (watching in Edge) stays an ordinary block.
+ * Generalized: any passive segment mostly inside a foreground
+ * segment is parallel detail; media gets the explicit note,
+ * other passive detail keeps flowing to detour/timeline notes
+ * flagged passive (rendered （並行）).
+ * @param {!Array<!Object>} segments Sorted.
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function attachParallelMedia(segments, opts) {
+  const foreground = segments.filter((s) => !s.passive && s.app);
+  const out = [];
+  for (const seg of segments) {
+    const mediaTitle = (seg.media_titles || []).find((t) => t);
+    if (!seg.passive || !mediaTitle) {
+      out.push(seg);
+      continue;
+    }
+    let best = null;
+    let bestOverlap = 0;
+    for (const fg of foreground) {
+      if (fg.app === seg.app) continue;
+      const overlap = Math.min(fg.end_ms, seg.end_ms) -
+          Math.max(fg.start_ms, seg.start_ms);
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        best = fg;
+      }
+    }
+    const span = seg.end_ms - seg.start_ms;
+    if (best && bestOverlap >= Math.min(span, 30_000) &&
+        bestOverlap >= span * 0.5) {
+      best.parallel_media = best.parallel_media || [];
+      best.parallel_media.push({
+        app: seg.app,
+        title: mediaTitle,
+        start_ms: Math.max(best.start_ms, seg.start_ms),
+        end_ms: Math.min(best.end_ms, seg.end_ms),
+        overlap_ms: bestOverlap,
+        // Short parallel clips are description detail only; a
+        // 12s clip must not hijack a 20min block's title.
+        in_title: bestOverlap >= opts.parallelMediaTitleMinMs,
+      });
+      continue; // Leaves the main thread; note carries it.
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+/**
+ * Whether two apps belong to the same short-stretch series
+ * (search/work/personal): those sequences already merge into a
+ * joined-title series block, so round-trip detection leaves
+ * them alone.
+ * @param {string} a
+ * @param {string} b
+ * @param {!Object} opts
+ * @return {boolean}
+ */
+function seriesNameOfApp(app, opts) {
+  const series = opts.series || DEFAULT_SERIES;
+  const found = series.find((s) =>
+    s.apps.some((x) => x.toLowerCase() === app.toLowerCase()));
+  return found ? found.name : null;
+}
+
+function sameSeriesPair(a, b, opts) {
+  const nameA = seriesNameOfApp(a, opts);
+  const nameB = seriesNameOfApp(b, opts);
+  if (nameA && nameA === nameB) return true;
+  // Work and personal communication never merge (2026-12-18:
+  // Slack and LINE are different purposes), round-trips included.
+  const pair = new Set([nameA, nameB]);
+  return pair.has('work-communication') &&
+      pair.has('personal-communication');
+}
+
+/**
+ * Round-trip episodes (2026-12-19): rapid A-B-A / A-B-A-B
+ * alternation between exactly two foreground apps (e.g.
+ * Muse ⇄ Calendar checking while talking) is one episode,
+ * split from its surroundings and titled "A ⇄ B" with the
+ * switch count, instead of B folding invisibly into A.
+ * Criteria keep ordinary detours out: every segment short
+ * (<= roundTripSegmentMaxMs), gaps rapid (<= roundTripGapMs),
+ * whole episode within roundTripSpanMaxMs, at least 3 segments
+ * (2 switches), total active >= 2min. Same-series pairs are
+ * series blocks, not round-trips. Constituents survive as
+ * timeline detour notes in chronological order.
+ * @param {!Array<!Object>} segments Sorted.
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function detectRoundTrips(segments, opts) {
+  const eligible = (seg) => Boolean(seg && !seg.passive && seg.app &&
+      !seg.search_series && !seg.pattern && !seg.action_exception &&
+      activeMs(seg) >= 3_000 &&
+      !/^(settings|files by google)$/i.test(seg.app.trim()) &&
+      seg.end_ms - seg.start_ms <= opts.roundTripSegmentMaxMs &&
+      !(seg.media_titles || []).length);
+  const out = [];
+  let i = 0;
+  while (i < segments.length) {
+    if (!eligible(segments[i])) {
+      out.push(segments[i]);
+      i += 1;
+      continue;
+    }
+    const apps = [segments[i].app];
+    let j = i;
+    while (j + 1 < segments.length && eligible(segments[j + 1])) {
+      const next = segments[j + 1];
+      if (next.app === segments[j].app) break;
+      if (!apps.includes(next.app)) {
+        if (apps.length >= 2) break;
+        if (sameSeriesPair(apps[0], next.app, opts)) break;
+        apps.push(next.app);
+      }
+      if (next.start_ms - segments[j].end_ms > opts.roundTripGapMs) {
+        break;
+      }
+      if (next.end_ms - segments[i].start_ms >
+          opts.roundTripSpanMaxMs) break;
+      j += 1;
+    }
+    const run = segments.slice(i, j + 1);
+    const totalActive = run.reduce((sum, s) => sum + activeMs(s), 0);
+    const singleReturn = run.length === 3 &&
+        activeMs(run[1]) <= 60_000 &&
+        run[2].end_ms - run[0].start_ms <= 10 * 60_000;
+    if (apps.length !== 2 || totalActive < 2 * 60_000 ||
+        (run.length < 4 && !singleReturn)) {
+      out.push(segments[i]);
+      i += 1;
+      continue;
+    }
+    const [a, b] = apps;
+    const episode = {
+      ...run[0],
+      app: `${a} ⇄ ${b}`,
+      apps: [a, b],
+      domain: null,
+      project: null,
+      title: null,
+      titles: [],
+      media_titles: [],
+      start_ms: run[0].start_ms,
+      end_ms: Math.max(...run.map((s) => s.end_ms)),
+      intervals: run.flatMap((s) => s.intervals),
+      flood_ms: run.reduce((sum, s) => sum + (s.flood_ms || 0), 0),
+      detours: [],
+      parallel_media: [],
+      passive: false,
+      pattern: {
+        type: 'round-trip',
+        apps: [a, b],
+        switches: run.length - 1,
+        counts: {
+          [a]: run.filter((s) => s.app === a).length,
+          [b]: run.filter((s) => s.app === b).length,
+        },
+      },
+    };
+    for (const seg of run) {
+      episode.detours.push(detourNote(seg), ...seg.detours);
+      mergeTitles(episode, seg);
+      // Media titles of constituents stay parallel notes, never
+      // the episode's own title.
+      episode.media_titles = [];
+    }
+    episode.detours.sort((x, y) => x.start_ms - y.start_ms);
+    out.push(episode);
+    i = j + 1;
+  }
+  return out;
+}
+
 /**
  * Step 4b: detour folding. A-B-A with B < detourMaxMs folds B into
  * the A block as a note (A-to-A distance within the merge cap).
@@ -856,6 +1123,8 @@ function foldDetours(segments, gapMarkers, opts) {
     const mid = segments[i + 1];
     const next = segments[i + 2];
     if (mid && next && !cur.search_series && !mid.search_series &&
+        !cur.pattern && !mid.pattern && !next.pattern &&
+        !mid.action_exception &&
         !next.search_series &&
         !isIndependentEdge(cur, opts) &&
         identityKey(next) === identityKey(cur) &&
@@ -873,6 +1142,8 @@ function foldDetours(segments, gapMarkers, opts) {
         if (!cur.media_titles.includes(t)) cur.media_titles.push(t);
       }
       cur.context = mergeContext(cur.context, next.context);
+      mergeParallelMedia(cur, mid);
+      mergeParallelMedia(cur, next);
       aba.push(cur);
       i += 3;
     } else {
@@ -886,10 +1157,11 @@ function foldDetours(segments, gapMarkers, opts) {
     const block = aba[j];
     // A merged search series is one activity row even when its
     // total span is short; do not fold it into a neighbour.
-    const isShort = !block.search_series &&
+    const isShort = !block.search_series && !block.pattern &&
+        !block.action_exception &&
         block.end_ms - block.start_ms < opts.detourMaxMs;
     const prev = out[out.length - 1];
-    if (isShort && prev && !prev.search_series &&
+    if (isShort && prev && !prev.search_series && !prev.pattern &&
         !isIndependentEdge(prev, opts) &&
         mergeAllowed(block.start_ms - prev.end_ms,
             classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
@@ -903,7 +1175,7 @@ function foldDetours(segments, gapMarkers, opts) {
     // the previous block is beyond the distance cap (e.g. a short
     // block right after waking folds into the morning block, never
     // across the sleep gap into last night's block).
-    if (isShort && next && !next.search_series &&
+    if (isShort && next && !next.search_series && !next.pattern &&
         !isIndependentEdge(next, opts) &&
         next.end_ms - next.start_ms >= opts.detourMaxMs &&
         mergeAllowed(next.start_ms - block.end_ms,
@@ -994,11 +1266,14 @@ function resolveDominant(blocks, opts) {
           overlap >= (block.end_ms - block.start_ms) * 0.8;
       if (overlap < weakerSpan / 2 && !passiveInside) continue;
       if (strength(block) > strength(kept) && !kept.search_series &&
+          !kept.pattern &&
           !isIndependentEdge(kept, opts)) {
         block.detours.push(detourNote(kept), ...kept.detours);
         mergeTitles(block, kept);
         out.splice(out.indexOf(kept), 1, block);
-      } else if (!block.search_series && !isIndependentEdge(block, opts)) {
+      } else if (!block.search_series && !block.pattern &&
+          !block.action_exception &&
+          !isIndependentEdge(block, opts)) {
         kept.detours.push(detourNote(block), ...block.detours);
         mergeTitles(kept, block);
       } else {
@@ -1058,7 +1333,8 @@ function singleLinePhone(blocks, opts) {
   const importance = (b) =>
     ((b.media_titles || []).length ? 4 : 0) +
     ((b.titles || []).length ? 2 : 0) +
-    (isIndependentEdge(b, opts) ? 3 : 0) +
+    (isIndependentEdge(b, opts) ? 3 : 0) + (b.pattern ? 3 : 0) +
+    (b.action_exception ? 3 : 0) +
     (b.passive ? 0 : 1);
   const strength = (b) => importance(b) * 3600_000 + activeMs(b);
   const sorted = [...blocks].sort((a, b) =>
@@ -1129,6 +1405,7 @@ function timelineFor(seg) {
     active_ms: d.active_ms,
     detour: true,
     detour_candidate: Boolean(d.detour_candidate),
+    parallel: Boolean(d.passive),
   }));
   if (!seg.apps) {
     // Main-app stretches: own intervals with detour spans cut
@@ -1447,6 +1724,10 @@ function toBlock(seg) {
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
     persona: null,
+    pattern: seg.pattern || null,
+    parallel_media: seg.parallel_media || [],
+    action_count: seg.action_count || 0,
+    action_exception: Boolean(seg.action_exception),
     cluster: clusterFor(seg),
     genre: seg.genre || genreFor(seg),
   };
@@ -1548,7 +1829,7 @@ export function sessionizeEvents(events, windowEndMs) {
   const sorted = [...events].sort((a, b) =>
     a.start_ms - b.start_ms || a.end_ms - b.end_ms);
   const out = [];
-  let current = null; // {app,title,source,device,start_ms,interactions}
+  let current = null; // {app,title,source,device,start_ms,interactions,transitions}
   let screenOffSince = null;
   let lockedSince = null;
   const services = new Map(); // package -> {app,start_ms,source,device}
@@ -1564,6 +1845,7 @@ export function sessionizeEvents(events, windowEndMs) {
         input_active: current.interactions > 0, passive: false,
         meta: {package: current.title,
           interactions: current.interactions,
+          transitions: current.transitions || 0,
           sessionized_from: 'event'}});
     }
     current = null;
@@ -1581,10 +1863,14 @@ export function sessionizeEvents(events, windowEndMs) {
     const pkg = (r.meta && r.meta.package) || r.title;
     switch (type) {
       case 'activity_resumed':
-        if (pkg && (!current || current.title !== pkg)) {
+        if (pkg && current && current.title === pkg) {
+          // In-app transition (chat list -> thread -> ...):
+          // action evidence for short communication episodes.
+          current.transitions = (current.transitions || 0) + 1;
+        } else if (pkg) {
           closeCurrent(t);
           current = {app: r.app, title: pkg, start_ms: t,
-            interactions: 0, record: base(r)};
+            interactions: 0, transitions: 0, record: base(r)};
         }
         break;
       case 'activity_paused':
@@ -1796,6 +2082,13 @@ export function makeBlocks(records, options = {}) {
   // 2. AFK trim.
   segments = afkTrim(segments, gapMarkers, opts);
   segments.sort((a, b) => a.start_ms - b.start_ms);
+  // Pattern detection runs on the heartbeat sequence, before
+  // same-app merging and noise drop erase the alternation
+  // (short Calendar checks between Muse stretches are the
+  // pattern, not noise to drop first).
+  segments = markShortCommunication(segments, opts);
+  segments = attachParallelMedia(segments, opts);
+  segments = detectRoundTrips(segments, opts);
   // 3. noise drop, same-app merge, detour folding. Merge/fold can
   // create new same-app adjacencies, so run merge once more after.
   segments = mergeSameApp(segments, gapMarkers, opts);
@@ -1820,7 +2113,9 @@ export function makeBlocks(records, options = {}) {
     // neighbours. Media-title blocks are exempt (important on top).
     segments = segments.filter((seg) =>
       activeMs(seg) >= (opts.minPhoneBlockMs ?? 3 * 60_000) ||
-      (seg.media_titles || []).length > 0);
+      (seg.media_titles || []).length > 0 || seg.pattern ||
+      seg.action_exception ||
+      (seg.parallel_media || []).some((m) => m.in_title));
     segments = applyPersona(segments, opts);
   }
   segments.sort((a, b) => a.start_ms - b.start_ms);

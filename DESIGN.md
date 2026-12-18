@@ -630,3 +630,33 @@ are unlock-to-lock sequences and app episodes (van Berkel et al.
 CHI 2016; Zhu et al. 2018; Parry et al. primer), while 15-minute
 slots are a human-diary standardisation device (Japanese time-use
 surveys), not a natural boundary when exact logs exist.
+
+## Pattern detection: round-trips, parallel media, short exchanges (2026-12-19)
+
+Cluster colour stays; three patterns are detected server-side on
+the heartbeat sequence, before same-app merging and noise drop
+erase the alternation:
+
+- Round-trip episode: rapid A-B-A / A-B-A-B alternation between
+  exactly two foreground apps (each segment <=3min, gaps <=90s,
+  span <=20min, >=4 segments or a single quick return with the
+  middle <=1min, total active >=2min) becomes one block titled
+  "A ⇄ B" with switch count in the description, split from its
+  surroundings; constituents stay as the chronological timeline.
+  Same-series pairs stay series blocks; work/personal
+  communication never merges (Slack ⇄ LINE stays separate).
+- Parallel media: a media-session segment overlapping a
+  different foreground app attaches as parallel_media with the
+  exact overlap range; title marks 並行 only when overlap
+  >=1min (a 12s clip must not hijack a 20min block), description
+  always carries 並行再生 with times. Foreground video keeps its
+  own "App: title" block. Other passive detail folded into a
+  block is flagged （並行） in the timeline.
+- Short communication exception: a messaging exchange (LINE
+  etc.) finishes in ~30s, under the 3min phone threshold.
+  A 10s-3min messaging segment with >=5 actions, or >=3 actions
+  at >=6/min density, is kept as its own block. Actions =
+  user-interaction + notification-seen + in-app transitions
+  (counted in sessionizeEvents) + heartbeat fragments as the
+  legacy proxy (rapid unlock-reply-lock). Document apps
+  (Drive/Docs/Gmail) are not messaging and get no exception.

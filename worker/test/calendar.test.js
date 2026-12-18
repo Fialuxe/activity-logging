@@ -454,3 +454,36 @@ test('displayTimes singleLine: smartphone spans never overlap', () => {
     assert.ok(out[i].display_start_ms >= out[i - 1].display_end_ms);
   }
 });
+
+test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
+    'switch count in description', () => {
+  const parallel = eventBodyForBlock('android', DATE,
+      block(0, 10, 'Muse', {
+        parallel_media: [{app: 'Edge', title: 'Some Video',
+          start_ms: T0 + MIN, end_ms: T0 + 6 * MIN,
+          overlap_ms: 5 * MIN, in_title: true}],
+      }));
+  assert.equal(parallel.summary,
+      'Muse（並行: Edge「Some Video」）');
+  assert.ok(parallel.description.includes('並行再生: Edge'));
+  const shortClip = eventBodyForBlock('android', DATE,
+      block(0, 20, 'Muse', {
+        parallel_media: [{app: 'Edge', title: 'Clip',
+          start_ms: T0 + MIN, end_ms: T0 + MIN + 12_000,
+          overlap_ms: 12_000, in_title: false}],
+        detours: [{app: 'Edge', title: 'Clip',
+          media_title: 'Clip', start_ms: T0 + MIN,
+          end_ms: T0 + MIN + 12_000, active_ms: 12_000}],
+      }));
+  assert.equal(shortClip.summary, 'Muse');
+  const trip = eventBodyForBlock('android', DATE,
+      block(0, 4, 'Muse ⇄ Calendar', {
+        apps: ['Muse', 'Calendar'],
+        pattern: {type: 'round-trip',
+          apps: ['Muse', 'Calendar'], switches: 4,
+          counts: {Muse: 3, Calendar: 2}},
+      }));
+  assert.equal(trip.summary, 'Muse ⇄ Calendar');
+  assert.ok(trip.description.includes('往復: Muse ⇄ Calendar'));
+  assert.ok(trip.description.includes('4回切替'));
+});

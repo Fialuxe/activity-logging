@@ -871,3 +871,111 @@ test('persona mode off by default: behaviour unchanged', () => {
   assert.ok(blocks.every((b) => b.persona === null));
   assert.ok(!blocks.some((b) => b.app === 'スマホ利用'));
 });
+
+test('round-trip: Muse ⇄ Calendar alternation is one episode, ' +
+    'split from surroundings', () => {
+      const phone = {device: 'android', source: 'screentime-bridge'};
+      const records = [
+        rec(0, 10, 'Slack', phone),
+        rec(10, 1, 'Muse', phone),
+        rec(11, 0.3, 'Calendar', phone),
+        rec(11.3, 1, 'Muse', phone),
+        rec(12.3, 0.3, 'Calendar', phone),
+        rec(12.6, 1, 'Muse', phone),
+        rec(20, 10, 'Edge', phone),
+      ];
+      const {blocks} = makeBlocks(records, {deviceType: 'phone'});
+      const episode = blocks.find((b) => b.pattern);
+      assert.ok(episode, JSON.stringify(blocks.map((b) => b.app)));
+      assert.equal(episode.app, 'Muse ⇄ Calendar');
+      assert.equal(episode.pattern.type, 'round-trip');
+      assert.equal(episode.pattern.switches, 4);
+      assert.deepEqual(episode.pattern.apps, ['Muse', 'Calendar']);
+      // Constituents survive chronologically in the timeline.
+      assert.deepEqual(episode.timeline.map((e) => e.app),
+          ['Muse', 'Calendar', 'Muse', 'Calendar', 'Muse']);
+      assert.ok(blocks.some((b) => b.app === 'Slack'));
+      assert.ok(blocks.some((b) => b.app === 'Edge'));
+    });
+
+test('round-trip: single long detour A-B-A stays a detour, ' +
+    'work/personal never merge', () => {
+      const phone = {device: 'android', source: 'screentime-bridge'};
+      const detour = makeBlocks([
+        rec(0, 10, 'Muse', phone),
+        rec(10, 1, 'Calendar', phone),
+        rec(11, 10, 'Muse', phone),
+      ], {deviceType: 'phone'}).blocks;
+      assert.equal(detour.filter((b) => b.pattern).length, 0);
+      const swap = makeBlocks([
+        rec(0, 1, 'Slack', phone), rec(1, 1, 'LINE', phone),
+        rec(2, 1, 'Slack', phone), rec(3, 1, 'LINE', phone),
+        rec(4, 1, 'Slack', phone),
+      ], {deviceType: 'phone'}).blocks;
+      assert.equal(swap.filter((b) => b.pattern).length, 0);
+    });
+
+test('parallel media: video playing behind Muse attaches as ' +
+    'parallel_media, not Muse media title', () => {
+      const phone = {device: 'android', source: 'screentime-bridge'};
+      const records = [
+        rec(0, 10, 'Muse', phone),
+        rec(1, 5, 'Edge', {...phone, passive: true,
+          title: 'Some Video',
+          meta: {source: 'media-session',
+            package: 'com.microsoft.emmx'}}),
+      ];
+      const {blocks} = makeBlocks(records, {deviceType: 'phone'});
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].app, 'Muse');
+      assert.deepEqual(blocks[0].media_titles, []);
+      assert.equal(blocks[0].parallel_media.length, 1);
+      assert.equal(blocks[0].parallel_media[0].app, 'Edge');
+      assert.equal(blocks[0].parallel_media[0].title, 'Some Video');
+      assert.equal(blocks[0].parallel_media[0].in_title, true);
+    });
+
+test('parallel media: short clip is description-only, ' +
+    'foreground video stays its own block', () => {
+      const phone = {device: 'android', source: 'screentime-bridge'};
+      const short = makeBlocks([
+        rec(0, 20, 'Muse', phone),
+        rec(1, 0.2, 'Edge', {...phone, passive: true,
+          title: 'Clip',
+          meta: {source: 'media-session',
+            package: 'com.microsoft.emmx'}}),
+      ], {deviceType: 'phone'}).blocks;
+      assert.equal(short[0].parallel_media[0].in_title, false);
+      const watching = makeBlocks([
+        rec(0, 10, 'Edge', phone),
+        rec(0, 10, 'Edge', {...phone, passive: true,
+          title: 'Some Video',
+          meta: {source: 'media-session',
+            package: 'com.microsoft.emmx'}}),
+      ], {deviceType: 'phone'}).blocks;
+      assert.ok(watching.some((b) =>
+        (b.media_titles || []).includes('Some Video')));
+      assert.equal(watching.flatMap((b) => b.parallel_media).length, 0);
+    });
+
+test('short communication: 30s LINE exchange with many actions ' +
+    'kept under 3min threshold; low-action short LINE is not', () => {
+  const phone = {device: 'android', source: 'screentime-bridge'};
+  const busy = makeBlocks([
+    rec(0, 10, 'Slack', phone),
+    rec(10, 0.5, 'LINE', {...phone,
+      meta: {package: 'jp.naver.line.android', interactions: 4,
+        transitions: 3}}),
+    rec(20, 10, 'Edge', phone),
+  ], {deviceType: 'phone'}).blocks;
+  const line = busy.find((b) => b.app === 'LINE');
+  assert.ok(line, JSON.stringify(busy.map((b) => b.app)));
+  assert.equal(line.action_exception, true);
+  assert.ok(line.action_count >= 5);
+  const quiet = makeBlocks([
+    rec(0, 10, 'Slack', phone),
+    rec(10, 0.5, 'LINE', phone),
+    rec(20, 10, 'Edge', phone),
+  ], {deviceType: 'phone'}).blocks;
+  assert.equal(quiet.some((b) => b.app === 'LINE'), false);
+});

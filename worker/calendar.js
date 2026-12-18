@@ -282,7 +282,12 @@ export function titleDetailForBlock(block) {
     if (head) return head;
   }
   for (const detour of block.detours || []) {
-    if (detour.title) return detour.title;
+    // A folded media title from another app is parallel
+    // playback, not this block's title (2026-12-19).
+    if (detour.title && !(detour.media_title &&
+        detour.app && detour.app !== block.app)) {
+      return detour.title;
+    }
   }
   for (const detour of block.detours || []) {
     const label = detour.domain || detour.app;
@@ -337,6 +342,18 @@ export function eventBodyForBlock(device, date, block) {
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
   if (block.project) lines.push(`プロジェクト: ${block.project}`);
   if (block.genre) lines.push(`ジャンル: ${block.genre}`);
+  if (block.action_exception) {
+    lines.push(`操作: ${block.action_count}回（短いやり取り）`);
+  }
+  if (block.pattern && block.pattern.type === 'round-trip') {
+    lines.push(`往復: ${block.pattern.apps.join(' ⇄ ')}` +
+        `（${block.pattern.switches}回切替）`);
+  }
+  for (const media of block.parallel_media || []) {
+    lines.push(`並行再生: ${media.app}「${media.title}」 ` +
+        `${formatTimeJst(media.start_ms)}–` +
+        `${formatTimeJst(media.end_ms)}`);
+  }
   const ctx = block.context;
   if (ctx) {
     if (ctx.cwd) lines.push(`作業ディレクトリ: ${ctx.cwd}`);
@@ -372,7 +389,8 @@ export function eventBodyForBlock(device, date, block) {
         }));
   for (const entry of timeline) {
     const label = entry.title ? `${entry.app}「${entry.title}」` : entry.app;
-    const candidate = entry.detour_candidate ? '（detour候補）' : '';
+    const candidate = (entry.detour_candidate ? '（detour候補）' : '') +
+        (entry.parallel ? '（並行）' : '');
     const time = entry.start_ms != null ?
       `${formatTimeJst(entry.start_ms)} ` : '';
     lines.push(`${time}${label} ${formatDurationJa(entry.active_ms)}` +
@@ -403,9 +421,12 @@ export function eventBodyForBlock(device, date, block) {
     'Social・Work': '10', 'Personal': '3', 'Economy': '5',
     'Other': '8'}[block.cluster] || null;
   const prefix = '';
+  const parallelTitle = (block.parallel_media || [])
+      .find((m) => m.in_title);
   return {
-    summary: prefix + (detail && detail !== app ?
-      `${app}: ${detail}` : app),
+    summary: prefix + (parallelTitle ?
+      `${app}（並行: ${parallelTitle.app}「${parallelTitle.title}」）` :
+      (detail && detail !== app ? `${app}: ${detail}` : app)),
     colorId: clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
