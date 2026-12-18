@@ -112,6 +112,8 @@ func (s *Sender) Heartbeat(ctx context.Context) error {
 	return s.post(ctx, "/heartbeat", body)
 }
 
+// post sends body as JSON to {endpoint}{path} with the device token and
+// returns an error for any non-2xx response.
 func (s *Sender) post(ctx context.Context, path string, body any) error {
 	data, err := json.Marshal(body)
 	if err != nil {

@@ -194,7 +194,8 @@ func (b *Builder) Observe(s Sample) []Record {
 	switch {
 	case kind == kindAFK && reason == "idle":
 		// Retroactive trim: the user actually stopped at last input,
-		// not when the 5-minute threshold crossed (§7 RescueTime方式).
+		// not when the 5-minute threshold crossed (§7; RescueTime does the
+		// same).
 		boundary = s.At.Add(-s.Idle)
 	case b.cur.kind == kindAFK && kind == kindForeground:
 		// Input resumed Idle ago. But if the previous sample was still
@@ -265,9 +266,11 @@ func (b *Builder) closeAt(end time.Time) (Record, bool) {
 	return rec, true
 }
 
-func truncateRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
+// truncateRunes cuts s to at most limit runes (not bytes), so
+// multi-byte titles are never split mid-character.
+func truncateRunes(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
 		return s
 	}
-	return string([]rune(s)[:max])
+	return string([]rune(s)[:limit])
 }

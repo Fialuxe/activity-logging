@@ -19,7 +19,7 @@ import (
 // (poll 2-5s in §5, batch send, heartbeat for the dead-man switch §14-2).
 type Config struct {
 	// Device is the terminal ID used in every record, e.g.
-	// "win-home", "win-laptop", "win-university" (DESIGN.md §3, §4).
+	// "win-home", "win-laptop", "win-desktop" (DESIGN.md §3, §4).
 	Device string `json:"device"`
 	// Endpoint is the base URL of the ingest Worker, without a path:
 	// records go to {endpoint}/ingest, liveness to {endpoint}/heartbeat.
@@ -134,6 +134,7 @@ func parseConfig(data []byte) (Config, error) {
 	return cfg, nil
 }
 
+// loadConfig reads and parses config.json at path.
 func loadConfig(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -144,8 +145,8 @@ func loadConfig(path string) (Config, error) {
 
 // resolveQueueDir picks where queue.jsonl and agent.log live:
 // an explicit override wins, then %LOCALAPPDATA%\activity-log, then the
-// exe directory (portable use, e.g. a university PC profile where
-// LOCALAPPDATA may not persist; DESIGN.md §4).
+// exe directory (portable use, e.g. a shared or roaming PC profile
+// where LOCALAPPDATA may not persist; DESIGN.md §4).
 func resolveQueueDir(override, localAppData, exeDir string) string {
 	if override != "" {
 		return override

@@ -3,14 +3,18 @@
 
 //go:build windows
 
-package main
-
 // Windows platform layer: Win32 via syscall, stdlib only, no cgo.
 // Everything here uses standard-user APIs — no admin, no hooks
 // (DESIGN.md §4, §5). The pure logic in interval.go/queue.go/sender.go
 // does not depend on this file, so it is unit-tested on Linux; this
 // file is verified by cross-compilation and still needs a check on a
 // real Windows machine (see README).
+//
+// Win32 cleanup calls (CloseHandle, CloseDesktop, RegCloseKey,
+// MessageBoxW, ...) deliberately ignore their results: there is no
+// useful recovery if they fail.
+
+package main
 
 import (
 	"fmt"
@@ -26,22 +30,22 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	advapi32 = syscall.NewLazyDLL("advapi32.dll")
 
-	procGetForegroundWindow      = user32.NewProc("GetForegroundWindow")
-	procGetWindowTextLengthW     = user32.NewProc("GetWindowTextLengthW")
-	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
-	procGetWindowThreadProcessID = user32.NewProc("GetWindowThreadProcessId")
-	procGetClassNameW            = user32.NewProc("GetClassNameW")
-	procGetLastInputInfo         = user32.NewProc("GetLastInputInfo")
-	procOpenInputDesktop         = user32.NewProc("OpenInputDesktop")
-	procGetUserObjectInfoW       = user32.NewProc("GetUserObjectInformationW")
-	procCloseDesktop             = user32.NewProc("CloseDesktop")
-	procMessageBoxW              = user32.NewProc("MessageBoxW")
+	procGetForegroundWindow       = user32.NewProc("GetForegroundWindow")
+	procGetWindowTextLengthW      = user32.NewProc("GetWindowTextLengthW")
+	procGetWindowTextW            = user32.NewProc("GetWindowTextW")
+	procGetWindowThreadProcessID  = user32.NewProc("GetWindowThreadProcessId")
+	procGetClassNameW             = user32.NewProc("GetClassNameW")
+	procGetLastInputInfo          = user32.NewProc("GetLastInputInfo")
+	procOpenInputDesktop          = user32.NewProc("OpenInputDesktop")
+	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
+	procCloseDesktop              = user32.NewProc("CloseDesktop")
+	procMessageBoxW               = user32.NewProc("MessageBoxW")
 
-	procOpenProcess               = kernel32.NewProc("OpenProcess")
-	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
-	procCloseHandle               = kernel32.NewProc("CloseHandle")
-	procGetTickCount              = kernel32.NewProc("GetTickCount")
-	procCreateMutexW              = kernel32.NewProc("CreateMutexW")
+	procOpenProcess                = kernel32.NewProc("OpenProcess")
+	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
+	procCloseHandle                = kernel32.NewProc("CloseHandle")
+	procGetTickCount               = kernel32.NewProc("GetTickCount")
+	procCreateMutexW               = kernel32.NewProc("CreateMutexW")
 
 	procRegCreateKeyExW = advapi32.NewProc("RegCreateKeyExW")
 	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
@@ -141,7 +145,7 @@ func isLocked() bool {
 	defer procCloseDesktop.Call(h)
 	buf := make([]uint16, 256)
 	var needed uint32
-	ret, _, _ := procGetUserObjectInfoW.Call(
+	ret, _, _ := procGetUserObjectInformationW.Call(
 		h, uoiName,
 		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)*2),
 		uintptr(unsafe.Pointer(&needed)),
@@ -152,6 +156,8 @@ func isLocked() bool {
 	return decodeUTF16(buf) != "Default"
 }
 
+// windowText returns the window's title, capped at 4096 UTF-16 units,
+// or "" when it has none.
 func windowText(hwnd uintptr) string {
 	length, _, _ := procGetWindowTextLengthW.Call(hwnd)
 	if length == 0 {
@@ -168,6 +174,7 @@ func windowText(hwnd uintptr) string {
 	return decodeUTF16(buf[:copied])
 }
 
+// windowClassName returns the window's class name, or "" on failure.
 func windowClassName(hwnd uintptr) string {
 	buf := make([]uint16, 256)
 	copied, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
@@ -177,6 +184,9 @@ func windowClassName(hwnd uintptr) string {
 	return decodeUTF16(buf[:copied])
 }
 
+// processImageBaseName returns the exe file name (e.g. "Code.exe") of
+// the process pid. It fails for elevated processes when the agent runs
+// unelevated.
 func processImageBaseName(pid uint32) (string, error) {
 	h, _, err := procOpenProcess.Call(processQueryLimitedInformation, 0, uintptr(pid))
 	if h == 0 {
@@ -185,7 +195,7 @@ func processImageBaseName(pid uint32) (string, error) {
 	defer procCloseHandle.Call(h)
 	buf := make([]uint16, 1024)
 	size := uint32(len(buf))
-	ret, _, err := procQueryFullProcessImageName.Call(
+	ret, _, err := procQueryFullProcessImageNameW.Call(
 		h, 0,
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&size)),
@@ -248,6 +258,8 @@ func installAutostart(exePath string) error {
 	return nil
 }
 
+// uninstallAutostart removes the Run-key entry added by
+// installAutostart. Removing an absent entry is not an error.
 func uninstallAutostart() error {
 	h, err := openRunKey(false)
 	if err != nil {
@@ -265,6 +277,10 @@ func uninstallAutostart() error {
 	return nil
 }
 
+// openRunKey opens HKCU\...\CurrentVersion\Run for writing, creating
+// it when create is true. When create is false and the key does not
+// exist, it returns a zero handle and no error. The caller closes a
+// non-zero handle.
 func openRunKey(create bool) (uintptr, error) {
 	sub := utf16EncodeZ(runKeyPath)
 	var h uintptr
@@ -311,11 +327,13 @@ func notify(title, message string, isError bool) {
 	)
 }
 
+// utf16EncodeZ encodes s as a NUL-terminated UTF-16 string for Win32.
 func utf16EncodeZ(s string) []uint16 {
 	encoded := utf16.Encode([]rune(s))
 	return append(encoded, 0)
 }
 
+// decodeUTF16 decodes a UTF-16 buffer up to its first NUL, if any.
 func decodeUTF16(buf []uint16) string {
 	for i, c := range buf {
 		if c == 0 {

@@ -132,6 +132,7 @@ func (q *Queue) RemoveFirst(n int) error {
 	return q.removeFirstLocked(n)
 }
 
+// removeFirstLocked is RemoveFirst for callers already holding q.mu.
 func (q *Queue) removeFirstLocked(n int) error {
 	if n <= 0 {
 		return nil
@@ -151,6 +152,8 @@ func (q *Queue) removeFirstLocked(n int) error {
 	return nil
 }
 
+// readLines returns the queue file's lines; a missing file is
+// an empty queue.
 func (q *Queue) readLines() ([][]byte, error) {
 	f, err := os.Open(q.path)
 	if os.IsNotExist(err) {

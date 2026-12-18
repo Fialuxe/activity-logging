@@ -30,6 +30,8 @@ func main() {
 	os.Exit(run())
 }
 
+// run is main without os.Exit, so deferred cleanup runs before exit.
+// It returns the process exit code.
 func run() int {
 	fs := flag.NewFlagSet("activity-agent", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to config.json (default: next to the exe)")
@@ -58,20 +60,20 @@ func run() int {
 	case *install:
 		if err := installAutostart(exePath); err != nil {
 			fmt.Fprintf(os.Stderr, "install autostart: %v\n", err)
-			notify("activity-agent", "自動起動の登録に失敗しました: "+err.Error(), true)
+			notify("activity-agent", "Failed to install autostart: "+err.Error(), true)
 			return 1
 		}
 		fmt.Printf("autostart installed: %s\n", exePath)
-		notify("activity-agent", "自動起動を登録しました。\n"+exePath, false)
+		notify("activity-agent", "Autostart installed.\n"+exePath, false)
 		return 0
 	case *uninstall:
 		if err := uninstallAutostart(); err != nil {
 			fmt.Fprintf(os.Stderr, "uninstall autostart: %v\n", err)
-			notify("activity-agent", "自動起動の解除に失敗しました: "+err.Error(), true)
+			notify("activity-agent", "Failed to remove autostart: "+err.Error(), true)
 			return 1
 		}
 		fmt.Println("autostart removed")
-		notify("activity-agent", "自動起動を解除しました。", false)
+		notify("activity-agent", "Autostart removed.", false)
 		return 0
 	}
 
@@ -243,5 +245,5 @@ func openLogger(dir string) (*log.Logger, func(), error) {
 		return nil, nil, fmt.Errorf("open log file: %w", err)
 	}
 	logger := log.New(io.MultiWriter(f, os.Stderr), "", log.LstdFlags)
-	return logger, func() { f.Close() }, nil
+	return logger, func() { _ = f.Close() }, nil
 }

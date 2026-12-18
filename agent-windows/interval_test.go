@@ -12,8 +12,8 @@ import (
 
 var jst = time.FixedZone("JST", 9*60*60)
 
-func at(hour, min, sec int) time.Time {
-	return time.Date(2026, 12, 18, hour, min, sec, 0, jst)
+func at(hour, minute, sec int) time.Time {
+	return time.Date(2026, 12, 18, hour, minute, sec, 0, jst)
 }
 
 func testBuilder() *Builder {
