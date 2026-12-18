@@ -433,3 +433,15 @@ test('user memo survives rewrite and repeated sync', async () => {
   assert.equal(fourth.inserted.length, 0);
   assert.equal(fourth.deleted.length, 0);
 });
+
+test('eventBodyForBlock: annotation in machine section, memo kept', () => {
+  const body = eventBodyForBlock('android', DATE, block(0, 30, 'Muse', {
+    annotations: [{title: '活動記録の表示を相談',
+      start_ms: T0, end_ms: T0 + 30 * MIN}],
+    memo: '自分のメモ',
+  }));
+  assert.match(body.description, /話したこと: 活動記録の表示を相談/);
+  assert.ok(body.description.indexOf('話したこと') <
+      body.description.indexOf('---\nメモ'));
+  assert.match(body.description, /---\nメモ\n自分のメモ$/);
+});

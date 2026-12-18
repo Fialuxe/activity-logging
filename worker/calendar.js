@@ -350,6 +350,9 @@ export function eventBodyForBlock(device, date, block) {
     lines.push(`${time}${label} ${formatDurationJa(entry.active_ms)}` +
         candidate);
   }
+  for (const ann of block.annotations || []) {
+    lines.push(`話したこと: ${ann.title}`);
+  }
   for (const rel of block.related || []) {
     const t = rel.title ? `「${rel.title}」` : '';
     const proj = rel.project ? ` (${rel.project})` : '';

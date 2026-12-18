@@ -298,24 +298,27 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
       raw.schema_version : 1;
   const clockOffsetMs = Number.isFinite(raw.clock_offset_ms) ?
       Math.round(raw.clock_offset_ms) : batchClockOffsetMs;
-  const idempotencyKey = raw.idempotency_key ||
+  const isAnnotation = raw.source === 'muse-annotation';
+  const idempotencyKey = raw.idempotency_key || (isAnnotation ?
+      [device, jstDateString(startMs), startMs, endMs,
+        'muse-annotation'].join(':') :
       [device, startMs, endMs, raw.app || '', raw.title || '', domain || '']
-          .join(':');
+          .join(':'));
   return {
     error: null,
     record: {
       device,
       source: raw.source ?? null,
-      kind: raw.kind ?? 'foreground',
+      kind: raw.kind ?? (isAnnotation ? 'annotation' : 'foreground'),
       start_ms: startMs,
       end_ms: endMs,
-      app: raw.app ?? null,
+      app: raw.app ?? (isAnnotation ? 'Muse' : null),
       title: raw.title ?? null,
       domain,
       project: raw.project ?? null,
       input_active: raw.input_active === undefined ||
           raw.input_active === null ? null : (raw.input_active ? 1 : 0),
-      passive: raw.passive ? 1 : 0,
+      passive: (raw.passive || isAnnotation) ? 1 : 0,
       schema_version: schemaVersion,
       clock_offset_ms: clockOffsetMs,
       idempotency_key: idempotencyKey,
@@ -519,10 +522,12 @@ async function handleIngest(request, env) {
       const mergedMeta = storedMetas.has(r.idempotency_key) ?
           mergedMetaJson(storedMetas.get(r.idempotency_key), r.meta) :
           null;
-      const replaceTitle = r.title && !isTrivialTitle(r.title) &&
+      const replaceTitle = r.title &&
           storedTitles.has(r.idempotency_key) &&
-          isTrivialTitle(storedTitles.get(r.idempotency_key)) &&
-          storedTitles.get(r.idempotency_key) !== r.title ? 1 : 0;
+          storedTitles.get(r.idempotency_key) !== r.title &&
+          (r.source === 'muse-annotation' ||
+           (!isTrivialTitle(r.title) &&
+            isTrivialTitle(storedTitles.get(r.idempotency_key)))) ? 1 : 0;
       return env.DB.prepare(
           `INSERT INTO records
              (device, source, kind, start_ms, end_ms, app, title, domain,

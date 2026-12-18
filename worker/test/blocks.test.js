@@ -804,3 +804,20 @@ test('8h background media without corroboration is capped', () => {
       `span ${blocks[0].span_ms}`);
   assert.deepEqual(blocks[0].media_titles, ['long video']);
 });
+
+test('muse-annotation attaches to overlapping Muse block, no own block', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 30, 'Muse'),
+    {start_ms: T0 + 5 * MIN, end_ms: T0 + 20 * MIN, app: 'Muse',
+      title: '活動記録の表示を相談', kind: 'annotation', passive: true,
+      source: 'muse-annotation'},
+    rec(60, 10, 'Slack'),
+    {start_ms: T0 + 60 * MIN, end_ms: T0 + 70 * MIN, app: 'Muse',
+      title: '重ならない注釈', kind: 'annotation', passive: true,
+      source: 'muse-annotation'},
+  ], {windowStartMs: T0, windowEndMs: T0 + 120 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Muse', 'Slack']);
+  assert.deepEqual(blocks[0].annotations.map((a) => a.title),
+      ['活動記録の表示を相談']);
+  assert.equal(blocks[1].annotations, undefined);
+});

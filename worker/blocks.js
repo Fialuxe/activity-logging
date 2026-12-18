@@ -1477,8 +1477,14 @@ export function makeBlocks(records, options = {}) {
       deduped[i] = {...deduped[i], kind: 'home'};
     }
   }
+  // Muse conversation annotations (source 'muse-annotation'):
+  // not activity themselves; they annotate the overlapping Muse
+  // block with what was discussed (one line, daily batch).
+  const annotations = deduped.filter(
+      (r) => r.source === 'muse-annotation' && r.title);
   const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
   const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app &&
+      r.source !== 'muse-annotation' &&
       // Foreground-service background intervals are evidence, not
       // activity: an always-on service (e.g. BuzzKill) would
       // otherwise become one giant block absorbing the day.
@@ -1510,6 +1516,26 @@ export function makeBlocks(records, options = {}) {
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);
   const blocks = segments.map(toBlock);
+  for (const ann of annotations) {
+    let best = null;
+    let bestOverlap = 0;
+    for (const block of blocks) {
+      if (!/\bmuse\b/i.test(block.app || '')) continue;
+      const overlap = Math.min(block.end_ms, ann.end_ms) -
+          Math.max(block.start_ms, ann.start_ms);
+      if (overlap > bestOverlap) { bestOverlap = overlap; best = block; }
+    }
+    if (best) {
+      (best.annotations = best.annotations || []).push({
+        title: ann.title, start_ms: ann.start_ms, end_ms: ann.end_ms,
+      });
+    }
+  }
+  for (const block of blocks) {
+    if (block.annotations) {
+      block.annotations.sort((a, b) => a.start_ms - b.start_ms);
+    }
+  }
 
   const windowStartMs = options.windowStartMs ??
       (deduped.length ? deduped[0].start_ms : 0);

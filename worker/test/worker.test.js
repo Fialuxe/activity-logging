@@ -486,3 +486,28 @@ test('GET /status: device token sees own status only; read token ' +
   const noDevice = await callJson(env, '/status', {token: ANDROID_TOKEN});
   assert.equal(noDevice.status, 400);
 });
+
+test('muse-annotation ingest: defaults, date+range idempotency, ' +
+    'title replacement', async () => {
+  const env = makeEnv();
+  const ann = (title) => ({
+    source: 'muse-annotation',
+    start: '2026-12-17T10:00:00+09:00',
+    end: '2026-12-17T10:30:00+09:00',
+    title,
+  });
+  const first = await ingest(env, [ann('最初の要約')]);
+  assert.equal(first.inserted, 1);
+  const retry = await ingest(env, [ann('最初の要約')]);
+  assert.equal(retry.inserted, 0);
+  const revised = await ingest(env, [ann('直した要約')]);
+  assert.equal(revised.inserted, 1);
+  const {json} = await callJson(env,
+      '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+      {token: READ_TOKEN});
+  assert.equal(json.count, 1);
+  assert.equal(json.records[0].source, 'muse-annotation');
+  assert.equal(json.records[0].kind, 'annotation');
+  assert.equal(json.records[0].app, 'Muse');
+  assert.equal(json.records[0].title, '直した要約');
+});
