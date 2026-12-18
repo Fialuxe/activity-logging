@@ -106,7 +106,23 @@ export function resolveCalendarId(env, device) {
  * @return {string}
  */
 export function blockKey(device, date, block) {
-  return `${device}:${date}:${block.start_ms}:${block.app || ''}`;
+  // Google Calendar stores event times at second precision, so the
+  // key uses the floored start second: a millisecond-exact key can
+  // never match the event read back, and every re-run would delete
+  // and re-insert the whole day (duplicates when the mutation cap
+  // defers the deletes).
+  return `${device}:${date}:${Math.floor(block.start_ms / 1000)}:` +
+      `${block.app || ''}`;
+}
+
+/**
+ * Floors a millisecond timestamp to whole seconds, the precision
+ * Google Calendar keeps.
+ * @param {number} ms
+ * @return {number}
+ */
+function floorToSecondMs(ms) {
+  return Math.floor(ms / 1000) * 1000;
 }
 
 /**
@@ -164,11 +180,14 @@ export function eventBodyForBlock(device, date, block) {
     summary: head ? `${block.app}: ${head}` : (block.app || '不明'),
     description: lines.join('\n'),
     start: {
-      dateTime: new Date(block.start_ms).toISOString(),
+      dateTime: new Date(floorToSecondMs(block.start_ms)).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
     end: {
-      dateTime: new Date(block.end_ms).toISOString(),
+      // A sub-second block still needs end after start.
+      dateTime: new Date(Math.max(
+          floorToSecondMs(block.end_ms),
+          floorToSecondMs(block.start_ms) + 1000)).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
     extendedProperties: {
@@ -259,10 +278,15 @@ function eventMatches(existing, desired) {
       '');
   const endMs = Date.parse(
       (existing.end && (existing.end.dateTime || existing.end.date)) || '');
+  // Compare at second precision: Google truncates stored times to
+  // seconds, and events written before this fix carry keys/bodies
+  // computed from millisecond block times.
   return existing.summary === desired.summary &&
       (existing.description || '') === desired.description &&
-      startMs === Date.parse(desired.start.dateTime) &&
-      endMs === Date.parse(desired.end.dateTime);
+      floorToSecondMs(startMs) ===
+          floorToSecondMs(Date.parse(desired.start.dateTime)) &&
+      floorToSecondMs(endMs) ===
+          floorToSecondMs(Date.parse(desired.end.dateTime));
 }
 
 /**
@@ -318,10 +342,28 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
     const key = event.extendedProperties &&
         event.extendedProperties.private &&
         event.extendedProperties.private.activityLogBlockKey;
-    const body = key ? desired.get(key) : undefined;
-    if (body && !presentKeys.has(key) && eventMatches(event, body)) {
-      kept.push({block_key: key, event_id: event.id});
-      presentKeys.add(key);
+    let matchedKey = null;
+    if (key && desired.has(key) && !presentKeys.has(key) &&
+        eventMatches(event, desired.get(key))) {
+      matchedKey = key;
+    } else {
+      // Fallback by content: events written before the block key
+      // moved to second precision carry a millisecond key that no
+      // longer equals the desired key, but their summary,
+      // description and floored times still identify the block.
+      // Keeping them avoids a delete/re-insert churn of the whole
+      // day, and a second copy of the same block finds its key
+      // already present and is deleted as a duplicate.
+      for (const [desiredKey, body] of desired) {
+        if (!presentKeys.has(desiredKey) && eventMatches(event, body)) {
+          matchedKey = desiredKey;
+          break;
+        }
+      }
+    }
+    if (matchedKey) {
+      kept.push({block_key: matchedKey, event_id: event.id});
+      presentKeys.add(matchedKey);
     } else {
       toDelete.push(event.id);
     }
@@ -329,8 +371,26 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   const toInsert = [...desired.entries()]
       .filter(([key]) => !presentKeys.has(key));
 
-  const inserted = [];
+  // Deletes first: if the mutation cap defers work, deferred
+  // inserts merely wait for the next run, while deferred deletes
+  // would leave duplicates visible alongside fresh inserts.
   let mutations = 0;
+  const deleted = [];
+  for (const eventId of toDelete) {
+    if (mutations >= MAX_MUTATIONS_PER_RUN) break;
+    const response = await fetchFn(
+        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+        `/events/${encodeURIComponent(eventId)}`,
+        {method: 'DELETE', headers: authHeaders});
+    // 404/410: already gone, which is the desired end state.
+    if (!response.ok && response.status !== 404 &&
+        response.status !== 410) {
+      throw new Error('calendar delete failed: HTTP ' + response.status);
+    }
+    deleted.push(eventId);
+    mutations++;
+  }
+  const inserted = [];
   for (const [key, body] of toInsert) {
     if (inserted.length >= maxInserts ||
         mutations >= MAX_MUTATIONS_PER_RUN) break;
@@ -346,21 +406,6 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
     }
     const json = await response.json();
     inserted.push({block_key: key, event_id: json.id});
-    mutations++;
-  }
-  const deleted = [];
-  for (const eventId of toDelete) {
-    if (mutations >= MAX_MUTATIONS_PER_RUN) break;
-    const response = await fetchFn(
-        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
-        `/events/${encodeURIComponent(eventId)}`,
-        {method: 'DELETE', headers: authHeaders});
-    // 404/410: already gone, which is the desired end state.
-    if (!response.ok && response.status !== 404 &&
-        response.status !== 410) {
-      throw new Error('calendar delete failed: HTTP ' + response.status);
-    }
-    deleted.push(eventId);
     mutations++;
   }
   return {

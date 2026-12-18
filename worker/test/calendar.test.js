@@ -77,6 +77,14 @@ function makeGoogleMock(existingEvents = []) {
     if (method === 'POST') {
       const id = 'event-' + nextId++;
       const body = JSON.parse(init.body);
+      // Google Calendar stores event times at second precision;
+      // reproduce the truncation so millisecond block times cannot
+      // silently pass diff matching in tests while failing live.
+      for (const edge of ['start', 'end']) {
+        const ms = Date.parse(body[edge].dateTime);
+        body[edge] = {...body[edge],
+          dateTime: new Date(Math.floor(ms / 1000) * 1000).toISOString()};
+      }
       events.set(id, {id, ...body});
       return Response.json({id});
     }
@@ -253,3 +261,64 @@ test('eventBodyForBlock: media title in summary, window title stays out', () => 
   assert.equal(body.summary, 'Edge: Some Video');
   assert.ok(!body.description.includes('Secret window title'));
 });
+
+test('regression: millisecond block times re-sync as kept, ' +
+    'duplicates are deleted', async () => {
+  const mock = makeGoogleMock();
+  // Real blocks carry millisecond start/end (session timestamps).
+  const blocks = [
+    block(0, 55, 'Edge', {
+      start_ms: T0 + 13 * MIN + 48_123,
+      end_ms: T0 + 68 * MIN + 33_456,
+      span_ms: 55 * MIN, active_ms: 55 * MIN,
+    }),
+    block(90, 10, 'Slack', {
+      start_ms: T0 + 90 * MIN + 999,
+      end_ms: T0 + 100 * MIN + 1,
+    }),
+  ];
+  await syncBlocksToCalendar(
+      ENABLED_ENV, 'android', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(mock.events.size, 2);
+  // Unchanged re-run: everything kept, zero writes. Before the
+  // second-precision fix this deleted and re-inserted the day.
+  const again = await syncBlocksToCalendar(
+      ENABLED_ENV, 'android', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(again.kept.length, 2);
+  assert.equal(again.inserted.length, 0);
+  assert.equal(again.deleted.length, 0);
+  // A duplicate copy of one event (accumulated by the old bug) is
+  // deleted, the original kept, nothing inserted.
+  const [first] = [...mock.events.values()];
+  mock.events.set('dup-1', {...first, id: 'dup-1'});
+  const deduped = await syncBlocksToCalendar(
+      ENABLED_ENV, 'android', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(deduped.kept.length, 2);
+  assert.equal(deduped.inserted.length, 0);
+  assert.deepEqual(deduped.deleted, ['dup-1']);
+  assert.equal(mock.events.size, 2);
+});
+
+test('regression: legacy millisecond block key is kept by content',
+    async () => {
+      const blocks = [block(0, 30, 'Edge', {
+        start_ms: T0 + 123, end_ms: T0 + 30 * MIN + 456,
+      })];
+      const body = eventBodyForBlock('android', DATE, blocks[0]);
+      // Event as written before the fix: ms key, second-truncated
+      // stored times.
+      const legacy = {
+        id: 'legacy-1', ...body,
+        extendedProperties: {private: {
+          activityLogMarker: 'activity-log:android:' + DATE,
+          activityLogBlockKey:
+              `android:${DATE}:${blocks[0].start_ms}:Edge`,
+        }},
+      };
+      const mock = makeGoogleMock([legacy]);
+      const result = await syncBlocksToCalendar(
+          ENABLED_ENV, 'android', DATE, blocks, {fetchFn: mock.fetchFn});
+      assert.equal(result.kept.length, 1);
+      assert.equal(result.inserted.length, 0);
+      assert.equal(result.deleted.length, 0);
+    });

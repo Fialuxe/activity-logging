@@ -375,10 +375,13 @@ async function readJsonObject(request) {
  * individually (counted, with reasons) so one bad record cannot block
  * an agent's retry queue forever; excluded records are dropped and
  * counted; duplicates are ignored by idempotency_key, except that a
- * re-sent record with a later end extends the stored end (provisional
- * same-day records, DESIGN.md section 16-2: the phone re-sends today
- * as it grows, and the ongoing session's end must not freeze at the
- * first send). The end never shrinks.
+ * re-sent record replaces the stored end (provisional same-day
+ * records, DESIGN.md section 16-2: the phone re-sends today as it
+ * grows, and the ongoing session's end must not freeze at the first
+ * send). Replacement also allows shrinking: a collector that once
+ * closed an ongoing session at day end (phantom stretch) is
+ * corrected by its own later, capped re-send instead of the false
+ * end being kept forever by an extend-only rule.
  * @param {!Request} request
  * @param {!Object} env
  * @return {!Promise<!Response>}
@@ -430,7 +433,7 @@ async function handleIngest(request, env) {
          ON CONFLICT(idempotency_key) DO UPDATE SET
            end_ms = excluded.end_ms,
            received_at_ms = excluded.received_at_ms
-         WHERE excluded.end_ms > records.end_ms`)
+         WHERE excluded.end_ms != records.end_ms`)
         .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
             r.title, r.domain, r.project, r.input_active, r.passive,
             r.schema_version, r.clock_offset_ms, r.idempotency_key,

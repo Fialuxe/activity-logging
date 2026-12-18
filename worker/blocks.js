@@ -194,6 +194,7 @@ function normalizeRecord(r) {
     input_active: r.input_active === null || r.input_active === undefined ?
         null : Boolean(r.input_active),
     passive: Boolean(r.passive),
+    received_at_ms: parseTimeMs(r.received_at_ms),
     meta,
   };
 }
@@ -836,6 +837,30 @@ export function makeBlocks(records, options = {}) {
     }
   }
   deduped.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  // Phantom-session defence (DESIGN.md sections 15, 16-4): a
+  // foreground session cannot end after the server received it
+  // (collectors cap provisional ends at collection time; an end
+  // hours past receipt is a day-end-closed ongoing session, e.g.
+  // ScreenTime Bridge 17:03-24:00 received at 17:03), and within
+  // one source the foreground is single-current-app, so a session
+  // ends by the next foreground record's start. The 5-minute slack
+  // absorbs clock offset between device and server.
+  for (let i = 0; i < deduped.length; i++) {
+    const r = deduped[i];
+    if (r.received_at_ms !== null &&
+        r.end_ms > r.received_at_ms + 5 * 60_000) {
+      r.end_ms = Math.max(r.start_ms, r.received_at_ms);
+    }
+  }
+  const lastForegroundBySource = new Map();
+  for (const r of deduped) {
+    if (r.kind !== 'foreground' || r.passive) continue;
+    const prev = lastForegroundBySource.get(r.source);
+    if (prev && prev.end_ms > r.start_ms && r.start_ms > prev.start_ms) {
+      prev.end_ms = r.start_ms;
+    }
+    lastForegroundBySource.set(r.source, r);
+  }
   // Launcher = base layer: reclassify as 'home' gap markers so they
   // form no block, gaps read as home (not unknown), and merges
   // across them obey the distance cap.

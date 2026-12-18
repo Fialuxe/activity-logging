@@ -417,3 +417,42 @@ test('media-session title rides the foreground block of the same app', () => {
   assert.equal(blocks[0].app, 'Edge');
   assert.deepEqual(blocks[0].media_titles, ['Some Video']);
 });
+
+test('regression: phantom foreground session does not stretch ' +
+    '(2026-12-18 ScreenTime Bridge 17:03-19:23)', () => {
+  // Shape of the real bug: ongoing session closed at day end by the
+  // collector, received by the server at its start; other apps'
+  // records follow hours later. The block must not cover them.
+  const day = [
+    rec(0, 417, 'ScreenTime Bridge', {
+      device: 'android', source: 'screentime-bridge',
+      received_at_ms: T0,
+    }),
+    rec(93, 1, 'Calendar', {device: 'android',
+      source: 'screentime-bridge', received_at_ms: T0 + 200 * MIN}),
+    rec(120, 30, 'Edge', {device: 'android',
+      source: 'screentime-bridge', received_at_ms: T0 + 200 * MIN}),
+  ];
+  const {blocks} = makeBlocks(day, {
+    deviceType: 'phone', nowMs: T0 + 200 * MIN,
+    windowStartMs: T0, windowEndMs: T0 + 200 * MIN,
+  });
+  assert.ok(!blocks.some((b) => b.app === 'ScreenTime Bridge' &&
+      b.end_ms > T0 + 5 * MIN),
+  JSON.stringify(blocks.map((b) => [b.app, b.start_ms, b.end_ms])));
+  const edge = blocks.find((b) => b.app === 'Edge');
+  assert.equal(edge.end_ms, T0 + 150 * MIN);
+});
+
+test('same-source foreground arbitration caps overlap at next start',
+    () => {
+      const day = [
+        rec(0, 120, 'Unity'),
+        rec(30, 30, 'Slack'),
+      ];
+      const {blocks} = makeBlocks(day, {
+        windowStartMs: T0, windowEndMs: T0 + 180 * MIN,
+      });
+      const unity = blocks.find((b) => b.app === 'Unity');
+      assert.equal(unity.end_ms, T0 + 30 * MIN);
+    });
