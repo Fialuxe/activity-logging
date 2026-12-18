@@ -343,6 +343,21 @@ test('title importance: weak Claude/media/message outranks detail', () => {
       block(0, 60, 'Muse')).colorId, '1');
 });
 
+test('Muse keeps distinct purple, overriding cluster colour', () => {
+  // Genre is mixed: not Social・Work green, even if the
+  // block carries that cluster; round-trips included.
+  assert.equal(eventBodyForBlock('android', DATE,
+      block(0, 60, 'Muse', {cluster: 'Social・Work'})).colorId, '3');
+  assert.equal(eventBodyForBlock('android', DATE,
+      block(0, 60, 'Muse ⇄ Calendar',
+          {cluster: 'Social・Work'})).colorId, '3');
+  // Personal no longer shares Muse purple.
+  assert.equal(eventBodyForBlock('android', DATE,
+      block(0, 60, 'LINE', {cluster: 'Personal'})).colorId, '4');
+  assert.equal(eventBodyForBlock('android', DATE,
+      block(0, 60, 'Slack', {cluster: 'Social・Work'})).colorId, '10');
+});
+
 test('eventBodyForBlock: Claude context in description, not title', () => {
   const body = eventBodyForBlock('mac-home', DATE,
       block(0, 45, 'Claude Code', {

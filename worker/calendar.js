@@ -417,9 +417,17 @@ export function eventBodyForBlock(device, date, block) {
   // smartphone use recedes (graphite).
   // Cluster colour (2026-12-19): judgement is an attribute,
   // not duplicated calendar events.
-  const clusterColor = {'Internet Browsing': '9',
-    'Social・Work': '10', 'Personal': '3', 'Economy': '5',
-    'Other': '8'}[block.cluster] || null;
+  // Muse override (2026-12-19, Takuma): Muse's genre is
+  // mixed, so it is not the Productivity/Social・Work colour.
+  // It keeps its own distinct purple (grape, as before),
+  // overriding cluster colour — including round-trips such
+  // as "Muse ⇄ Calendar". Personal moves to flamingo so
+  // purple stays Muse-only.
+  const isMuse = /\bmuse\b/i.test(app);
+  const clusterColor = isMuse ? '3' :
+    {'Internet Browsing': '9',
+      'Social・Work': '10', 'Personal': '4', 'Economy': '5',
+      'Other': '8'}[block.cluster] || null;
   const prefix = '';
   const parallelTitle = (block.parallel_media || [])
       .find((m) => m.in_title);
