@@ -25,8 +25,11 @@ Chromium系1コードベースで、EdgeとChromeの両方にそのまま入り�
 
 - ページ本文、フォーム入力、キーストローク、スクリーンショット。
   content scriptは入っていません。
-- Incognito / InPrivateウィンドウ。manifestで `not_allowed` にしてあり、
-  拡張自体が動きません。
+- Incognito / InPrivateウィンドウの中身。manifestは `spanning`
+  で、ブラウザの拡張設定でIncognitoでの実行を許可した場合に限り、
+  使った事実と長さだけを `app:"Incognito"` として記録します。
+  タイトル・ドメイン・URLは決して記録しません。許可しなければ
+  Incognitoは従来通り見えません。
 - フォーカスしていないウィンドウや別モニタのタブ。ブラウザが
   フォーカスを失っている時間は、このソースでは空白になります
   （その時間はPCエージェントが記録します）。ただしafk/ロックは
@@ -76,9 +79,10 @@ Developer modeを維持するのが条件です（設計書 §4）。
 - **Endpoint**: 既定は
   `https://activity.example.workers.dev`。
   自分でデプロイしたWorkerのURLを入れてください。Saveを押すと、
-  ブラウザがそのoriginへの送信許可を求めるので「許可」します
-  （許可するのはこのoriginだけです。エンドポイントを変えると、
-  以前のoriginへの許可は取り消されます）。
+  ブラウザがそのoriginへの送信許可（optional host permission）を
+  求めるので「許可」します。manifestの書き換えは不要です。許可するのは
+  このoriginだけで、エンドポイントを変えると以前のoriginへの許可は
+  取り消されます。
 - **Exclusion list**: 記録したくないタイトル/ドメインの部分文字列を
   1行に1つ（大文字小文字は区別しません）。一致した区間は
   `app:"excluded"` で時間だけ残ります。

@@ -43,10 +43,22 @@
 <h1>Activity Log (browser)</h1>
 <p>
   Records the focused window's active tab (title and domain) as
-  activity intervals. Page contents, form input, and incognito
-  windows are never recorded. Recording starts once a device id and
-  write token are saved.
+  activity intervals, so sites like YouTube stay tracked for as
+  long as the extension is installed. Page contents and form input
+  are never recorded. Incognito/private windows record only that
+  they were used, as time — never what was viewed — and only if
+  you allow this extension in incognito in the browser's extension
+  settings. Recording starts once a device id and
+  write token are saved. Records are sent only to the server you
+  configure below — your own self-hosted endpoint. Nothing is sent
+  to the extension author or any third party.
 </p>
+
+<label class="checkbox" for="enabled">
+  <input type="checkbox" id="enabled" checked>
+  Recording enabled (uncheck to stop recording and sending
+  immediately)
+</label>
 
 <label for="device">Device id
   <span class="hint">— must match the device the write token was
@@ -64,8 +76,8 @@
 <input type="password" id="token" autocomplete="off" spellcheck="false">
 
 <label for="endpoint">Endpoint
-  <span class="hint">— your ingest Worker's base URL. On Save the
-  browser asks for permission to send to this origin only.</span>
+  <span class="hint">— your own ingest server base URL. Saving asks
+  the browser for permission to contact exactly this origin.</span>
 </label>
 <input type="url" id="endpoint" autocomplete="off" spellcheck="false">
 

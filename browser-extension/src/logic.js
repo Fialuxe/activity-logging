@@ -25,6 +25,11 @@
  *   - excluded tabs collapse to app:"excluded" with title/domain
  *     dropped and only the timing kept (section 9), so coverage stays
  *     honest without recording what was excluded;
+ *   - an incognito/private window records only that it was used:
+ *     app:"Incognito" with the time interval, never title, domain,
+ *     or URL from inside it (the manifest uses spanning mode, so
+ *     this works only when the user allows the extension in
+ *     incognito; content stays private, presence becomes visible);
  *   - idle for 5 minutes is afk, trimmed retroactively to when input
  *     stopped (section 7), except that an audible tab stays a tab
  *     record with passive:true (audio playback is passive activity,
@@ -48,6 +53,9 @@ export const APP_BROWSER = 'Browser';
 
 /** App name for excluded intervals (timing only, section 9). */
 export const APP_EXCLUDED = 'excluded';
+
+/** App name for incognito-presence intervals (timing only). */
+export const APP_INCOGNITO = 'Incognito';
 
 /** Default ingest endpoint base URL (no trailing path). */
 export const DEFAULT_ENDPOINT =
@@ -278,9 +286,10 @@ export function shouldHeartbeat(args) {
 
 /**
  * Validates and normalizes options-page values. The endpoint must be
- * https (http only for localhost development). Sending also needs the
- * endpoint's host permission, which the options page requests at
- * runtime (see hostPermissionPattern).
+ * https (http only for localhost development). The options page
+ * requests an optional host permission for exactly this origin at
+ * save time (see hostPermissionPattern), so any self-hosted endpoint
+ * works without a manifest edit.
  * @param {!Object} raw {device, token, endpoint, exclude,
  *     allowFullUrl} as stored / entered.
  * @return {{options: !Object, errors: !Array<string>}} options is
@@ -318,6 +327,7 @@ export function validateOptions(raw) {
       exclude: normalizePatterns(
           Array.isArray(raw.exclude) ? raw.exclude : []),
       allowFullUrl: raw.allowFullUrl === true,
+      enabled: raw.enabled !== false,
     },
     errors,
   };
@@ -355,12 +365,14 @@ export function hostPermissionPattern(endpoint) {
  * survive being killed between samples.
  *
  * Sample shape:
- *   {atMs, kind: 'tab'|'afk'|'none', title, url, audible,
+ *   {atMs, kind: 'tab'|'afk'|'none'|'incognito', title, url, audible,
  *    inputActive, reason}
  * 'tab' is the focused window's active tab; 'afk' is system idle
  * (reason 'idle') or lock screen (reason 'lock'); 'none' is no
- * focused browser window. title/url/audible/inputActive apply to
- * 'tab'; reason applies to 'afk'.
+ * focused browser window; 'incognito' is a focused incognito/
+ * private window (presence only — title/url are never read).
+ * title/url/audible/inputActive apply to 'tab'; reason applies to
+ * 'afk'.
  */
 export class IntervalBuilder {
   /**
@@ -424,6 +436,7 @@ export class IntervalBuilder {
         scheme: typeof cur.scheme === 'string' ? cur.scheme : null,
         audible: cur.audible === true,
         excluded: cur.excluded === true,
+        incognito: cur.incognito === true,
         reason: typeof cur.reason === 'string' ? cur.reason : null,
         startMs: cur.startMs,
         inputActive: cur.inputActive === true,
@@ -444,7 +457,8 @@ export class IntervalBuilder {
     return {
       kind: this.cur.kind,
       app: this.cur.app,
-      domain: this.cur.excluded ? null : this.cur.domain,
+      domain: (this.cur.excluded || this.cur.incognito) ?
+          null : this.cur.domain,
       startMs: this.cur.startMs,
     };
   }
@@ -459,10 +473,20 @@ export class IntervalBuilder {
    */
   desiredState(sample) {
     if (sample.kind === 'none') return null;
+    if (sample.kind === 'incognito') {
+      // Presence only: blanked at observation time, like excluded
+      // tabs, so nothing from inside the window can reach storage.
+      return {
+        kind: 'tab', app: APP_INCOGNITO, title: '', domain: null,
+        url: null, scheme: null, audible: false, excluded: false,
+        incognito: true, reason: null,
+      };
+    }
     if (sample.kind === 'afk') {
       return {
         kind: 'afk', app: '', title: '', domain: null, url: null,
         scheme: null, audible: false, excluded: false,
+        incognito: false,
         reason: sample.reason === 'lock' ? 'lock' : 'idle',
       };
     }
@@ -474,7 +498,7 @@ export class IntervalBuilder {
       return {
         kind: 'tab', app: APP_EXCLUDED, title: '', domain: null,
         url: null, scheme: null, audible: false, excluded: true,
-        reason: null,
+        incognito: false, reason: null,
       };
     }
     // Full URL only when the user opted in, only for http(s), and
@@ -489,7 +513,8 @@ export class IntervalBuilder {
     return {
       kind: 'tab', app: APP_BROWSER, title, domain, url,
       scheme: domain === null ? scheme : null,
-      audible: sample.audible === true, excluded: false, reason: null,
+      audible: sample.audible === true, excluded: false,
+      incognito: false, reason: null,
     };
   }
 
@@ -510,6 +535,9 @@ export class IntervalBuilder {
     if (cur.kind === 'afk') return true;
     if (cur.excluded || desired.excluded) {
       return cur.excluded === desired.excluded;
+    }
+    if (cur.incognito || desired.incognito) {
+      return cur.incognito === desired.incognito;
     }
     return cur.title === desired.title &&
         cur.domain === desired.domain &&
@@ -647,6 +675,14 @@ export class IntervalBuilder {
       passive = false;
       inputActive = false;
       meta = {reason: cur.reason || 'idle'};
+    } else if (cur.incognito) {
+      // Presence only: no title, no domain, no audible signal.
+      app = APP_INCOGNITO;
+      title = '';
+      domain = null;
+      passive = false;
+      inputActive = cur.inputActive;
+      meta = {incognito: true};
     } else if (excluded) {
       // Timing only: no title, no domain, no audible/passive signal.
       app = APP_EXCLUDED;

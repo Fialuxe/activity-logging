@@ -28,9 +28,12 @@
  *     (and idle detection) is minute-granular.
  *   - No content scripts: page contents are never read (section 9).
  *     Only tab title/URL/audible from the tabs API.
- *   - Incognito is "not_allowed" in the manifest, and samples
- *     double-check tab.incognito, so private windows are never
- *     recorded.
+ *   - Incognito uses spanning mode: a focused incognito/private
+ *     window records only that it was used (app:"Incognito", time
+ *     interval), never title/domain/URL from inside it. This works
+ *     only when the user allows the extension in incognito in the
+ *     browser's extension settings; otherwise private windows stay
+ *     invisible, as before.
  *
  * Failure policy mirrors the PC agents: records leave the queue only
  * on a 2xx response; any failure (including 4xx, e.g. a wrong token)
@@ -135,8 +138,9 @@ function queryIdleState(seconds) {
  * Reads one sample of the current browsing state for the builder.
  * Locked/idle are system-wide (chrome.idle), so afk is reported even
  * when the browser is unfocused; an audible focused tab stays a tab
- * sample during idle (passive playback, section 7). No focused
- * normal window, no active tab, or an incognito tab is 'none'.
+ * sample during idle (passive playback, section 7). A focused
+ * incognito window is 'incognito' (presence only; its tabs are never
+ * read). No focused normal window or no active tab is 'none'.
  * @return {!Promise<!Object>} Sample for IntervalBuilder.observe().
  */
 async function readSample() {
@@ -154,10 +158,28 @@ async function readSample() {
     if (idleState === 'idle') return {atMs, kind: 'afk', reason: 'idle'};
     return {atMs, kind: 'none'};
   }
+  if (focusedWindow.incognito) {
+    if (idleState === 'idle') return {atMs, kind: 'afk', reason: 'idle'};
+    const activeState = await queryIdleState(ACTIVE_MS / 1000);
+    return {
+      atMs,
+      kind: 'incognito',
+      inputActive: activeState === 'active',
+    };
+  }
   const tabs = await chrome.tabs.query(
       {active: true, windowId: focusedWindow.id});
   const tab = tabs[0];
-  if (!tab || tab.incognito || !tab.url) {
+  if (tab && tab.incognito) {
+    if (idleState === 'idle') return {atMs, kind: 'afk', reason: 'idle'};
+    const activeState = await queryIdleState(ACTIVE_MS / 1000);
+    return {
+      atMs,
+      kind: 'incognito',
+      inputActive: activeState === 'active',
+    };
+  }
+  if (!tab || !tab.url) {
     if (idleState === 'idle') return {atMs, kind: 'afk', reason: 'idle'};
     return {atMs, kind: 'none'};
   }
@@ -292,7 +314,7 @@ async function sendHeartbeat(options, runtime) {
  */
 async function cycle(args = {}) {
   const {options, runtime} = await loadState();
-  if (!options.device || !options.token) {
+  if (!options.enabled || !options.device || !options.token) {
     runtime.current = null;
     await saveRuntime(runtime);
     return;

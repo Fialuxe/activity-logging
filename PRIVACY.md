@@ -19,15 +19,21 @@ metadata from your own devices:
 - browser tab domains (full URLs only if you explicitly enable them);
 - idle/AFK state, lock/unlock and heartbeat (device liveness) signals;
 - project names derived from working directories, and Claude Code
-  session timing (prompt timestamps and running intervals).
+  session timing (prompt timestamps and running intervals), plus
+  the first line of each prompt as the session label;
+- the fact and duration of incognito/private window use, recorded
+  as an "Incognito" interval — only when you allow the browser
+  extension in incognito. No title, domain, or URL from inside an
+  incognito window is ever recorded.
 
 ## What is never collected
 
 - keystrokes;
 - screenshots;
 - page body text or form input;
-- prompt or response content from Claude Code;
-- incognito/private browsing activity.
+- Claude Code prompt/response content beyond the first prompt line;
+- anything viewed inside incognito/private windows (title, domain,
+  URL, page content).
 
 An exclusion list lets you drop records matching chosen titles or
 domains at ingest; excluded intervals keep only their time span so
