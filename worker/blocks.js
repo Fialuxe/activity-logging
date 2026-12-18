@@ -52,6 +52,9 @@ export const DEFAULT_OPTIONS = {
   sessionGapMs: 15 * 60_000,
   sphereGapMs: 30 * 60_000,
   anchorWindowMs: 30 * 60_000,
+  // Semantic merge (2026-12-18): adjacent blocks of the same
+  // activity category merge across gaps up to this long.
+  categoryMergeGapMs: 20 * 60_000,
   // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
   deviceType: 'pc',
 };
@@ -87,8 +90,38 @@ export const DEFAULT_RULES = [
     category: 'communication',
   },
   {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'browsing'},
+  {field: 'app', pattern: 'claude code', category: 'coding'},
+  {field: 'app', pattern: '\\bmuse\\b', category: 'ai'},
+  {field: 'app', pattern: 'gmail|mail|calendar|docs|drive|sheets|slides|notion', category: 'admin'},
+  {field: 'app', pattern: 'bumble|tinder|pairs', category: 'communication'},
+  {field: 'app', pattern: 'youtube|netflix|prime video|hulu|twitch', category: 'video'},
+  {field: 'app', pattern: 'spotify|apple music|youtube music', category: 'music'},
+  {field: 'app', pattern: 'zoom|meet|webex', category: 'communication'},
+  {field: 'app', pattern: 'bank|証券|paypay|wallet', category: 'admin'},
+  {field: 'app', pattern: 'バス|clock|settings|files|alexa|play services|launcher', category: 'life'},
+  {field: 'app', pattern: 'google$', category: 'browsing'},
+  {field: 'domain', pattern: 'spotify\\.|music\\.', category: 'music'},
+  {field: 'domain', pattern: 'wikipedia|scholar|arxiv|qiita|zenn', category: 'study'},
   {field: 'title', pattern: 'amazon', category: 'shopping'},
 ];
+
+/** Display labels for activity categories (calendar titles). */
+export const CATEGORY_LABELS = {
+  coding: '開発',
+  unity: '開発',
+  ai: 'AI対話',
+  browsing: '調査・閲覧',
+  video: '動画視聴',
+  music: '音楽',
+  communication: 'コミュニケーション',
+  admin: '事務・メール',
+  docs: '事務・メール',
+  study: '学習',
+  shopping: '買い物',
+  game: 'ゲーム',
+  life: '生活',
+  other: 'その他',
+};
 
 /** Kinds that mark known non-activity rather than activity itself. */
 const GAP_KINDS = new Set([
@@ -638,6 +671,83 @@ function foldDetours(segments, gapMarkers, opts) {
   return out;
 }
 
+
+/**
+ * Step 4c: semantic merge (2026-12-18, supersedes one-app-one-block
+ * for the calendar): adjacent blocks whose activity category is the
+ * same merge across gaps up to categoryMergeGapMs, so a stretch of
+ * e.g. browsing across Edge and Google search reads as one event.
+ * Constituents are kept in `parts` for the description; detail is
+ * not lost. Unclassified blocks never merge semantically. The gap
+ * cap keeps sleep-separated stretches apart.
+ * @param {!Array<!Object>} blocks Sorted blocks.
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function semanticMerge(blocks, opts, gapMarkers = []) {
+  // Absorb a short intervening block between two same-category
+  // blocks (Slack -> Gmail 2min -> Slack reads as one stretch).
+  const absorbed = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const prev = absorbed[absorbed.length - 1];
+    const cur = blocks[i];
+    const next = blocks[i + 1];
+    if (prev && next && prev.category && prev.category === next.category &&
+        cur.category !== prev.category &&
+        activeMs(cur) < 5 * 60_000 &&
+        next.start_ms - prev.end_ms <= 30 * 60_000) {
+      prev.detours.push(detourNote(cur), ...cur.detours);
+      prev.end_ms = Math.max(prev.end_ms, cur.end_ms);
+      continue;
+    }
+    absorbed.push(cur);
+  }
+  blocks = absorbed;
+  const out = [];
+  for (const block of blocks) {
+    const last = out[out.length - 1];
+    if (last && last.category && block.category &&
+        last.category === block.category &&
+        block.start_ms - last.end_ms <= opts.categoryMergeGapMs &&
+        block.start_ms - last.end_ms > -opts.categoryMergeGapMs &&
+        !['afk', 'sleep', 'screen_off'].includes(
+            classifyGap(last.end_ms, block.start_ms, gapMarkers))) {
+      last.end_ms = Math.max(last.end_ms, block.end_ms);
+      last.intervals.push(...block.intervals);
+      last.flood_ms += block.flood_ms || 0;
+      last.detours.push(...block.detours);
+      mergeTitles(last, block);
+      if (!last.project && block.project) last.project = block.project;
+      last.parts.push(...(block.parts || [partOf(block)]));
+      last.passive = last.passive && block.passive;
+      continue;
+    }
+    block.parts = block.parts || [partOf(block)];
+    out.push(block);
+  }
+  return out;
+}
+
+/**
+ * Constituent summary of one pre-merge block for descriptions.
+ * @param {!Object} seg
+ * @return {!Object}
+ */
+function partOf(seg) {
+  return {
+    app: seg.app,
+    domain: seg.domain,
+    start_ms: seg.start_ms,
+    end_ms: seg.end_ms,
+    active_ms: activeMs(seg),
+    detail: seg.project ||
+        (seg.media_titles || []).find((t) => t) ||
+        (seg.app === 'Claude Code' ?
+          (seg.titles || []).find((t) => t) : null) ||
+        seg.domain || null,
+  };
+}
+
 /**
  * Dominant category by active time among blocks overlapping a window.
  * @param {!Array<!Object>} blocks
@@ -749,6 +859,12 @@ function toBlock(seg) {
     passive: Boolean(seg.passive),
     detour_ms: detourMs,
     detours: seg.detours,
+    parts: (seg.parts || []).slice(0, 30),
+    detail: seg.project ||
+        (seg.media_titles || []).find((t) => t) ||
+        (seg.app === 'Claude Code' ?
+          (seg.titles || []).find((t) => t) : null) ||
+        seg.domain || null,
     gap_before_ms: seg.gap_before_ms ?? null,
     gap_before_kind: seg.gap_before_kind ?? null,
     session_index: seg.session_index ?? 0,
@@ -902,7 +1018,7 @@ export function makeBlocks(records, options = {}) {
   // 3. classification.
   for (const seg of segments) {
     const {category, rescue} = classifyRecord(seg, rules);
-    seg.category = category;
+    seg.category = (seg.media_titles || []).length ? 'video' : category;
     seg.rescue = rescue;
   }
   // 4. noise drop, same-app merge, detour folding. Merge/fold can
@@ -912,6 +1028,7 @@ export function makeBlocks(records, options = {}) {
       (seg) => seg.end_ms - seg.start_ms > opts.noiseMs);
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
+  segments = semanticMerge(segments, opts, gapMarkers);
   segments.sort((a, b) => a.start_ms - b.start_ms);
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);

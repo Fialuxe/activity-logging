@@ -84,7 +84,10 @@ test('heartbeat merge does not join different titles', () => {
         rec(10, 10, 'Chrome', {title: 'B', domain: 'b.example'}),
       ];
       const {blocks} = makeBlocks(records);
-      assert.equal(blocks.length, 2);
+      // Semantic merge joins same-category browsing into one block;
+      // both titles/domains survive as parts.
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].parts.length, 2);
     });
 
 test('AFK trim: wholly input-inactive >=5min stretch is removed ' +
@@ -227,8 +230,10 @@ test('detour >=2min is an independent block; <2min folds', () => {
         rec(30, 2, 'Chrome', {domain: 'amazon.co.jp'}),
         rec(32, 30, 'Unity'),
       ]).blocks;
-      assert.deepEqual(independent.map((b) => b.app),
-          ['Unity', 'Chrome', 'Unity']);
+      // Semantic merge absorbs the short shopping detour between
+      // two development blocks; it remains as a detour note.
+      assert.equal(independent.length, 1);
+      assert.equal(independent[0].detours.length, 1);
     });
 
 test('session boundary >15min, sphere boundary >30min', () => {
@@ -484,3 +489,21 @@ test('log-harvest Claude Code session keeps its title (not AFK-trimmed)',
       assert.ok(blocks[0].titles.includes('fix the thing'));
       assert.ok(blocks[0].titles.includes('second prompt'));
     });
+
+test('semantic merge: same category across apps merges, parts kept', () => {
+  const base = Date.parse('2026-12-18T10:00:00+09:00');
+  const rec = (app, startMin, endMin) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {},
+  });
+  const {blocks} = makeBlocks([
+    rec('Edge', 0, 10), rec('Google', 12, 20), rec('Edge', 25, 40),
+    rec('Slack', 45, 50), rec('Gmail', 52, 54), rec('Slack', 56, 65),
+  ], {deviceType: 'phone'});
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].category, 'browsing');
+  assert.equal(blocks[0].parts.length, 3);
+  assert.equal(blocks[1].category, 'communication');
+});

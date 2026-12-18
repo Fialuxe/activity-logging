@@ -159,8 +159,37 @@ export function formatDurationJa(ms) {
  * @param {!Object} block
  * @return {!Object}
  */
+const CATEGORY_LABELS = {
+  coding: '開発', unity: '開発', ai: 'AI対話', browsing: '調査・閲覧',
+  video: '動画視聴', music: '音楽', communication: 'コミュニケーション',
+  admin: '事務・メール', docs: '事務・メール', study: '学習',
+  shopping: '買い物', game: 'ゲーム', life: '生活', other: 'その他',
+};
+
+/**
+ * Google Calendar event colorId per activity category, so the day
+ * reads by colour and does not blend into other calendars (e.g.
+ * sleep). 1 lavender, 2 sage, 3 grape, 4 flamingo, 5 banana,
+ * 6 tangerine, 7 peacock, 8 graphite, 9 blueberry, 10 basil,
+ * 11 tomato.
+ */
+const CATEGORY_COLORS = {
+  coding: '9', unity: '9', ai: '3', browsing: '7', video: '11',
+  music: '6', communication: '10', admin: '5', docs: '5',
+  study: '2', shopping: '4', game: '8', life: '2', other: '8',
+};
+
 export function eventBodyForBlock(device, date, block) {
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
+  // Constituent apps/titles with times (semantic merge keeps detail
+  // in the description; the title carries category + detail).
+  const jst = (ms) => new Date(ms + 9 * 3600_000).toISOString().slice(11, 16);
+  for (const part of block.parts || []) {
+    const label = part.detail && part.detail !== part.app ?
+        `${part.app || '不明'}「${part.detail}」` : (part.app || '不明');
+    lines.push(`${jst(part.start_ms)}–${jst(part.end_ms)} ${label}` +
+        ` ${formatDurationJa(part.active_ms)}`);
+  }
   if (block.project) lines.push(`プロジェクト: ${block.project}`);
   if (block.span_ms > block.active_ms + 60_000) {
     lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
@@ -171,13 +200,21 @@ export function eventBodyForBlock(device, date, block) {
     lines.push(`↪ ${label} ${formatDurationJa(detour.active_ms)}${candidate}`);
   }
   if (block.detour_candidate) lines.push('detour候補');
-  if (block.category) lines.push(`カテゴリ: ${block.category}`);
   lines.push(markerFor(device, date));
-  const head = block.app === 'Claude Code' ?
-    (block.titles || []).find((t) => t) || block.title :
-    (block.media_titles || []).find((t) => t) || null;
+  // Title = activity category + most meaningful detail (project,
+  // video title, prompt head, domain), never the bare app name
+  // (2026-12-18). Unclassified blocks fall back to その他 + detail.
+  const label = CATEGORY_LABELS[block.category] ||
+      ((block.media_titles || []).length ? '動画視聴' : 'その他');
+  const detail = block.detail ||
+      (block.media_titles || []).find((t) => t) ||
+      (block.app === 'Claude Code' ?
+        (block.titles || []).find((t) => t) || block.title : null) ||
+      block.project || block.domain || null;
   return {
-    summary: head ? `${block.app}: ${head}` : (block.app || '不明'),
+    summary: detail ? `${label}：${detail}` : label,
+    colorId: CATEGORY_COLORS[block.category] ||
+        ((block.media_titles || []).length ? CATEGORY_COLORS.video : '8'),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(floorToSecondMs(block.start_ms)).toISOString(),
@@ -282,6 +319,7 @@ function eventMatches(existing, desired) {
   // seconds, and events written before this fix carry keys/bodies
   // computed from millisecond block times.
   return existing.summary === desired.summary &&
+      (existing.colorId || null) === (desired.colorId || null) &&
       (existing.description || '') === desired.description &&
       floorToSecondMs(startMs) ===
           floorToSecondMs(Date.parse(desired.start.dateTime)) &&

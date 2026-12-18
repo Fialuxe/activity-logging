@@ -155,7 +155,7 @@ test('enabled sync inserts blocks with marker + active time, and ' +
   assert.ok(decodeURIComponent(listCall.url).includes(
       'activityLogMarker=activity-log:win-home:2026-12-17'));
   const [unityEvent] = [...mock.events.values()];
-  assert.equal(unityEvent.summary, 'Unity');
+  assert.equal(unityEvent.summary, '開発');
   assert.match(unityEvent.description, /実利用 55分/);
   assert.match(unityEvent.description, /↪ amazon\.co\.jp 1分/);
   assert.match(unityEvent.description,
@@ -258,7 +258,7 @@ test('eventBodyForBlock: media title in summary, window title stays out', () => 
   const body = eventBodyForBlock('android', DATE, block(0, 30, 'Edge', {
     media_titles: ['Some Video'],
   }));
-  assert.equal(body.summary, 'Edge: Some Video');
+  assert.equal(body.summary, '動画視聴：Some Video');
   assert.ok(!body.description.includes('Secret window title'));
 });
 
