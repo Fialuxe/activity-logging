@@ -22,8 +22,10 @@ Two pieces, both Python 3 standard library only (Windows and Mac):
 All records: `source: "claude-hook"`, `app: "Claude Code"`,
 `project` = basename of the session cwd, `meta: {event, session_id}`.
 
-**Privacy:** the only prompt text recorded is its first non-empty
-line, truncated to 60 characters, as the record `title` — the calendar
+**Privacy:** the only prompt text recorded is its first substantive
+line, truncated to 60 characters, as the record `title` — slash
+commands, shell escapes (`!...`), bare paths/URLs, and short
+acknowledgements are skipped, so the calendar
 label reads "Claude Code: <title>". The full prompt and the response
 text are never recorded. Config `"capture_prompt_head": false` turns
 title capture off entirely; `"exclude_patterns": ["password"]`
@@ -133,11 +135,13 @@ for sessions whose transcripts cleanup already deleted.
 
 Where hooks were running, harvest spans overlap hook records by
 design; harvest is backfill, hooks are the finer-grained truth.
-Each segment record carries `title` = head of the first user prompt
-in the segment. Re-running the harvest after updating also backfills
-titles onto records sent before title capture existed: the Worker
-fills a null title on re-ingest (same idempotency key) and never
-overwrites a stored one.
+Each segment record carries `title` = head of the first substantive
+user prompt in the segment. Re-running the harvest after updating
+also backfills titles onto records sent before title capture
+existed, and replaces old trivial titles (`/exit`, `!build.sh`, a
+bare path): the Worker fills a null title on re-ingest (same
+idempotency key), lets a substantive title replace a trivial one,
+and never overwrites a substantive stored title.
 
 ## Tests
 

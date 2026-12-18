@@ -186,6 +186,33 @@ test('re-ingest backfills a null title, never overwrites one',
       assert.equal(json.records[0].title, 'implement title capture');
     });
 
+test('re-ingest replaces a trivial title, never a substantive one',
+    async () => {
+      const env = makeEnv();
+      const base = {...record(0, 30, 'Claude Code'),
+        idempotency_key: 'win-home:log-harvest:s2:trivial'};
+      await ingest(env, [{...base, title: '!build.sh'}]);
+      // Trivial incoming does not replace trivial stored.
+      let res = await ingest(env, [{...base, title: '/exit'}]);
+      assert.equal(res.inserted, 0);
+      // Substantive incoming replaces trivial stored (re-harvest fix).
+      res = await ingest(env, [{...base, title: 'fix the build'}]);
+      assert.equal(res.inserted, 1);
+      let {json} = await callJson(env,
+          '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+          {token: READ_TOKEN});
+      assert.equal(json.records[0].title, 'fix the build');
+      // Neither trivial nor other substantive overwrites it now.
+      res = await ingest(env, [{...base, title: '/exit'}]);
+      assert.equal(res.inserted, 0);
+      res = await ingest(env, [{...base, title: 'something else'}]);
+      assert.equal(res.inserted, 0);
+      ({json} = await callJson(env,
+          '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+          {token: READ_TOKEN}));
+      assert.equal(json.records[0].title, 'fix the build');
+    });
+
 test('ingest rejects invalid records individually, keeps valid ones',
     async () => {
       const env = makeEnv();

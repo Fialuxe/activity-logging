@@ -339,6 +339,35 @@ function isExcluded(record, patterns) {
   return patterns.some((p) => title.includes(p) || domain.includes(p));
 }
 
+const TRIVIAL_ACKS = new Set([
+  'ok', 'okay', 'yes', 'no', 'y', 'n', 'thanks', 'thank you',
+  'はい', 'うん', 'おけ', '了解', 'りょうかい', 'ありがとう',
+  'ありがとうございます', 'お願いします', 'おねがいします',
+  'やって', '続けて', 'つづけて',
+]);
+
+/**
+ * Whether a title says nothing about the session: slash commands,
+ * shell escapes, bare paths/URLs/filenames, short acknowledgements.
+ * Mirrors is_trivial_title in claude-hooks/claude_activity_hook.py;
+ * keep the two in step. Used only to decide whether a re-ingested
+ * substantive title may replace a stored trivial one.
+ * @param {?string} title
+ * @return {boolean}
+ */
+function isTrivialTitle(title) {
+  if (!title) return true;
+  const line = title.trim();
+  if (!line || line.startsWith('<') || line.startsWith('!')) return true;
+  if (/^\/[A-Za-z][\w-]*(\s+\S.*)?$/.test(line)) return true;
+  if (/^(?:\/|~\/|\.\/|\.\.\/|[A-Za-z]:[\\/])\S*$/.test(line)) return true;
+  if (/^https?:\/\/\S+$/.test(line)) return true;
+  if (/^[\w.-]+\.[A-Za-z0-9]{1,8}$/.test(line)) return true;
+  const normalized = line.replace(/^[。.!！?？、,\s　]+|[。.!！?？、,\s　]+$/g, '')
+      .toLowerCase();
+  return TRIVIAL_ACKS.has(normalized) || normalized.length <= 2;
+}
+
 /**
  * Upserts a devices row, updating one timestamp column.
  * @param {!Object} env
@@ -384,8 +413,11 @@ async function readJsonObject(request) {
  * end being kept forever by an extend-only rule. A re-sent record
  * also backfills title when the stored title is null (records sent
  * before a collector captured titles, e.g. Claude Code prompt heads,
- * are fixed by re-running its harvest); a stored title is never
- * overwritten.
+ * are fixed by re-running its harvest), and a substantive title
+ * replaces a stored trivial one ("/exit", "!build.sh", a bare path)
+ * so re-harvesting fixes sessions titled by their first command. A
+ * stored substantive title is never overwritten, and a trivial
+ * incoming title never replaces anything.
  * @param {!Request} request
  * @param {!Object} env
  * @return {!Promise<!Response>}
@@ -428,22 +460,46 @@ async function handleIngest(request, env) {
   });
   let inserted = 0;
   if (accepted.length > 0) {
-    const statements = accepted.map((r) => env.DB.prepare(
-        `INSERT INTO records
-           (device, source, kind, start_ms, end_ms, app, title, domain,
-            project, input_active, passive, schema_version,
-            clock_offset_ms, idempotency_key, meta, received_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(idempotency_key) DO UPDATE SET
-           end_ms = excluded.end_ms,
-           title = COALESCE(records.title, excluded.title),
-           received_at_ms = excluded.received_at_ms
-         WHERE excluded.end_ms != records.end_ms
-            OR (records.title IS NULL AND excluded.title IS NOT NULL)`)
-        .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
-            r.title, r.domain, r.project, r.input_active, r.passive,
-            r.schema_version, r.clock_offset_ms, r.idempotency_key,
-            r.meta, r.received_at_ms));
+    // Title replacement needs the stored title, which SQL cannot
+    // judge trivial; look the existing titles up first (chunked to
+    // stay under bind-variable limits) and bind the verdict.
+    const storedTitles = new Map();
+    const keys = accepted.map((r) => r.idempotency_key);
+    for (let i = 0; i < keys.length; i += 100) {
+      const chunk = keys.slice(i, i + 100);
+      const {results} = await env.DB.prepare(
+          `SELECT idempotency_key, title FROM records
+           WHERE idempotency_key IN (${chunk.map(() => '?').join(',')})`)
+          .bind(...chunk).all();
+      for (const row of results) {
+        storedTitles.set(row.idempotency_key, row.title);
+      }
+    }
+    const statements = accepted.map((r) => {
+      const replaceTitle = r.title && !isTrivialTitle(r.title) &&
+          storedTitles.has(r.idempotency_key) &&
+          isTrivialTitle(storedTitles.get(r.idempotency_key)) &&
+          storedTitles.get(r.idempotency_key) !== r.title ? 1 : 0;
+      return env.DB.prepare(
+          `INSERT INTO records
+             (device, source, kind, start_ms, end_ms, app, title, domain,
+              project, input_active, passive, schema_version,
+              clock_offset_ms, idempotency_key, meta, received_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(idempotency_key) DO UPDATE SET
+             end_ms = excluded.end_ms,
+             title = CASE WHEN ? = 1 THEN excluded.title
+                          ELSE COALESCE(records.title, excluded.title)
+                     END,
+             received_at_ms = excluded.received_at_ms
+           WHERE excluded.end_ms != records.end_ms
+              OR (records.title IS NULL AND excluded.title IS NOT NULL)
+              OR ? = 1`)
+          .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
+              r.title, r.domain, r.project, r.input_active, r.passive,
+              r.schema_version, r.clock_offset_ms, r.idempotency_key,
+              r.meta, r.received_at_ms, replaceTitle, replaceTitle);
+    });
     const results = await env.DB.batch(statements);
     inserted = results.reduce(
         (sum, res) => sum + ((res.meta && res.meta.changes) || 0), 0);

@@ -13,9 +13,12 @@ sending means a killed hook (SessionEnd hooks share a 1.5-second budget)
 or a failed POST never loses the record: the next hook call flushes it,
 and the server deduplicates by idempotency_key.
 
-Privacy (DESIGN.md section 9): only the first non-empty line of a
+Privacy (DESIGN.md section 9): only the first substantive line of a
 prompt, truncated to 60 characters, is recorded as the record title
-(the calendar label "Claude Code: <title>"). The full prompt and the
+(the calendar label "Claude Code: <title>"). Slash commands, shell
+escapes, bare paths/URLs, and short acknowledgements are skipped, so
+a session that starts with "/exit" or "!build.sh" is titled by its
+first real request instead. The full prompt and the
 response text are never recorded. Set "capture_prompt_head": false in
 the config to record no prompt text at all, and "exclude_patterns"
 (a list of substrings, case-insensitive) to suppress heads containing
@@ -52,6 +55,7 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -150,15 +154,57 @@ def project_name(cwd: Any) -> str | None:
 
 PROMPT_HEAD_MAX_CHARS = 60
 
+# Lines that say nothing about what the session was for. A prompt made
+# only of these gets no title, and the harvest moves on to the next
+# prompt in the segment, so the session is titled by its first
+# substantive request. The Worker mirrors this judgement when
+# deciding whether a re-harvest may replace an old trivial title.
+_TRIVIAL_ACKS = {
+    "ok", "okay", "yes", "no", "y", "n", "thanks", "thank you",
+    "はい", "うん", "おけ", "了解", "りょうかい", "ありがとう",
+    "ありがとうございます", "お願いします", "おねがいします",
+    "やって", "続けて", "つづけて",
+}
+_SLASH_COMMAND_RE = re.compile(r"^/[A-Za-z][\w-]*(\s+\S.*)?$")
+_BARE_PATH_RE = re.compile(
+    r"^(?:/|~/|\./|\.\./|[A-Za-z]:[\\/])\S*$")
+_BARE_URL_RE = re.compile(r"^https?://\S+$")
+_BARE_FILE_RE = re.compile(r"^[\w.-]+\.[A-Za-z0-9]{1,8}$")
+
+
+def is_trivial_title(line: str) -> bool:
+    """Returns True for a line that cannot title a session.
+
+    Covers injected markup ("<..."), slash commands ("/exit",
+    "/model opus"), shell escapes ("!build.sh"), bare paths and
+    URLs, bare filenames, and short acknowledgements ("ok", "はい").
+
+    Args:
+        line: One stripped prompt line.
+
+    Returns:
+        True if the line should be skipped as a title.
+    """
+    if not line or line.startswith("<") or line.startswith("!"):
+        return True
+    if _SLASH_COMMAND_RE.match(line) or _BARE_PATH_RE.match(line):
+        return True
+    if _BARE_URL_RE.match(line) or _BARE_FILE_RE.match(line):
+        return True
+    normalized = line.strip("。.!！?？、, 　").lower()
+    if normalized in _TRIVIAL_ACKS or len(normalized) <= 2:
+        return True
+    return False
+
 
 def prompt_head(text: Any, config: dict[str, Any]) -> str | None:
     """Returns the record title for a prompt, or None.
 
-    The title is the first non-empty line, stripped and truncated to
-    60 characters. Returns None when capture is disabled, the text is
-    not a usable string, the head looks like injected markup (a line
-    starting with "<", e.g. system reminders in transcripts), or an
-    exclude pattern matches (case-insensitive substring).
+    The title is the first substantive line (see is_trivial_title),
+    stripped and truncated to 60 characters. Returns None when
+    capture is disabled, the text is not a usable string, every line
+    is trivial, or an exclude pattern matches the chosen line
+    (case-insensitive substring).
 
     Args:
         text: Prompt text (hook payload or transcript content).
@@ -173,10 +219,11 @@ def prompt_head(text: Any, config: dict[str, Any]) -> str | None:
         return None
     head = None
     for line in text.splitlines():
-        if line.strip():
-            head = line.strip()
+        stripped = line.strip()
+        if stripped and not is_trivial_title(stripped):
+            head = stripped
             break
-    if not head or head.startswith("<"):
+    if not head:
         return None
     lowered = head.lower()
     for pattern in config.get("exclude_patterns") or []:

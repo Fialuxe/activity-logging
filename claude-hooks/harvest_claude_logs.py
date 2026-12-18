@@ -23,12 +23,16 @@ hook records are the finer-grained truth and harvest spans overlap
 them by design.
 
 Privacy: timestamp, cwd, sessionId, entry type, and the first
-non-empty line of each user prompt (truncated to 60 characters, the
-record title) are read. Full prompt and response content are never
-copied into a record. The config's capture_prompt_head /
+substantive line of each user prompt (truncated to 60 characters,
+the record title) are read; slash commands, shell escapes, bare
+paths/URLs, and short acknowledgements are skipped, so a segment is
+titled by its first real request. Full prompt and response content
+are never copied into a record. The config's capture_prompt_head /
 exclude_patterns settings apply exactly as in the hook, so re-running
 the harvest backfills titles onto records sent before title capture
-existed (the Worker fills a null title on re-ingest).
+existed and replaces old trivial titles (the Worker fills a null
+title on re-ingest and lets a substantive title replace a trivial
+one, never the reverse).
 
 history.jsonl (~/.claude/history.jsonl) is not harvested by default:
 its prompt timestamps duplicate what hooks/transcripts already give,

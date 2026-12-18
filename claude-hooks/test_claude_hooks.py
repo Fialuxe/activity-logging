@@ -161,6 +161,24 @@ class PromptHeadTest(unittest.TestCase):
         self.assertIsNone(hook.prompt_head(None, CONFIG))
         self.assertIsNone(hook.prompt_head("  \n ", CONFIG))
 
+    def test_trivial_prompts_get_no_title(self):
+        for text in ("/exit", "/model opus", "!build.sh",
+                     "/Users/u/Downloads/config.json", "~/notes.md",
+                     "https://example.com/page", "config.json",
+                     "ok", "はい", "ありがとうございます"):
+            self.assertIsNone(hook.prompt_head(text, CONFIG), text)
+
+    def test_first_substantive_line_wins(self):
+        self.assertEqual(
+            hook.prompt_head("/exit\nfix the login bug", CONFIG),
+            "fix the login bug")
+        self.assertEqual(
+            hook.prompt_head("!build.sh\n\nビルドを直して", CONFIG),
+            "ビルドを直して")
+        self.assertEqual(
+            hook.prompt_head("/Users/u/config.json を読んで直して", CONFIG),
+            "/Users/u/config.json を読んで直して")
+
 
 class QueueFlushTest(unittest.TestCase):
     def setUp(self):
@@ -279,7 +297,7 @@ class HarvestTest(unittest.TestCase):
         first = records[0]
         self.assertEqual(first["source"], "log-harvest")
         self.assertEqual(first["kind"], "session")
-        self.assertFalse(first["passive"])
+        self.assertTrue(first["passive"])
         self.assertEqual(first["project"], "example-project")
         self.assertTrue(first["meta"]["harvest"])
         self.assertEqual(first["meta"]["segment_entry_count"], 2)
@@ -292,6 +310,26 @@ class HarvestTest(unittest.TestCase):
         again = harvest.session_records(
             "win-home", harvest.scan_transcripts(self.root), 30, None)
         self.assertEqual(records, again)
+
+    def test_segment_title_skips_trivial_first_prompt(self):
+        write_jsonl(self.root / "-home-u-example-project" / "s3.jsonl", [
+            {"type": "user", "sessionId": "s3",
+             "cwd": "/home/u/example-project",
+             "timestamp": "2026-12-13T09:00:00.000Z",
+             "message": {"content": "!build.sh"}},
+            {"type": "user", "sessionId": "s3",
+             "cwd": "/home/u/example-project",
+             "timestamp": "2026-12-13T09:01:00.000Z",
+             "message": {"content": "ビルドエラーを直して"}},
+            {"type": "assistant", "sessionId": "s3",
+             "timestamp": "2026-12-13T09:05:00.000Z",
+             "message": {"content": "done"}},
+        ])
+        records = harvest.session_records(
+            "win-home", harvest.scan_transcripts(self.root), 30, None)
+        s3 = [r for r in records if r["start"].startswith("2026-12-13")]
+        self.assertEqual(len(s3), 1)
+        self.assertEqual(s3[0]["title"], "ビルドエラーを直して")
 
     def test_since_filters_old_segments(self):
         sessions = harvest.scan_transcripts(self.root)
