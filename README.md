@@ -175,6 +175,23 @@ calendars. Publish the OAuth consent screen to production before
 consenting, so the refresh token does not expire after 7 days
 ([`worker/README.md`](worker/README.md) walks through it).
 
+## Persona mode (optional)
+
+By default every app gets its own block. Persona mode is your
+own setting for how the phone day should read: apps you observe
+individually, want to increase, or want to decrease keep their
+own blocks; everything else merges into large generic
+"スマホ利用" (smartphone use) blocks with the detailed timeline
+in the description. Decrease blocks are the most visible thing
+on the calendar (tomato colour, `▼` title prefix); generic use
+recedes (graphite). The system makes no judgement — the lists
+are yours.
+
+Copy `persona.example.json`, edit the lists, and set it as the
+Worker env `PERSONA_CONFIG` (JSON string). Remove the env var
+to return to the default view; records are untouched either
+way, so switching is reversible.
+
 ## Where it stands, and what is next
 
 The base is built and the server is live: ingest, heartbeat

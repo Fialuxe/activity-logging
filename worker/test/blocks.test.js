@@ -821,3 +821,47 @@ test('muse-annotation attaches to overlapping Muse block, no own block', () => {
       ['活動記録の表示を相談']);
   assert.equal(blocks[1].annotations, undefined);
 });
+
+test('phone single line: overlapping apps never parallel', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 30, 'Muse'),
+    rec(5, 10, 'Slack'),
+    rec(10, 10, 'LINE'),
+    {start_ms: T0 + 12 * MIN, end_ms: T0 + 40 * MIN, app: 'Edge',
+      title: 'video', kind: 'foreground', passive: true,
+      meta: {source: 'media-session', package: 'com.microsoft.emmx'}},
+    rec(35, 10, 'Bumble'),
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 60 * MIN});
+  for (let i = 1; i < blocks.length; i++) {
+    assert.ok(blocks[i].start_ms >= blocks[i - 1].end_ms,
+        `overlap ${blocks[i-1].app} / ${blocks[i].app}`);
+  }
+});
+
+test('persona mode: generic merge, observed/decrease kept', () => {
+  const persona = {enabled: true, observed: ['Slack', 'LINE'],
+    increase: ['Muse'], decrease: ['Bumble']};
+  const {blocks} = makeBlocks([
+    rec(0, 5, 'Google'), rec(6, 5, 'Settings'), rec(12, 5, 'Calendar'),
+    rec(20, 10, 'Slack'), rec(32, 10, 'Bumble'), rec(45, 10, 'Muse'),
+    rec(60, 5, 'Files by Google'),
+  ], {deviceType: 'phone', persona,
+    windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
+  assert.deepEqual(blocks.map((b) => [b.app, b.persona]), [
+    ['スマホ利用', 'generic'], ['Slack', 'observed'],
+    ['Bumble', 'decrease'], ['Muse', 'increase'],
+    ['スマホ利用', 'generic'],
+  ]);
+  // Detail timeline survives inside the generic block.
+  assert.ok(blocks[0].timeline.length >= 2);
+});
+
+test('persona mode off by default: behaviour unchanged', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 5, 'Google'), rec(6, 5, 'Settings'),
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 30 * MIN});
+  assert.ok(blocks.every((b) => b.persona === null));
+  assert.ok(!blocks.some((b) => b.app === 'スマホ利用'));
+});

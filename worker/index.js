@@ -836,6 +836,12 @@ async function computeDay(env, device, date) {
     windowEndMs: Math.min(endMs, nowMs),
     nowMs,
     // Optional override of the launcher base-layer package list.
+    // Persona mode (opt-in): JSON config, see README.
+    ...(env.PERSONA_CONFIG ? {
+      persona: (() => { try {
+        return JSON.parse(env.PERSONA_CONFIG);
+      } catch { return null; } })(),
+    } : {}),
     ...(env.LAUNCHER_PACKAGES ? {
       launcherPackages: env.LAUNCHER_PACKAGES.split(',')
           .map((s) => s.trim()).filter(Boolean),

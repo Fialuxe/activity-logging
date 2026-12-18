@@ -1030,6 +1030,69 @@ function trimForegroundOverlaps(blocks) {
 }
 
 /**
+ * Smartphone single line (2026-12-18): phone events form ONE
+ * sequential column separated by application, never parallel
+ * overlapping columns. PC keeps parallel detail blocks. When
+ * phone blocks overlap or swap rapidly, the dominant/important
+ * one owns the slice; the other becomes a timeline detour in
+ * its description. Spans trim to the next block's start.
+ * @param {!Array<!Object>} blocks Sorted.
+ * @param {!Object} opts
+ * @return {!Array<!Object>} Non-overlapping, sorted.
+ */
+function singleLinePhone(blocks, opts) {
+  const importance = (b) =>
+    ((b.media_titles || []).length ? 4 : 0) +
+    ((b.titles || []).length ? 2 : 0) +
+    (isIndependentEdge(b, opts) ? 3 : 0) +
+    (b.passive ? 0 : 1);
+  const strength = (b) => importance(b) * 3600_000 + activeMs(b);
+  const sorted = [...blocks].sort((a, b) =>
+    a.start_ms - b.start_ms || strength(b) - strength(a));
+  const out = [];
+  for (const block of sorted) {
+    let cur = block;
+    while (out.length) {
+      const prev = out[out.length - 1];
+      if (cur.start_ms >= prev.end_ms) break;
+      // Overlap: later intentional foreground trims the earlier
+      // span; otherwise weaker folds into stronger as detour.
+      if (!cur.passive && cur.start_ms > prev.start_ms &&
+          strength(cur) >= strength(prev) * 0.5) {
+        prev.end_ms = cur.start_ms;
+        if (prev.end_ms - prev.start_ms < 10_000) {
+          cur.detours.unshift(detourNote(prev), ...prev.detours);
+          mergeTitles(cur, prev);
+          out.pop();
+          continue;
+        }
+        break;
+      }
+      if (strength(cur) > strength(prev)) {
+        cur.detours.unshift(detourNote(prev), ...prev.detours);
+        mergeTitles(cur, prev);
+        cur.start_ms = Math.min(cur.start_ms, prev.start_ms);
+        out.pop();
+        continue;
+      }
+      prev.detours.push(detourNote(cur), ...cur.detours);
+      mergeTitles(prev, cur);
+      cur = null;
+      break;
+    }
+    if (cur) out.push(cur);
+  }
+  // Final trim: no span crosses the next block's start.
+  for (let i = 0; i + 1 < out.length; i++) {
+    if (out[i].end_ms > out[i + 1].start_ms) {
+      out[i].end_ms = out[i + 1].start_ms;
+    }
+  }
+  return out.filter((b) => b.end_ms - b.start_ms >= 10_000 ||
+      (b.media_titles || []).length || (b.titles || []).length);
+}
+
+/**
  * Chronological mini-timeline of a block's constituents
  * (2026-12-18): main-app stretches interleaved with folded
  * detours in time order, so the description reads as what
@@ -1114,6 +1177,69 @@ function timelineFor(seg) {
   return out.slice(0, 60);
 }
 
+
+/**
+ * Persona mode (2026-12-18, opt-in): the phone day reads as a
+ * few large blocks instead of every app. Apps the owner chose
+ * to observe individually (persona.observed), to increase
+ * (persona.increase), or to decrease (persona.decrease) keep
+ * their own blocks; everything else merges into generic
+ * "スマホ利用" (persona.genericLabel) blocks across short gaps,
+ * with the chronological detail timeline in the description.
+ * Decrease blocks are emphasised (persona tag; calendar.js
+ * colours them and prefixes the title) so the thing the owner
+ * wants less of is the most visible thing on the calendar.
+ * This is the owner's own setting, not a judgement by the
+ * system: lists come from PERSONA_CONFIG JSON (Worker env) or
+ * options.persona. Disabled unless enabled:true, so default
+ * behaviour is unchanged.
+ */
+export function personaTagFor(seg, persona) {
+  if (!persona || !persona.enabled) return null;
+  const names = [seg.app, ...(seg.apps || [])]
+      .filter(Boolean).map((n) => n.toLowerCase());
+  const hit = (list) => (list || []).some((entry) =>
+    names.some((n) => n.includes(String(entry).toLowerCase())));
+  if (hit(persona.decrease)) return 'decrease';
+  if (hit(persona.increase)) return 'increase';
+  if (hit(persona.observed)) return 'observed';
+  return 'generic';
+}
+
+function applyPersona(blocks, opts) {
+  const persona = opts.persona;
+  if (!persona || !persona.enabled || opts.deviceType !== 'phone') {
+    return blocks;
+  }
+  const gapMs = persona.genericGapMs ?? 15 * 60_000;
+  const label = persona.genericLabel || 'スマホ利用';
+  const out = [];
+  for (const block of blocks) {
+    const tag = personaTagFor(block, persona);
+    block.persona = tag;
+    if (tag !== 'generic') { out.push(block); continue; }
+    const prev = out[out.length - 1];
+    if (prev && prev.persona === 'generic' &&
+        block.start_ms - prev.end_ms <= gapMs) {
+      // Merge into the generic block; constituents survive as
+      // detour notes so the description timeline stays detailed.
+      prev.detours.push(detourNote(block), ...block.detours);
+      mergeTitles(prev, block);
+      prev.intervals.push(...(block.intervals || []));
+      prev.end_ms = Math.max(prev.end_ms, block.end_ms);
+      const apps = new Set([...(prev.apps || []),
+        ...(block.apps || [block.app])].filter(Boolean));
+      prev.apps = [...apps];
+    } else {
+      block.detours.unshift(detourNote(block));
+      block.apps = block.apps || [block.app];
+      block.app = label;
+      out.push(block);
+    }
+  }
+  return out;
+}
+
 /**
  * Final block shape (JSON-serializable; stored in D1 blocks table).
  * @param {!Object} seg
@@ -1149,6 +1275,7 @@ function toBlock(seg) {
     is_session_start: Boolean(seg.is_session_start),
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
+    persona: seg.persona || null,
   };
 }
 
@@ -1512,6 +1639,10 @@ export function makeBlocks(records, options = {}) {
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
   segments = trimForegroundOverlaps(resolveDominant(segments, opts));
+  if (opts.deviceType === 'phone') {
+    segments = singleLinePhone(segments, opts);
+    segments = applyPersona(segments, opts);
+  }
   segments.sort((a, b) => a.start_ms - b.start_ms);
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);

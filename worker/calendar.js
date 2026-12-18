@@ -292,11 +292,11 @@ export function titleDetailForBlock(block) {
  * @param {!Array<!Object>} blocks
  * @return {!Array<!Object>} Blocks with display_start_ms/end_ms.
  */
-export function displayTimes(blocks) {
+export function displayTimes(blocks, options = {}) {
   const sorted = [...blocks].sort((a, b) =>
       a.start_ms - b.start_ms || (a.app || '').localeCompare(b.app || ''));
   const usedStarts = new Set();
-  return sorted.map((block) => {
+  const out = sorted.map((block) => {
     let start = Math.round(block.start_ms / 60_000) * 60_000;
     while (usedStarts.has(start)) start += 60_000;
     usedStarts.add(start);
@@ -304,6 +304,24 @@ export function displayTimes(blocks) {
     if (end <= start) end = start + 60_000;
     return {...block, display_start_ms: start, display_end_ms: end};
   });
+  if (options.singleLine) {
+    // Smartphone: one column. Display spans never overlap; each
+    // ends at or before the next block's display start.
+    for (let i = 0; i + 1 < out.length; i++) {
+      if (out[i].display_end_ms > out[i + 1].display_start_ms) {
+        out[i].display_end_ms = out[i + 1].display_start_ms;
+      }
+      if (out[i].display_end_ms <= out[i].display_start_ms) {
+        out[i].display_end_ms = out[i].display_start_ms + 60_000;
+        out[i + 1].display_start_ms = out[i].display_end_ms;
+        if (out[i + 1].display_end_ms <= out[i + 1].display_start_ms) {
+          out[i + 1].display_end_ms =
+              out[i + 1].display_start_ms + 60_000;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 export function eventBodyForBlock(device, date, block) {
@@ -366,9 +384,16 @@ export function eventBodyForBlock(device, date, block) {
   // Title = dominant app name + highest-importance detail.
   const app = block.app || '不明';
   const detail = titleDetailForBlock(block);
+  // Persona emphasis: decrease is the most visible thing on
+  // the calendar (tomato + prefix), increase is basil, generic
+  // smartphone use recedes (graphite).
+  const personaColor = {decrease: '11', increase: '10',
+    generic: '8'}[block.persona] || null;
+  const prefix = block.persona === 'decrease' ? '▼ ' : '';
   return {
-    summary: detail && detail !== app ? `${app}: ${detail}` : app,
-    colorId: colorIdForApp(block.app),
+    summary: prefix + (detail && detail !== app ?
+      `${app}: ${detail}` : app),
+    colorId: personaColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(block.display_start_ms ??
@@ -524,7 +549,8 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   const authHeaders = {authorization: 'Bearer ' + accessToken};
 
   const desired = new Map();
-  for (const block of displayTimes(blocks)) {
+  for (const block of displayTimes(blocks,
+      {singleLine: device === 'android'})) {
     desired.set(blockKey(device, date, block),
         eventBodyForBlock(device, date, block));
   }
