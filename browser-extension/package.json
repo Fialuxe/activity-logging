@@ -1,0 +1,8 @@
+{
+  "name": "activity-logging-browser-extension",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "type": "module"
+}

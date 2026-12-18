@@ -1,0 +1,29 @@
+# Activity-logging Worker — configuration template.
+# Full setup steps (D1 creation, schema, secrets, Google OAuth) are in
+# README.md. Never put real secret values in this file.
+#
+#   wrangler d1 create activity-logging        # paste database_id below
+#   wrangler d1 execute activity-logging --remote --file=migrations/schema.sql
+#   wrangler secret put DEVICE_TOKENS          # JSON: {"win-home":"..."}
+#   wrangler secret put READ_TOKEN
+#   wrangler deploy
+
+name = "activity-log"
+main = "index.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "activity-logging"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Cron triggers are UTC. 18:00-18:55 UTC = 03:00-03:55 JST next day.
+# Every 5 minutes so calendar writes split at max 40 inserts per run
+# (Workers free-tier subrequest limit, DESIGN.md section 6); the
+# handler also checks the JST hour itself before running.
+[triggers]
+crons = ["*/5 18 * * *"]
+
+[vars]
+# Non-secret configuration only. Secrets go through `wrangler secret put`.
+TIMEZONE = "Asia/Tokyo"

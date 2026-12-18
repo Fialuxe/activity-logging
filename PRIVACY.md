@@ -1,0 +1,67 @@
+# Privacy Policy — Activity Logging Base
+
+Last updated: 2026-12-18
+
+[日本語](PRIVACY.ja.md)
+
+Activity Logging Base is self-hosted software. It has no central
+service and no operator collecting your data: each user deploys the
+server component into their own Cloudflare account and writes output
+to their own Google Calendar.
+
+## What is collected
+
+When you install and configure the agents, they record activity
+metadata from your own devices:
+
+- timestamps and durations of activity intervals;
+- application names and window or tab titles;
+- browser tab domains (full URLs only if you explicitly enable them);
+- idle/AFK state, lock/unlock and heartbeat (device liveness) signals;
+- project names derived from working directories, and Claude Code
+  session timing (prompt timestamps and running intervals).
+
+## What is never collected
+
+- keystrokes;
+- screenshots;
+- page body text or form input;
+- prompt or response content from Claude Code;
+- incognito/private browsing activity.
+
+An exclusion list lets you drop records matching chosen titles or
+domains at ingest; excluded intervals keep only their time span so
+coverage statistics stay honest.
+
+## Where data is stored
+
+Records are stored only in:
+
+- your own Cloudflare account (Workers + D1), which you deploy and
+  control; and
+- your own Google Calendar, as activity blocks (application name,
+  active time, and detour notes; window/tab title text stays in your
+  database).
+
+No data is sent to the project author or to any third-party server.
+The Google Calendar integration uses OAuth with the
+`calendar.events.owned` scope to write to calendars you own; the
+refresh token is stored as a secret in your own Cloudflare Worker.
+
+## Sharing and sale
+
+Data is never shared with or sold to third parties by this software.
+Any sharing is governed by the accounts you deploy into (Cloudflare
+and Google) under their own policies.
+
+## Access control and retention
+
+Each device uses a write-only token; a leaked device token can inject
+fake data for that device but cannot read history. A separate read
+token controls reading records back. You control retention: raw
+records live in your D1 database and can be deleted by you at any
+time, and calendar blocks can be deleted from your Google Calendar.
+
+## Changes
+
+Changes to this policy will be published in this repository.

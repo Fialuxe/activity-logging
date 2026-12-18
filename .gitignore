@@ -1,0 +1,17 @@
+# Secrets and local configuration — never commit.
+.secrets.env
+**/.secrets.env
+config.json
+**/config.json
+
+# Local-only records (contain deployment-specific details).
+WORKLOG.md
+UNIVERSITY_PC_CHECKLIST.md
+
+# Build artifacts and packaged downloads.
+*.zip
+*.exe
+__pycache__/
+.build/
+node_modules/
+.wrangler/

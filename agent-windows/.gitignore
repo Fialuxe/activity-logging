@@ -1,0 +1,6 @@
+# config.json holds the per-device write token. Never commit it.
+config.json
+queue.jsonl
+agent.log
+agent.log.old
+*.exe

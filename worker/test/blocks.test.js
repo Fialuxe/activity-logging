@@ -1,0 +1,335 @@
+/**
+ * Tests for blocks.js (DESIGN.md section 7 + section 14 additions).
+ * Times are epoch ms built from a JST morning base so durations read
+ * naturally. Run with `node --test`.
+ */
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import {makeBlocks, classifyRecord, computeCoverage} from '../blocks.js';
+
+const MIN = 60_000;
+const SEC = 1000;
+/** 2026-12-17T09:00:00+09:00 */
+const T0 = Date.parse('2026-12-17T09:00:00+09:00');
+
+/**
+ * Builds a record starting `startMin` minutes after T0.
+ * @param {number} startMin
+ * @param {number} durMin
+ * @param {string} app
+ * @param {!Object=} extra
+ * @return {!Object}
+ */
+function rec(startMin, durMin, app, extra = {}) {
+  return {
+    device: 'win-home', source: 'pc-agent', kind: 'foreground',
+    start_ms: T0 + startMin * MIN,
+    end_ms: T0 + (startMin + durMin) * MIN,
+    app, ...extra,
+  };
+}
+
+test('synthetic PC day (prototype parity): detour folds, noise drops',
+    () => {
+      const day = [
+        rec(0, 60, 'Unity'),
+        rec(60, 1, 'Chrome', {domain: 'amazon.co.jp', title: 'Amazon'}),
+        rec(61, 59, 'Unity'),
+        rec(120, 10, 'Slack'),
+        rec(130, 0.05, 'Noise'), // 3s
+        rec(150, 10, 'Docs'),
+      ];
+      const {blocks, coverage} = makeBlocks(day, {
+        windowStartMs: T0, windowEndMs: T0 + 180 * MIN,
+      });
+      assert.deepEqual(blocks.map((b) => b.app),
+          ['Unity', 'Slack', 'Docs']);
+      assert.equal(blocks[0].detours.length, 1);
+      assert.equal(blocks[0].detours[0].domain, 'amazon.co.jp');
+      assert.equal(blocks[0].active_ms, 119 * MIN);
+      assert.equal(blocks[0].span_ms, 120 * MIN);
+      assert.ok(coverage.coverage > 0.7 && coverage.coverage < 0.85,
+          `coverage ${coverage.coverage}`);
+      assert.equal(coverage.unknown_gaps[0].start_ms, T0 + 130 * MIN);
+      assert.equal(coverage.unknown_gaps[0].end_ms, T0 + 150 * MIN);
+    });
+
+test('heartbeat merge: same app/title within 10s extends, flood <=5s ' +
+    'counts as active', () => {
+      const records = [
+        {start_ms: T0, end_ms: T0 + 30 * SEC, app: 'Unity',
+          title: 'ExampleProject - Unity'},
+        // 4s gap: heartbeat merge + flood.
+        {start_ms: T0 + 34 * SEC, end_ms: T0 + 64 * SEC, app: 'Unity',
+          title: 'ExampleProject - Unity'},
+        // 8s gap: heartbeat merge, no flood.
+        {start_ms: T0 + 72 * SEC, end_ms: T0 + 132 * SEC, app: 'Unity',
+          title: 'ExampleProject - Unity'},
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].span_ms, 132 * SEC);
+      // 30 + 4 (flood) + 30 + 60 = 124s active.
+      assert.equal(blocks[0].active_ms, 124 * SEC);
+    });
+
+test('heartbeat merge does not join different titles', () => {
+      const records = [
+        rec(0, 10, 'Chrome', {title: 'A', domain: 'a.example'}),
+        rec(10, 10, 'Chrome', {title: 'B', domain: 'b.example'}),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.equal(blocks.length, 2);
+    });
+
+test('AFK trim: wholly input-inactive >=5min stretch is removed ' +
+    'retroactively on PC', () => {
+      const records = [
+        rec(0, 30, 'Unity', {input_active: true}),
+        rec(30, 20, 'Unity', {input_active: false}),
+        rec(50, 10, 'Slack', {input_active: true}),
+      ];
+      const {blocks} = makeBlocks(records);
+      const unity = blocks.find((b) => b.app === 'Unity');
+      assert.equal(unity.end_ms, T0 + 30 * MIN);
+      assert.equal(unity.active_ms, 30 * MIN);
+    });
+
+test('AFK trim keeps passive activity and short inactive stretches',
+    () => {
+      const records = [
+        rec(0, 20, 'Claude Code', {input_active: false, passive: true}),
+        rec(20, 3, 'Docs', {input_active: false}), // reading, < 5min
+        rec(23, 10, 'Unity', {input_active: true}),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.deepEqual(blocks.map((b) => b.app),
+          ['Claude Code', 'Docs', 'Unity']);
+      assert.equal(blocks[0].passive, true);
+    });
+
+test('AFK marker >=5min cuts the overlapped span out of a block', () => {
+      const records = [
+        rec(0, 60, 'Unity', {input_active: true}),
+        {kind: 'afk', start_ms: T0 + 20 * MIN, end_ms: T0 + 40 * MIN},
+      ];
+      const {blocks} = makeBlocks(records);
+      // Two Unity pieces 20min apart: gap is afk but > 10min cap, so
+      // they stay separate blocks.
+      assert.equal(blocks.length, 2);
+      assert.equal(blocks[0].end_ms, T0 + 20 * MIN);
+      assert.equal(blocks[1].start_ms, T0 + 40 * MIN);
+      assert.equal(blocks[1].gap_before_kind, 'afk');
+    });
+
+test('phone: no AFK trim (sessions end at screen-off)', () => {
+      const records = [
+        rec(0, 20, 'YouTube', {input_active: false, source: 'screentime'}),
+      ];
+      const {blocks} = makeBlocks(records, {deviceType: 'phone'});
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].active_ms, 20 * MIN);
+    });
+
+test('noise: <=5s dropped after heartbeat merge', () => {
+      const records = [
+        rec(0, 30, 'Unity'),
+        {start_ms: T0 + 30 * MIN, end_ms: T0 + 30 * MIN + 5 * SEC,
+          app: 'Toast'},
+        rec(31, 10, 'Slack'),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.deepEqual(blocks.map((b) => b.app), ['Unity', 'Slack']);
+      assert.equal(blocks[0].detours.length, 0);
+    });
+
+test('same-app merge across idle gap <=10min; span includes gap, ' +
+    'active does not', () => {
+      const records = [
+        rec(0, 30, 'Unity'),
+        {kind: 'idle', start_ms: T0 + 30 * MIN, end_ms: T0 + 38 * MIN},
+        rec(38, 20, 'Unity'),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].span_ms, 58 * MIN);
+      assert.equal(blocks[0].active_ms, 50 * MIN);
+    });
+
+test('same-app merge across unknown short gap <=10min', () => {
+      const {blocks} = makeBlocks([rec(0, 30, 'Unity'), rec(37, 20, 'Unity')]);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].active_ms, 50 * MIN);
+    });
+
+test('REGRESSION section 14: no merge/fold across a sleep gap ' +
+    '(01:39-06:53 prototype bug)', () => {
+      const night = Date.parse('2026-12-17T01:00:00+09:00');
+      const at = (h, m) => Date.parse(
+          `2026-12-17T${String(h).padStart(2, '0')}:` +
+          `${String(m).padStart(2, '0')}:00+09:00`);
+      const records = [
+        {start_ms: at(1, 0), end_ms: at(1, 39), app: 'Unity'},
+        {kind: 'sleep', start_ms: at(1, 39), end_ms: at(6, 53)},
+        // Short block right after waking: must NOT fold into the
+        // pre-sleep Unity block and stretch it across the night.
+        {start_ms: at(6, 53), end_ms: at(6, 54), app: 'Chrome',
+          domain: 'amazon.co.jp'},
+        {start_ms: at(6, 54), end_ms: at(7, 30), app: 'Unity'},
+      ];
+      assert.ok(night < at(1, 39));
+      const {blocks} = makeBlocks(records);
+      const first = blocks[0];
+      assert.equal(first.app, 'Unity');
+      assert.equal(first.end_ms, at(1, 39),
+          'pre-sleep block must end at sleep start');
+      assert.equal(first.detours.length, 0);
+      // Morning Unity is its own block; the short Chrome folds into
+      // the morning block (neighbour within cap), not across sleep.
+      const morning = blocks[blocks.length - 1];
+      assert.equal(morning.app, 'Unity');
+      assert.ok(morning.start_ms >= at(6, 53));
+      assert.equal(blocks.length, 2);
+      assert.equal(morning.gap_before_kind, 'sleep');
+      assert.equal(morning.is_sphere_start, true);
+    });
+
+test('REGRESSION: short block after a long unknown gap stands alone',
+    () => {
+      const records = [
+        rec(0, 60, 'Unity'),
+        rec(300, 1, 'Chrome', {domain: 'amazon.co.jp'}), // 4h later
+        rec(400, 30, 'Slack'),
+      ];
+      const {blocks} = makeBlocks(records);
+      assert.deepEqual(blocks.map((b) => b.app),
+          ['Unity', 'Chrome', 'Slack']);
+      assert.equal(blocks[0].end_ms, T0 + 60 * MIN);
+      assert.equal(blocks[0].detours.length, 0);
+    });
+
+test('detour >=2min is an independent block; <2min folds', () => {
+      const folded = makeBlocks([
+        rec(0, 30, 'Unity'),
+        rec(30, 1.5, 'Chrome', {domain: 'amazon.co.jp'}),
+        rec(31.5, 30, 'Unity'),
+      ]).blocks;
+      assert.equal(folded.length, 1);
+      assert.equal(folded[0].detours.length, 1);
+
+      const independent = makeBlocks([
+        rec(0, 30, 'Unity'),
+        rec(30, 2, 'Chrome', {domain: 'amazon.co.jp'}),
+        rec(32, 30, 'Unity'),
+      ]).blocks;
+      assert.deepEqual(independent.map((b) => b.app),
+          ['Unity', 'Chrome', 'Unity']);
+    });
+
+test('session boundary >15min, sphere boundary >30min', () => {
+      const {blocks} = makeBlocks([
+        rec(0, 30, 'Unity'),
+        rec(50, 30, 'Slack'),   // 20min gap: session, not sphere
+        rec(120, 30, 'Docs'),   // 40min gap: sphere
+      ]);
+      assert.equal(blocks[1].is_session_start, true);
+      assert.equal(blocks[1].is_sphere_start, false);
+      assert.equal(blocks[1].session_index, 1);
+      assert.equal(blocks[2].is_sphere_start, true);
+      assert.equal(blocks[2].sphere_index, 1);
+    });
+
+test('detour candidate: A-B-A + anchor mismatch, labelled candidate ' +
+    'only; rescue rule exempts', () => {
+      const records = [
+        rec(0, 40, 'Unity', {project: 'example-project'}),
+        rec(40, 5, 'Chrome', {domain: 'amazon.co.jp', title: 'Amazon'}),
+        rec(45, 40, 'Unity', {project: 'example-project'}),
+      ];
+      const {blocks} = makeBlocks(records);
+      const amazon = blocks[1];
+      assert.equal(amazon.category, 'shopping');
+      assert.equal(amazon.anchor_category, 'example-project');
+      assert.equal(amazon.detour_candidate, true);
+
+      const rescued = makeBlocks(records, {
+        rules: [
+          {field: 'project', pattern: 'example-project', category: 'example-project'},
+          {field: 'domain', pattern: 'amazon', category: 'shopping',
+            rescue: true},
+        ],
+      }).blocks;
+      assert.equal(rescued[1].detour_candidate, false);
+    });
+
+test('no detour candidate without A-B-A return', () => {
+      const {blocks} = makeBlocks([
+        rec(0, 40, 'Unity', {project: 'example-project'}),
+        rec(40, 5, 'Chrome', {domain: 'amazon.co.jp'}),
+        rec(45, 40, 'Slack'),
+      ]);
+      assert.equal(blocks[1].detour_candidate, false);
+    });
+
+test('classification priority: project > domain > app > title', () => {
+      assert.equal(classifyRecord({
+        project: 'example-project', domain: 'amazon.co.jp', app: 'Chrome',
+        title: 'Amazon',
+      }).category, 'example-project');
+      assert.equal(classifyRecord({
+        domain: 'www.amazon.co.jp', app: 'Chrome', title: 'x',
+      }).category, 'shopping');
+      assert.equal(classifyRecord({app: 'Slack', title: 'Amazon'})
+          .category, 'communication');
+      assert.equal(classifyRecord({app: 'Unknown', title: 'Amazon.co.jp'})
+          .category, 'shopping');
+      assert.equal(classifyRecord({app: 'Unknown'}).category, null);
+    });
+
+test('coverage: known sleep/afk leave the denominator; unknown gap ' +
+    'is reported separately', () => {
+      const records = [
+        rec(0, 60, 'Unity'),
+        {kind: 'sleep', start_ms: T0 + 60 * MIN, end_ms: T0 + 120 * MIN},
+        rec(150, 30, 'Slack'),
+      ];
+      const {blocks} = makeBlocks(records);
+      const coverage = computeCoverage(
+          blocks, records, T0, T0 + 180 * MIN);
+      assert.equal(coverage.recorded_span_ms, 90 * MIN);
+      assert.equal(coverage.known_gap_ms, 60 * MIN);
+      assert.equal(coverage.awake_estimate_ms, 120 * MIN);
+      assert.equal(coverage.coverage, 0.75);
+      assert.equal(coverage.unknown_gap_ms, 30 * MIN);
+    });
+
+test('span vs active kept separate across merged idle (section 14)',
+    () => {
+      // Phone-like pattern from the prototype validation: span 7.0h
+      // vs active 4.6h must not collapse into one number.
+      const records = [];
+      let t = 0;
+      for (let i = 0; i < 10; i++) {
+        records.push(rec(t, 27.6, 'X')); // 4.6h active total
+        t += 27.6 + 9;                  // idle gaps push span out
+      }
+      const {blocks} = makeBlocks(records, {deviceType: 'phone'});
+      const span = blocks.reduce((s, b) => s + b.span_ms, 0);
+      const active = blocks.reduce((s, b) => s + b.active_ms, 0);
+      assert.ok(Math.abs(active - 276 * MIN) < MIN);
+      assert.ok(span > active);
+      for (const b of blocks) {
+        assert.ok(b.span_ms >= b.active_ms);
+      }
+    });
+
+test('empty and marker-only input produce no blocks', () => {
+      assert.deepEqual(makeBlocks([]).blocks, []);
+      const {blocks, coverage} = makeBlocks([
+        {kind: 'sleep', start_ms: T0, end_ms: T0 + 60 * MIN},
+      ], {windowStartMs: T0, windowEndMs: T0 + 60 * MIN});
+      assert.deepEqual(blocks, []);
+      assert.equal(coverage.unknown_gap_ms, 0);
+    });

@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Claude Code hook that records activity timestamps to the ingest Worker.
+
+Registered for the UserPromptSubmit, SessionStart, SessionEnd, and Stop
+hook events (see README.md). Each invocation reads the hook JSON object
+from stdin, builds one record in the common ingest schema (DESIGN.md
+section 3), appends it to a local JSONL queue, and starts a detached
+background flush that POSTs the queue to the Worker. Appending before
+sending means a killed hook (SessionEnd hooks share a 1.5-second budget)
+or a failed POST never loses the record: the next hook call flushes it,
+and the server deduplicates by idempotency_key.
+
+Privacy (DESIGN.md section 9): prompt and response text are never read
+into a record. Only the event name, session id, project directory name,
+and timestamps are recorded.
+
+Failure policy: this script must never break or visibly slow Claude
+Code. Every error is swallowed, nothing is printed in hook mode, and the
+exit code is always 0. A missing or invalid config is a silent no-op.
+
+Config (JSON), searched in this order:
+  1. $ACTIVITY_LOG_CLAUDE_CONFIG (explicit path; mainly for tests)
+  2. ~/.activity-log/claude-hooks.json
+  3. claude-hooks.json next to this script
+Fields: device (required), token (required), endpoint (optional,
+defaults to the deployed Worker), timeout_seconds (optional),
+sync (optional bool; when true, flush inline instead of detaching --
+used by tests and manual verification).
+
+State and queue live in ~/.activity-log/ regardless of config location:
+  claude-hook-state.json   per-session pending prompt start times
+  claude-hook-queue.jsonl  records not yet accepted by the Worker
+
+Manual modes (not used by Claude Code):
+  --flush   Flush the queue synchronously; exit 0/1 by result.
+  --check   Print whether a usable config was found (never the token).
+"""
+
+import contextlib
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+DEFAULT_ENDPOINT = "https://activity.example.workers.dev/ingest"
+APP_NAME = "Claude Code"
+SOURCE = "claude-hook"
+SCHEMA_VERSION = 1
+MAX_BATCH = 500  # Worker limit per /ingest request.
+STATE_MAX_AGE_SECONDS = 7 * 24 * 3600
+STATE_MAX_ENTRIES = 200
+
+
+def state_dir() -> Path:
+    """Returns the directory holding config, state, and queue files."""
+    return Path.home() / ".activity-log"
+
+
+def config_candidates() -> List[Path]:
+    """Returns config file paths in search order."""
+    candidates = []
+    env_path = os.environ.get("ACTIVITY_LOG_CLAUDE_CONFIG")
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.append(state_dir() / "claude-hooks.json")
+    candidates.append(Path(__file__).resolve().parent / "claude-hooks.json")
+    return candidates
+
+
+def load_config() -> Optional[Dict[str, Any]]:
+    """Loads and validates the config, or returns None if unusable.
+
+    A config is usable only with non-empty string ``device`` and
+    ``token`` fields. ``endpoint`` defaults to DEFAULT_ENDPOINT.
+    """
+    for path in config_candidates():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(config, dict):
+            continue
+        device = config.get("device")
+        token = config.get("token")
+        if not (isinstance(device, str) and device):
+            continue
+        if not (isinstance(token, str) and token):
+            continue
+        endpoint = config.get("endpoint")
+        if not (isinstance(endpoint, str) and endpoint):
+            endpoint = DEFAULT_ENDPOINT
+        timeout = config.get("timeout_seconds")
+        if not (isinstance(timeout, (int, float)) and timeout > 0):
+            timeout = 5.0
+        return {
+            "device": device,
+            "token": token,
+            "endpoint": endpoint,
+            "timeout_seconds": float(timeout),
+            "sync": bool(config.get("sync")),
+        }
+    return None
+
+
+def project_name(cwd: Any) -> Optional[str]:
+    """Returns the basename of a cwd path, handling / and \\ separators.
+
+    Args:
+        cwd: The hook payload's cwd value (may be missing or not a str).
+
+    Returns:
+        The last path component, or None if there is none.
+    """
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    parts = [p for p in cwd.replace("\\", "/").split("/") if p]
+    return parts[-1] if parts else None
+
+
+def isoformat(moment: datetime.datetime) -> str:
+    """Formats an aware datetime as ISO 8601 with offset, second precision
+    plus milliseconds when present."""
+    text = moment.isoformat(timespec="milliseconds")
+    return text
+
+
+def parse_iso(text: Any) -> Optional[datetime.datetime]:
+    """Parses an ISO 8601 timestamp (accepting a trailing Z), or None."""
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
+def make_record(
+    device: str,
+    kind: str,
+    start: datetime.datetime,
+    end: datetime.datetime,
+    project: Optional[str],
+    passive: bool,
+    input_active: bool,
+    meta: Dict[str, Any],
+    idempotency_key: str,
+) -> Dict[str, Any]:
+    """Builds one record in the common ingest schema (DESIGN.md section 3)."""
+    record: Dict[str, Any] = {
+        "device": device,
+        "source": SOURCE,
+        "kind": kind,
+        "start": isoformat(start),
+        "end": isoformat(end),
+        "app": APP_NAME,
+        "input_active": input_active,
+        "passive": passive,
+        "schema_version": SCHEMA_VERSION,
+        "idempotency_key": idempotency_key,
+        "meta": meta,
+    }
+    if project:
+        record["project"] = project
+    return record
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path, timeout: float = 0.5) -> Iterator[bool]:
+    """Best-effort cross-process lock via O_EXCL lock file.
+
+    Yields True if the lock was acquired. A lock older than 10 seconds is
+    treated as stale (its owner was killed) and broken. On timeout the
+    caller proceeds without the lock rather than blocking Claude Code;
+    the worst case is a duplicated flush, which the server deduplicates.
+    """
+    deadline = time.monotonic() + timeout
+    acquired = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime > 10:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        except OSError:
+            break
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+
+
+def read_state(path: Path) -> Dict[str, Any]:
+    """Reads the per-session state dict; {} on any problem."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(path: Path, state: Dict[str, Any], now_ts: float) -> None:
+    """Writes state atomically, pruning stale and excess entries."""
+    fresh = {
+        sid: entry
+        for sid, entry in state.items()
+        if isinstance(entry, dict)
+        and now_ts - float(entry.get("updated_ts") or 0)
+        < STATE_MAX_AGE_SECONDS
+    }
+    if len(fresh) > STATE_MAX_ENTRIES:
+        newest = sorted(
+            fresh.items(),
+            key=lambda kv: float(kv[1].get("updated_ts") or 0),
+            reverse=True,
+        )[:STATE_MAX_ENTRIES]
+        fresh = dict(newest)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(fresh, f)
+    os.replace(str(tmp), str(path))
+
+
+def build_record_for_event(
+    config: Dict[str, Any],
+    payload: Dict[str, Any],
+    now: datetime.datetime,
+    state_path: Path,
+) -> Optional[Dict[str, Any]]:
+    """Builds the record for one hook event, updating prompt state.
+
+    UserPromptSubmit records a prompt point event and remembers the
+    prompt time for the session. Stop pairs with that remembered time
+    to emit the Claude-running interval as passive time; with no
+    remembered prompt it emits a point event instead. SessionStart and
+    SessionEnd are point events; SessionEnd also drops session state.
+    Unknown events produce no record.
+
+    Args:
+        config: Validated config from load_config().
+        payload: Hook JSON from stdin (tolerant of missing fields).
+        now: Event time (script start, local timezone aware).
+        state_path: Path of the per-session state file.
+
+    Returns:
+        The record to queue, or None for an unhandled event.
+    """
+    event = payload.get("hook_event_name")
+    if event not in ("UserPromptSubmit", "Stop", "SessionStart", "SessionEnd"):
+        return None
+    device = config["device"]
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = "unknown"
+    project = project_name(payload.get("cwd"))
+    meta: Dict[str, Any] = {"event": event, "session_id": session_id}
+    now_iso = isoformat(now)
+
+    if event == "UserPromptSubmit":
+        with file_lock(state_path.with_suffix(".lock")):
+            state = read_state(state_path)
+            state[session_id] = {
+                "prompt_start": now_iso,
+                "project": project,
+                "updated_ts": now.timestamp(),
+            }
+            write_state(state_path, state, now.timestamp())
+        return make_record(
+            device, "prompt", now, now, project,
+            passive=False, input_active=True, meta=meta,
+            idempotency_key="%s:claude-hook:%s:UserPromptSubmit:%s"
+            % (device, session_id, now_iso),
+        )
+
+    if event == "Stop":
+        prompt_start = None
+        with file_lock(state_path.with_suffix(".lock")):
+            state = read_state(state_path)
+            entry = state.pop(session_id, None)
+            if entry is not None:
+                write_state(state_path, state, now.timestamp())
+                prompt_start = parse_iso(entry.get("prompt_start"))
+                if not project:
+                    project = entry.get("project")
+        if prompt_start is not None and prompt_start <= now:
+            return make_record(
+                device, "session", prompt_start, now, project,
+                passive=True, input_active=False, meta=meta,
+                idempotency_key="%s:claude-hook:%s:Stop:%s"
+                % (device, session_id, isoformat(prompt_start)),
+            )
+        return make_record(
+            device, "session", now, now, project,
+            passive=True, input_active=False, meta=meta,
+            idempotency_key="%s:claude-hook:%s:Stop:%s"
+            % (device, session_id, now_iso),
+        )
+
+    # SessionStart / SessionEnd point events.
+    if event == "SessionEnd":
+        with file_lock(state_path.with_suffix(".lock")):
+            state = read_state(state_path)
+            if state.pop(session_id, None) is not None:
+                write_state(state_path, state, now.timestamp())
+    source = payload.get("source")
+    if isinstance(source, str) and source:
+        meta["source"] = source
+    return make_record(
+        device, "session", now, now, project,
+        passive=False, input_active=False, meta=meta,
+        idempotency_key="%s:claude-hook:%s:%s:%s"
+        % (device, session_id, event, now_iso),
+    )
+
+
+def append_to_queue(queue_path: Path, record: Dict[str, Any]) -> None:
+    """Appends one record as a JSON line to the queue file."""
+    queue_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(queue_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_queue(queue_path: Path) -> List[Dict[str, Any]]:
+    """Reads queued records, skipping blank or corrupt lines."""
+    records = []
+    try:
+        with open(queue_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    records.append(record)
+    except OSError:
+        pass
+    return records
+
+
+def post_records(
+    config: Dict[str, Any], records: List[Dict[str, Any]]
+) -> bool:
+    """POSTs records to /ingest in batches; True iff all were accepted.
+
+    Acceptance means an HTTP 2xx response. Per-record rejections inside
+    a 2xx body are not retried: the Worker rejects malformed records
+    individually precisely so one bad record cannot block a queue
+    forever, and re-sending would never fix them.
+    """
+    for i in range(0, len(records), MAX_BATCH):
+        batch = records[i:i + MAX_BATCH]
+        body = json.dumps({
+            "device": config["device"],
+            "sent_at": isoformat(
+                datetime.datetime.now(datetime.timezone.utc).astimezone()),
+            "records": batch,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            config["endpoint"],
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + config["token"],
+                "Content-Type": "application/json",
+                # Cloudflare rejects the default Python-urllib agent
+                # (error 1010) before the Worker ever sees the request.
+                "User-Agent": "activity-log-claude-hook/1.0",
+            },
+        )
+        # One retry on connection-level failure: Cloudflare's edge
+        # occasionally resets the connection after the Worker has
+        # already inserted (observed 2026-12-18), and the retry is
+        # safe because the server deduplicates by idempotency_key.
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(
+                        request,
+                        timeout=config["timeout_seconds"]) as response:
+                    if not (200 <= response.status < 300):
+                        return False
+                    response.read()
+                break
+            except urllib.error.HTTPError:
+                return False  # Definitive answer (401, 400, ...).
+            except (urllib.error.URLError, OSError, ValueError):
+                if attempt == 1:
+                    return False
+    return True
+
+
+def flush_queue(config: Dict[str, Any], queue_path: Path) -> bool:
+    """POSTs queued records and removes the accepted ones from the queue.
+
+    Records appended while the POST was in flight are preserved by
+    re-reading the queue and removing only the sent idempotency keys.
+    Returns True when the queue is empty afterwards.
+    """
+    with file_lock(queue_path.with_suffix(".lock"), timeout=2.0) as locked:
+        if not locked:
+            return False
+        records = read_queue(queue_path)
+        if not records:
+            return True
+        if not post_records(config, records):
+            return False
+        sent_keys = {r.get("idempotency_key") for r in records}
+        remaining = [
+            r for r in read_queue(queue_path)
+            if r.get("idempotency_key") not in sent_keys
+        ]
+        tmp = queue_path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            for record in remaining:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        os.replace(str(tmp), str(queue_path))
+        return not remaining
+
+
+def spawn_background_flush() -> None:
+    """Starts a detached copy of this script in --flush mode."""
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        # Detach so the flush survives Claude Code exiting (SessionEnd).
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0))
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--flush"], **kwargs)
+
+
+def handle_hook_payload(payload: Dict[str, Any]) -> None:
+    """Processes one hook payload: queue its record, then flush."""
+    config = load_config()
+    if config is None:
+        return
+    now = datetime.datetime.now(datetime.timezone.utc).astimezone()
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    record = build_record_for_event(
+        config, payload, now, directory / "claude-hook-state.json")
+    queue_path = directory / "claude-hook-queue.jsonl"
+    if record is not None:
+        append_to_queue(queue_path, record)
+    if config["sync"] or os.environ.get("ACTIVITY_LOG_HOOK_SYNC"):
+        flush_queue(config, queue_path)
+    else:
+        spawn_background_flush()
+
+
+def main(argv: List[str]) -> int:
+    """Entry point. Hook mode always exits 0 and prints nothing."""
+    if argv and argv[0] == "--flush":
+        try:
+            config = load_config()
+            if config is None:
+                return 1
+            ok = flush_queue(
+                config, state_dir() / "claude-hook-queue.jsonl")
+            return 0 if ok else 1
+        except Exception:
+            return 1
+    if argv and argv[0] == "--check":
+        config = load_config()
+        if config is None:
+            print("no usable config found (searched: %s)"
+                  % ", ".join(str(p) for p in config_candidates()))
+            return 1
+        print("config ok: device=%s endpoint=%s"
+              % (config["device"], config["endpoint"]))
+        return 0
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        if isinstance(payload, dict):
+            handle_hook_payload(payload)
+    except Exception:
+        pass  # Never break Claude Code.
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

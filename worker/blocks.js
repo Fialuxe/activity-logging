@@ -1,0 +1,778 @@
+/**
+ * Block formation for the activity-logging base (DESIGN.md section 7,
+ * with the section 14 additions). Pure deterministic code: records in,
+ * calendar blocks + coverage out. No network, no storage.
+ *
+ * Records are the common ingest schema (section 3). Times may be given
+ * as start_ms/end_ms (epoch milliseconds, what D1 stores) or as ISO
+ * strings in start/end. All output times are epoch milliseconds, with
+ * ISO copies in start/end for convenience.
+ *
+ * Pipeline (section 7):
+ *   0. normalize + dedupe
+ *   1. heartbeat merge (same app/title, gap <= 10s) + flood (gap <= 5s
+ *      counted as active)
+ *   2. AFK trim: on PC, a wholly input-inactive non-passive stretch of
+ *      >= 5min, or a stretch overlapped by an afk marker of >= 5min, is
+ *      trimmed retroactively (the whole stretch, not just past 5min).
+ *      Passive activity (Claude running, audio, calls) is kept. Phone
+ *      sessions already end at screen-off, so no AFK trim there.
+ *   3. classification by regex rules, project > domain > app > title
+ *   4. block formation per device: <= 5s noise dropped; same-app
+ *      reappearance merges across a gap <= 10min only when the gap is
+ *      idle/afk/screen-off or unknown-but-short; detours < 2min fold
+ *      into a neighbouring block's notes; >= 2min is its own block.
+ *      EVERY merge/fold has a distance cap (section 14: the prototype's
+ *      first version folded across a 01:39-06:53 sleep gap; that must
+ *      never happen again — see the regression tests).
+ *   5. session boundaries: > 15min gap = device session boundary,
+ *      > 30min = working-sphere boundary.
+ *   6. detour candidates: A-B-A return pattern + B's category differs
+ *      from the dominant category of the preceding 30min (the anchor),
+ *      unless a rescue rule exempts B (e.g. buying parts on Amazon).
+ *      Labelled candidate only, never asserted.
+ *
+ * Span vs active (section 14): a block's span (end-start, including
+ * merged idle gaps and folded detours) and its active time (union of
+ * the main app's own intervals) are kept separate. Calendar
+ * descriptions must carry the active time; see calendar.js.
+ */
+
+export const DEFAULT_OPTIONS = {
+  heartbeatGapMs: 10_000,
+  floodMs: 5_000,
+  afkMs: 5 * 60_000,
+  noiseMs: 5_000,
+  mergeGapMs: 10 * 60_000,
+  detourMaxMs: 2 * 60_000,
+  sessionGapMs: 15 * 60_000,
+  sphereGapMs: 30 * 60_000,
+  anchorWindowMs: 30 * 60_000,
+  // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
+  deviceType: 'pc',
+};
+
+/**
+ * Default classification rules. A rule matches when its pattern matches
+ * the named field; fields are tried in project > domain > app > title
+ * order, rules within a field in array order (higher `priority` first).
+ * `rescue: true` exempts a match from detour-candidate labelling
+ * (section 7 step 6 keyword rescue). This is a starting set, meant to
+ * be edited as the user's own rules accumulate; callers may pass their
+ * own array via options.rules.
+ */
+export const DEFAULT_RULES = [
+  {field: 'project', pattern: 'example-project', category: 'example-project'},
+  {field: 'domain', pattern: '(^|\\.)amazon\\.', category: 'shopping'},
+  {field: 'domain', pattern: '(^|\\.)youtube\\.|(^|\\.)youtu\\.be$', category: 'video'},
+  {field: 'domain', pattern: 'github\\.com$', category: 'coding'},
+  {field: 'domain', pattern: 'docs\\.google\\.com$', category: 'docs'},
+  {field: 'app', pattern: 'unity', category: 'unity'},
+  {field: 'app', pattern: 'code|visual studio|intellij|android studio', category: 'coding'},
+  {field: 'app', pattern: 'slack|discord|teams|line', category: 'communication'},
+  {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'browsing'},
+  {field: 'title', pattern: 'amazon', category: 'shopping'},
+];
+
+/** Kinds that mark known non-activity rather than activity itself. */
+const GAP_KINDS = new Set([
+  'afk', 'idle', 'screen_off', 'sleep', 'lock', 'unlock',
+]);
+/** Gap kinds across which a same-app merge is allowed (within cap). */
+const MERGEABLE_GAP_KINDS = new Set(['afk', 'idle', 'screen_off', 'lock']);
+
+/**
+ * Parses a time given as epoch ms, epoch seconds (small numbers are
+ * still treated as ms — callers must not pass seconds), or ISO string.
+ * @param {*} value
+ * @return {?number} Epoch ms or null.
+ */
+function parseTimeMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.length > 0) {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
+/**
+ * Normalizes one raw record, or returns null when unusable.
+ * @param {!Object} r Raw record (section 3 schema).
+ * @return {?Object}
+ */
+function normalizeRecord(r) {
+  if (r === null || typeof r !== 'object') return null;
+  const startMs = parseTimeMs(r.start_ms ?? r.start);
+  const endMs = parseTimeMs(r.end_ms ?? r.end);
+  if (startMs === null || endMs === null || endMs < startMs) return null;
+  const meta = (r.meta && typeof r.meta === 'object') ? r.meta : {};
+  return {
+    device: r.device ?? null,
+    source: r.source ?? null,
+    kind: typeof r.kind === 'string' && r.kind ? r.kind : 'foreground',
+    start_ms: startMs,
+    end_ms: endMs,
+    app: typeof r.app === 'string' && r.app ? r.app : null,
+    title: typeof r.title === 'string' && r.title ? r.title : null,
+    domain: typeof r.domain === 'string' && r.domain ? r.domain : null,
+    project: typeof r.project === 'string' && r.project ? r.project : null,
+    // D1 stores booleans as 0/1/null; accept all spellings.
+    input_active: r.input_active === null || r.input_active === undefined ?
+      null : Boolean(r.input_active),
+    passive: Boolean(r.passive),
+    meta,
+  };
+}
+
+/**
+ * Identity used for same-app merging. Domain distinguishes browser
+ * sites (Amazon in Chrome is not Docs in Chrome); title does not
+ * (window titles change inside one work stretch).
+ * @param {!Object} seg Segment or record with app/domain.
+ * @return {string}
+ */
+function identityKey(seg) {
+  return (seg.app || '') + '|' + (seg.domain || '');
+}
+
+/**
+ * Union length of [start, end] intervals.
+ * @param {!Array<!Array<number>>} intervals
+ * @return {number}
+ */
+function unionMs(intervals) {
+  if (intervals.length === 0) return 0;
+  const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let curStart = sorted[0][0];
+  let curEnd = sorted[0][1];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i];
+    if (s > curEnd) {
+      total += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    } else if (e > curEnd) {
+      curEnd = e;
+    }
+  }
+  return total + (curEnd - curStart);
+}
+
+/**
+ * Classifies one record/segment by regex rules.
+ * Field order project > domain > app > title; within a field, higher
+ * priority first, then array order.
+ * @param {!Object} rec Fields project/domain/app/title.
+ * @param {!Array<!Object>=} rules Rule array (default DEFAULT_RULES).
+ * @return {{category: ?string, rescue: boolean, matched_field: ?string}}
+ */
+export function classifyRecord(rec, rules = DEFAULT_RULES) {
+  for (const field of ['project', 'domain', 'app', 'title']) {
+    const value = rec[field];
+    if (!value) continue;
+    const fieldRules = rules
+        .filter((rule) => rule.field === field)
+        .sort((a, b) => (b.priority || 0) - (a.priority || 0));
+    for (const rule of fieldRules) {
+      const re = rule.pattern instanceof RegExp ?
+        rule.pattern : new RegExp(rule.pattern, 'i');
+      if (re.test(value)) {
+        return {
+          category: rule.category,
+          rescue: Boolean(rule.rescue),
+          matched_field: field,
+        };
+      }
+    }
+  }
+  return {category: null, rescue: false, matched_field: null};
+}
+
+/**
+ * Classifies the gap between two times from known gap markers.
+ * @param {number} gapStart
+ * @param {number} gapEnd
+ * @param {!Array<!Object>} gapMarkers Normalized afk/idle/... records.
+ * @return {string} 'sleep' | 'afk' | 'idle' | 'screen_off' | 'lock' |
+ *     'unknown'. A marker covering at least half the gap names it;
+ *     sleep wins over other kinds when present.
+ */
+function classifyGap(gapStart, gapEnd, gapMarkers) {
+  if (gapEnd <= gapStart) return 'none';
+  const overlapByKind = new Map();
+  for (const m of gapMarkers) {
+    const s = Math.max(m.start_ms, gapStart);
+    const e = Math.min(m.end_ms, gapEnd);
+    if (e > s) {
+      overlapByKind.set(m.kind, (overlapByKind.get(m.kind) || 0) + (e - s));
+    }
+  }
+  if ((overlapByKind.get('sleep') || 0) > 0) return 'sleep';
+  let best = null;
+  let bestMs = 0;
+  for (const [kind, ms] of overlapByKind) {
+    if (ms > bestMs) {
+      best = kind;
+      bestMs = ms;
+    }
+  }
+  if (best && bestMs >= (gapEnd - gapStart) / 2) return best;
+  return 'unknown';
+}
+
+/**
+ * Whether a same-app merge across this gap is allowed. The distance
+ * cap is mandatory in all cases (section 14 sleep-gap regression):
+ * a gap longer than mergeGapMs never merges, whatever its kind.
+ * @param {number} gapMs
+ * @param {string} gapKind From classifyGap.
+ * @param {!Object} opts
+ * @return {boolean}
+ */
+function mergeAllowed(gapMs, gapKind, opts) {
+  if (gapMs > opts.mergeGapMs) return false;
+  if (gapMs <= 0) return true;
+  if (gapKind === 'sleep') return false;
+  // idle/afk/screen-off/lock, or unknown-but-short (cap already applied).
+  return MERGEABLE_GAP_KINDS.has(gapKind) || gapKind === 'unknown';
+}
+
+/**
+ * Builds a segment (pre-block unit) from one normalized record.
+ * @param {!Object} r
+ * @return {!Object}
+ */
+function segmentFrom(r) {
+  return {
+    start_ms: r.start_ms,
+    end_ms: r.end_ms,
+    app: r.app,
+    title: r.title,
+    titles: r.title ? [r.title] : [],
+    domain: r.domain,
+    project: r.project,
+    kind: r.kind,
+    source: r.source,
+    input_active: r.input_active,
+    passive: r.passive,
+    meta: r.meta,
+    intervals: [[r.start_ms, r.end_ms]],
+    flood_ms: 0,
+    detours: [],
+  };
+}
+
+/**
+ * Active time of a segment/block: union of its own intervals plus
+ * flooded (<= floodMs) heartbeat gaps. Merged idle gaps and folded
+ * detours are NOT active time of the main app.
+ * @param {!Object} seg
+ * @return {number}
+ */
+function activeMs(seg) {
+  return unionMs(seg.intervals) + (seg.flood_ms || 0);
+}
+
+/**
+ * Step 1: heartbeat merge. Same app+title (+domain) records whose gap
+ * is <= heartbeatGapMs extend one segment; gaps <= floodMs also count
+ * as active (flood). Overlapping records merge too.
+ * @param {!Array<!Object>} records Normalized activity records, sorted.
+ * @param {!Object} opts
+ * @return {!Array<!Object>} Segments.
+ */
+function heartbeatMerge(records, opts) {
+  const segments = [];
+  for (const r of records) {
+    const last = segments[segments.length - 1];
+    const gap = last ? r.start_ms - last.end_ms : Infinity;
+    // Input/passive state changes break the heartbeat chain, so AFK
+    // trim later sees the inactive stretch as its own segment.
+    const sameState =
+      (last && (last.input_active === null || r.input_active === null ||
+        last.input_active === r.input_active) &&
+       last.passive === r.passive);
+    if (last && sameState && last.app === r.app &&
+        last.title === r.title &&
+        last.domain === r.domain && gap <= opts.heartbeatGapMs) {
+      if (gap > 0 && gap <= opts.floodMs) last.flood_ms += gap;
+      last.end_ms = Math.max(last.end_ms, r.end_ms);
+      last.intervals.push([r.start_ms, r.end_ms]);
+      last.passive = last.passive && r.passive;
+      if (r.input_active === true) last.input_active = true;
+      else if (last.input_active === null) last.input_active = r.input_active;
+    } else {
+      segments.push(segmentFrom(r));
+    }
+  }
+  return segments;
+}
+
+/**
+ * Subtracts [cutStart, cutEnd] from a segment's intervals, returning
+ * 0..n replacement segments (split when the cut is in the middle).
+ * @param {!Object} seg
+ * @param {number} cutStart
+ * @param {number} cutEnd
+ * @return {!Array<!Object>}
+ */
+function subtractInterval(seg, cutStart, cutEnd) {
+  const kept = [];
+  for (const [s, e] of seg.intervals) {
+    if (e <= cutStart || s >= cutEnd) {
+      kept.push([s, e]);
+    } else {
+      if (s < cutStart) kept.push([s, cutStart]);
+      if (e > cutEnd) kept.push([cutEnd, e]);
+    }
+  }
+  if (kept.length === 0) return [];
+  // Group kept intervals that are contiguous-ish into pieces; a cut
+  // that separates intervals by more than the flood window splits.
+  const pieces = [];
+  let current = [kept[0]];
+  for (let i = 1; i < kept.length; i++) {
+    if (kept[i][0] - current[current.length - 1][1] > 5_000) {
+      pieces.push(current);
+      current = [kept[i]];
+    } else {
+      current.push(kept[i]);
+    }
+  }
+  pieces.push(current);
+  return pieces.map((intervals) => ({
+    ...seg,
+    intervals,
+    flood_ms: 0,
+    detours: [],
+    start_ms: intervals[0][0],
+    end_ms: intervals[intervals.length - 1][1],
+  }));
+}
+
+/**
+ * Step 2: AFK trim (PC only). A non-passive segment that is wholly
+ * input-inactive for >= afkMs is dropped entirely (retroactive: the
+ * AFK stretch starts at the last input, not 5min after it). A
+ * non-passive segment overlapped by an afk/idle marker of >= afkMs
+ * has that span cut out. Passive segments are always kept.
+ * Phone: no trim — sessions already end at screen-off.
+ * @param {!Array<!Object>} segments
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function afkTrim(segments, gapMarkers, opts) {
+  if (opts.deviceType === 'phone') return segments;
+  const longAfk = gapMarkers.filter((m) =>
+    (m.kind === 'afk' || m.kind === 'idle') &&
+    m.end_ms - m.start_ms >= opts.afkMs);
+  const out = [];
+  for (let seg of segments) {
+    if (!seg.passive && seg.input_active === false &&
+        seg.end_ms - seg.start_ms >= opts.afkMs) {
+      // meta.last_input_ms, when the agent provides it, is the exact
+      // retro-trim point; otherwise the whole inactive stretch goes.
+      const lastInput = seg.meta ? parseTimeMs(seg.meta.last_input_ms) : null;
+      if (lastInput !== null && lastInput > seg.start_ms &&
+          lastInput < seg.end_ms) {
+        seg = {
+          ...seg,
+          end_ms: lastInput,
+          intervals: seg.intervals
+              .map(([s, e]) => [s, Math.min(e, lastInput)])
+              .filter(([s, e]) => e > s),
+        };
+        if (seg.intervals.length === 0) continue;
+      } else {
+        continue;
+      }
+    }
+    let pieces = [seg];
+    if (!seg.passive) {
+      for (const marker of longAfk) {
+        pieces = pieces.flatMap((p) =>
+          subtractInterval(p, marker.start_ms, marker.end_ms));
+        if (pieces.length === 0) break;
+      }
+    }
+    out.push(...pieces);
+  }
+  return out;
+}
+
+/**
+ * Step 4a: merge adjacent same-identity segments across an allowed
+ * gap (idle/afk/screen-off/unknown-short, always within the cap).
+ * The merged span includes the gap; active time does not.
+ * @param {!Array<!Object>} segments Sorted.
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function mergeSameApp(segments, gapMarkers, opts) {
+  const out = [];
+  for (const seg of segments) {
+    const last = out[out.length - 1];
+    if (last && identityKey(last) === identityKey(seg)) {
+      const gapMs = seg.start_ms - last.end_ms;
+      const gapKind = classifyGap(last.end_ms, seg.start_ms, gapMarkers);
+      if (mergeAllowed(gapMs, gapKind, opts)) {
+        last.end_ms = Math.max(last.end_ms, seg.end_ms);
+        last.intervals.push(...seg.intervals);
+        last.flood_ms += seg.flood_ms || 0;
+        last.detours.push(...seg.detours);
+        for (const t of seg.titles) {
+          if (!last.titles.includes(t)) last.titles.push(t);
+        }
+        last.passive = last.passive && seg.passive;
+        continue;
+      }
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+/**
+ * Turns a folded detour segment into a detour note object.
+ * @param {!Object} seg
+ * @return {!Object}
+ */
+function detourNote(seg) {
+  return {
+    app: seg.app,
+    domain: seg.domain,
+    category: seg.category ?? null,
+    start_ms: seg.start_ms,
+    end_ms: seg.end_ms,
+    active_ms: activeMs(seg),
+    detour_candidate: false,
+  };
+}
+
+/**
+ * Step 4b: detour folding. A-B-A with B < detourMaxMs folds B into
+ * the A block as a note (A-to-A distance within the merge cap).
+ * Remaining short blocks fold into the previous block when within
+ * the cap, else into the next block when within the cap, else they
+ * stand alone. The cap is what keeps a short block after a sleep
+ * gap from stretching the pre-sleep block (section 14 regression).
+ * @param {!Array<!Object>} segments Sorted, classified.
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ * @return {!Array<!Object>} Blocks (segments with detours).
+ */
+function foldDetours(segments, gapMarkers, opts) {
+  // A-B-A first.
+  const aba = [];
+  let i = 0;
+  while (i < segments.length) {
+    const cur = segments[i];
+    const mid = segments[i + 1];
+    const next = segments[i + 2];
+    if (mid && next &&
+        identityKey(next) === identityKey(cur) &&
+        mid.end_ms - mid.start_ms < opts.detourMaxMs &&
+        mergeAllowed(next.start_ms - cur.end_ms,
+            classifyGap(cur.end_ms, next.start_ms, gapMarkers), opts)) {
+      cur.end_ms = Math.max(cur.end_ms, next.end_ms);
+      cur.intervals.push(...next.intervals);
+      cur.flood_ms += next.flood_ms || 0;
+      cur.detours.push(detourNote(mid), ...next.detours);
+      for (const t of next.titles) {
+        if (!cur.titles.includes(t)) cur.titles.push(t);
+      }
+      aba.push(cur);
+      i += 3;
+    } else {
+      aba.push(cur);
+      i += 1;
+    }
+  }
+  // Remaining short blocks fold into a neighbour, distance-capped.
+  const out = [];
+  for (let j = 0; j < aba.length; j++) {
+    const block = aba[j];
+    const isShort = block.end_ms - block.start_ms < opts.detourMaxMs;
+    const prev = out[out.length - 1];
+    if (isShort && prev &&
+        mergeAllowed(block.start_ms - prev.end_ms,
+            classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
+      prev.detours.push(detourNote(block), ...block.detours);
+      prev.end_ms = Math.max(prev.end_ms, block.end_ms);
+      continue;
+    }
+    const next = aba[j + 1];
+    // Fold into the next block when there is no previous block, or
+    // the previous block is beyond the distance cap (e.g. a short
+    // block right after waking folds into the morning block, never
+    // across the sleep gap into last night's block).
+    if (isShort && next &&
+        next.end_ms - next.start_ms >= opts.detourMaxMs &&
+        mergeAllowed(next.start_ms - block.end_ms,
+            classifyGap(block.end_ms, next.start_ms, gapMarkers), opts)) {
+      next.detours.unshift(detourNote(block), ...block.detours);
+      next.start_ms = Math.min(next.start_ms, block.start_ms);
+      continue;
+    }
+    if (prev && identityKey(prev) === identityKey(block) &&
+        mergeAllowed(block.start_ms - prev.end_ms,
+            classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
+      prev.end_ms = Math.max(prev.end_ms, block.end_ms);
+      prev.intervals.push(...block.intervals);
+      prev.flood_ms += block.flood_ms || 0;
+      prev.detours.push(...block.detours);
+      continue;
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+/**
+ * Dominant category by active time among blocks overlapping a window.
+ * @param {!Array<!Object>} blocks
+ * @param {number} windowStart
+ * @param {number} windowEnd
+ * @return {?string}
+ */
+function dominantCategory(blocks, windowStart, windowEnd) {
+  const totals = new Map();
+  for (const b of blocks) {
+    if (!b.category) continue;
+    const overlap = Math.min(b.end_ms, windowEnd) -
+        Math.max(b.start_ms, windowStart);
+    if (overlap > 0) {
+      totals.set(b.category, (totals.get(b.category) || 0) + overlap);
+    }
+  }
+  let best = null;
+  let bestMs = 0;
+  for (const [category, ms] of totals) {
+    if (ms > bestMs) {
+      best = category;
+      bestMs = ms;
+    }
+  }
+  return best;
+}
+
+/**
+ * Steps 5-6: session/sphere boundaries and detour-candidate flags,
+ * applied in place on the final block list.
+ * @param {!Array<!Object>} blocks Sorted final blocks.
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ */
+function annotateBlocks(blocks, gapMarkers, opts) {
+  let sessionIndex = 0;
+  let sphereIndex = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    const prev = blocks[i - 1];
+    const gapMs = prev ? block.start_ms - prev.end_ms : null;
+    block.gap_before_ms = gapMs;
+    block.gap_before_kind = prev ?
+      classifyGap(prev.end_ms, block.start_ms, gapMarkers) : null;
+    block.is_session_start = !prev || gapMs > opts.sessionGapMs;
+    block.is_sphere_start = !prev || gapMs > opts.sphereGapMs;
+    if (prev && block.is_session_start) sessionIndex++;
+    if (prev && block.is_sphere_start) sphereIndex++;
+    block.session_index = sessionIndex;
+    block.sphere_index = sphereIndex;
+    block.detour_candidate = false;
+    block.anchor_category = null;
+  }
+  // A-B-A with B independent (>= detourMaxMs): candidate when B's
+  // category differs from the anchor (dominant category of the
+  // preceding anchorWindowMs) and no rescue rule exempted B.
+  for (let i = 1; i + 1 < blocks.length; i++) {
+    const a = blocks[i - 1];
+    const b = blocks[i];
+    const a2 = blocks[i + 1];
+    if (identityKey(a) !== identityKey(a2)) continue;
+    if (identityKey(a) === identityKey(b)) continue;
+    const anchor = dominantCategory(
+        blocks.slice(0, i), b.start_ms - opts.anchorWindowMs, b.start_ms);
+    b.anchor_category = anchor;
+    if (anchor && b.category && b.category !== anchor && !b.rescue) {
+      b.detour_candidate = true;
+    }
+  }
+  // Folded detour notes inside an A-B-A block are candidates under
+  // the same anchor rule.
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    for (const note of block.detours) {
+      const anchor = dominantCategory(
+          blocks.slice(0, i + 1),
+          note.start_ms - opts.anchorWindowMs, note.start_ms);
+      if (anchor && note.category && note.category !== anchor) {
+        note.detour_candidate = true;
+        note.anchor_category = anchor;
+      }
+    }
+  }
+}
+
+/**
+ * Final block shape (JSON-serializable; stored in D1 blocks table).
+ * @param {!Object} seg
+ * @return {!Object}
+ */
+function toBlock(seg) {
+  const active = activeMs(seg);
+  const detourMs = seg.detours.reduce((sum, d) => sum + d.active_ms, 0);
+  return {
+    app: seg.app,
+    title: seg.title,
+    titles: seg.titles.slice(0, 20),
+    domain: seg.domain,
+    project: seg.project,
+    category: seg.category ?? null,
+    start_ms: seg.start_ms,
+    end_ms: seg.end_ms,
+    start: new Date(seg.start_ms).toISOString(),
+    end: new Date(seg.end_ms).toISOString(),
+    span_ms: seg.end_ms - seg.start_ms,
+    active_ms: active,
+    passive: Boolean(seg.passive),
+    detour_ms: detourMs,
+    detours: seg.detours,
+    gap_before_ms: seg.gap_before_ms ?? null,
+    gap_before_kind: seg.gap_before_kind ?? null,
+    session_index: seg.session_index ?? 0,
+    sphere_index: seg.sphere_index ?? 0,
+    is_session_start: Boolean(seg.is_session_start),
+    is_sphere_start: Boolean(seg.is_sphere_start),
+    detour_candidate: Boolean(seg.detour_candidate),
+    anchor_category: seg.anchor_category ?? null,
+  };
+}
+
+/**
+ * Coverage metric (section 14-1): recorded span / awake estimate.
+ * The awake estimate is the window minus known sleep/afk/screen-off
+ * time; gaps covered by neither blocks nor known markers are the
+ * unknown gaps whose reduction defines "all recorded".
+ * @param {!Array<!Object>} blocks Final blocks (toBlock shape).
+ * @param {!Array<!Object>} records Raw records (for gap markers).
+ * @param {number} windowStartMs
+ * @param {number} windowEndMs
+ * @return {!Object} Coverage summary with classified gaps.
+ */
+export function computeCoverage(blocks, records, windowStartMs, windowEndMs) {
+  const normalized = (records || []).map(normalizeRecord).filter(Boolean);
+  const markers = normalized.filter((r) => GAP_KINDS.has(r.kind));
+  const clip = (s, e) => [Math.max(s, windowStartMs),
+    Math.min(e, windowEndMs)];
+  const blockIntervals = blocks
+      .map((b) => clip(b.start_ms, b.end_ms))
+      .filter(([s, e]) => e > s);
+  const knownIntervals = markers
+      .map((m) => clip(m.start_ms, m.end_ms))
+      .filter(([s, e]) => e > s);
+  const recordedMs = unionMs(blockIntervals);
+  const knownGapMs = unionMs(knownIntervals);
+  const windowMs = Math.max(0, windowEndMs - windowStartMs);
+  const awakeMs = Math.max(0, windowMs - knownGapMs);
+  const covered = [...blockIntervals, ...knownIntervals]
+      .sort((a, b) => a[0] - b[0]);
+  const gaps = [];
+  let cursor = windowStartMs;
+  for (const [s, e] of covered) {
+    if (s > cursor) {
+      gaps.push({start_ms: cursor, end_ms: s, kind: 'unknown'});
+    }
+    cursor = Math.max(cursor, e);
+  }
+  if (cursor < windowEndMs) {
+    gaps.push({start_ms: cursor, end_ms: windowEndMs, kind: 'unknown'});
+  }
+  const unknownGapMs = gaps.reduce(
+      (sum, g) => sum + (g.end_ms - g.start_ms), 0);
+  const knownGaps = markers
+      .map((m) => {
+        const [s, e] = clip(m.start_ms, m.end_ms);
+        return {start_ms: s, end_ms: e, kind: m.kind};
+      })
+      .filter((g) => g.end_ms > g.start_ms);
+  return {
+    window_start_ms: windowStartMs,
+    window_end_ms: windowEndMs,
+    window_ms: windowMs,
+    recorded_span_ms: recordedMs,
+    active_ms: blocks.reduce((sum, b) => sum + b.active_ms, 0),
+    known_gap_ms: knownGapMs,
+    awake_estimate_ms: awakeMs,
+    coverage: awakeMs > 0 ? Math.min(1, recordedMs / awakeMs) : null,
+    unknown_gap_ms: unknownGapMs,
+    unknown_gaps: gaps.sort(
+        (a, b) => (b.end_ms - b.start_ms) - (a.end_ms - a.start_ms)),
+    known_gaps: knownGaps,
+  };
+}
+
+/**
+ * Main entry: records -> {blocks, coverage}.
+ * @param {!Array<!Object>} records Raw records for ONE device.
+ * @param {!Object=} options Overrides for DEFAULT_OPTIONS, plus:
+ *     rules: classification rule array;
+ *     windowStartMs/windowEndMs: coverage window (default: first
+ *     record start to last record end).
+ * @return {{blocks: !Array<!Object>, coverage: !Object}}
+ */
+export function makeBlocks(records, options = {}) {
+  const opts = {...DEFAULT_OPTIONS, ...options};
+  const rules = options.rules || DEFAULT_RULES;
+  const normalized = (records || []).map(normalizeRecord).filter(Boolean);
+  // 0. dedupe exact repeats, sort.
+  const seen = new Set();
+  const deduped = [];
+  for (const r of normalized) {
+    const key = [r.kind, r.app, r.title, r.domain, r.start_ms, r.end_ms]
+        .join('|');
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(r);
+    }
+  }
+  deduped.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
+  const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app);
+
+  // 1. heartbeat merge + flood.
+  let segments = heartbeatMerge(activity, opts);
+  // 2. AFK trim.
+  segments = afkTrim(segments, gapMarkers, opts);
+  segments.sort((a, b) => a.start_ms - b.start_ms);
+  // 3. classification.
+  for (const seg of segments) {
+    const {category, rescue} = classifyRecord(seg, rules);
+    seg.category = category;
+    seg.rescue = rescue;
+  }
+  // 4. noise drop, same-app merge, detour folding. Merge/fold can
+  // create new same-app adjacencies, so run merge once more after.
+  segments = segments.filter(
+      (seg) => seg.end_ms - seg.start_ms > opts.noiseMs);
+  segments = mergeSameApp(segments, gapMarkers, opts);
+  segments = foldDetours(segments, gapMarkers, opts);
+  segments = mergeSameApp(segments, gapMarkers, opts);
+  segments.sort((a, b) => a.start_ms - b.start_ms);
+  // 5-6. sessions + detour candidates.
+  annotateBlocks(segments, gapMarkers, opts);
+  const blocks = segments.map(toBlock);
+
+  const windowStartMs = options.windowStartMs ??
+    (deduped.length ? deduped[0].start_ms : 0);
+  const windowEndMs = options.windowEndMs ??
+    (deduped.length ?
+      Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
+  const coverage = computeCoverage(
+      blocks, deduped, windowStartMs, windowEndMs);
+  return {blocks, coverage};
+}

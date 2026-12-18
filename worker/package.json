@@ -1,0 +1,1 @@
+{"name":"activity-logging-worker","private":true,"scripts":{"test":"node --test"},"type":"module"}

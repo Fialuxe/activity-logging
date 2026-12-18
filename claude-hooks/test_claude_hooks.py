@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Unit tests for claude_activity_hook.py and harvest_claude_logs.py.
+
+Run: python3 -m unittest test_claude_hooks -v   (from this directory)
+No network: post_records is stubbed where flush behaviour is tested.
+"""
+
+import datetime
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import claude_activity_hook as hook
+import harvest_claude_logs as harvest
+
+CONFIG = {
+    "device": "win-home",
+    "token": "test-token",
+    "endpoint": "https://example.invalid/ingest",
+    "timeout_seconds": 1.0,
+    "sync": True,
+}
+NOW = datetime.datetime(2026, 12, 18, 9, 0, 0,
+                        tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
+
+
+class ProjectNameTest(unittest.TestCase):
+    def test_posix_and_windows_paths(self):
+        self.assertEqual(hook.project_name("/home/u/example-project"), "example-project")
+        self.assertEqual(
+            hook.project_name(r"C:\Users\u\activity-logging"),
+            "activity-logging")
+        self.assertEqual(hook.project_name("/home/u/example-project/"), "example-project")
+
+    def test_missing(self):
+        self.assertIsNone(hook.project_name(None))
+        self.assertIsNone(hook.project_name(""))
+        self.assertIsNone(hook.project_name(42))
+
+
+class BuildRecordTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "state.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, payload, now=NOW):
+        return hook.build_record_for_event(
+            CONFIG, payload, now, self.state_path)
+
+    def test_prompt_point_event_no_text(self):
+        record = self.build({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s1",
+            "cwd": "/home/u/example-project",
+            "prompt": "secret prompt text",
+            "transcript_path": "/home/u/.claude/projects/x/s1.jsonl",
+        })
+        self.assertEqual(record["kind"], "prompt")
+        self.assertEqual(record["source"], "claude-hook")
+        self.assertEqual(record["app"], "Claude Code")
+        self.assertEqual(record["project"], "example-project")
+        self.assertEqual(record["start"], record["end"])
+        self.assertFalse(record["passive"])
+        self.assertTrue(record["input_active"])
+        self.assertEqual(record["meta"],
+                         {"event": "UserPromptSubmit", "session_id": "s1"})
+        self.assertNotIn("secret", json.dumps(record))
+        self.assertIn("win-home:claude-hook:s1:UserPromptSubmit:",
+                      record["idempotency_key"])
+
+    def test_stop_pairs_with_prompt_as_passive_interval(self):
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1", "cwd": "/home/u/example-project"})
+        later = NOW + datetime.timedelta(minutes=7)
+        record = self.build(
+            {"hook_event_name": "Stop", "session_id": "s1",
+             "cwd": "/home/u/example-project", "last_assistant_message": "secret"},
+            now=later)
+        self.assertEqual(record["kind"], "session")
+        self.assertTrue(record["passive"])
+        self.assertFalse(record["input_active"])
+        self.assertEqual(hook.parse_iso(record["start"]), NOW)
+        self.assertEqual(hook.parse_iso(record["end"]), later)
+        self.assertNotIn("secret", json.dumps(record))
+        # State consumed: a second Stop is a point event.
+        again = self.build(
+            {"hook_event_name": "Stop", "session_id": "s1"}, now=later)
+        self.assertEqual(again["start"], again["end"])
+
+    def test_concurrent_sessions_pair_independently(self):
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "a", "cwd": "/p/alpha"})
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "b", "cwd": "/p/beta"},
+                   now=NOW + datetime.timedelta(minutes=1))
+        stop_b = self.build(
+            {"hook_event_name": "Stop", "session_id": "b"},
+            now=NOW + datetime.timedelta(minutes=3))
+        stop_a = self.build(
+            {"hook_event_name": "Stop", "session_id": "a"},
+            now=NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(stop_b["project"], "beta")
+        self.assertEqual(hook.parse_iso(stop_b["start"]),
+                         NOW + datetime.timedelta(minutes=1))
+        self.assertEqual(stop_a["project"], "alpha")
+        self.assertEqual(hook.parse_iso(stop_a["start"]), NOW)
+
+    def test_session_start_end_points_and_state_cleanup(self):
+        start = self.build({"hook_event_name": "SessionStart",
+                            "session_id": "s1", "cwd": "/p/x",
+                            "source": "startup"})
+        self.assertEqual(start["kind"], "session")
+        self.assertEqual(start["start"], start["end"])
+        self.assertEqual(start["meta"]["source"], "startup")
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1", "cwd": "/p/x"})
+        end = self.build({"hook_event_name": "SessionEnd",
+                          "session_id": "s1", "cwd": "/p/x"},
+                         now=NOW + datetime.timedelta(minutes=5))
+        self.assertEqual(end["start"], end["end"])
+        self.assertEqual(hook.read_state(self.state_path), {})
+
+    def test_unknown_event_and_missing_fields(self):
+        self.assertIsNone(self.build({"hook_event_name": "PreToolUse"}))
+        self.assertIsNone(self.build({}))
+        record = self.build({"hook_event_name": "Stop"})
+        self.assertEqual(record["meta"]["session_id"], "unknown")
+        self.assertNotIn("project", record)
+
+
+class QueueFlushTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.queue = Path(self.tmp.name) / "queue.jsonl"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_failed_post_keeps_queue_then_success_clears(self):
+        hook.append_to_queue(self.queue, {"idempotency_key": "k1"})
+        hook.append_to_queue(self.queue, {"idempotency_key": "k2"})
+        with mock.patch.object(hook, "post_records", return_value=False):
+            self.assertFalse(hook.flush_queue(CONFIG, self.queue))
+        self.assertEqual(len(hook.read_queue(self.queue)), 2)
+        with mock.patch.object(hook, "post_records", return_value=True):
+            self.assertTrue(hook.flush_queue(CONFIG, self.queue))
+        self.assertEqual(hook.read_queue(self.queue), [])
+
+    def test_record_appended_during_post_survives(self):
+        hook.append_to_queue(self.queue, {"idempotency_key": "k1"})
+
+        def slow_post(config, records):
+            hook.append_to_queue(self.queue, {"idempotency_key": "k2"})
+            return True
+
+        with mock.patch.object(hook, "post_records", side_effect=slow_post):
+            self.assertFalse(hook.flush_queue(CONFIG, self.queue))
+        remaining = hook.read_queue(self.queue)
+        self.assertEqual([r["idempotency_key"] for r in remaining], ["k2"])
+
+    def test_corrupt_queue_lines_skipped(self):
+        self.queue.write_text('not json\n{"idempotency_key": "k1"}\n\n')
+        self.assertEqual(len(hook.read_queue(self.queue)), 1)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_missing_config_is_none_and_hook_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "nope.json")
+            with mock.patch.dict(
+                    "os.environ",
+                    {"ACTIVITY_LOG_CLAUDE_CONFIG": missing}):
+                with mock.patch.object(
+                        hook, "state_dir", return_value=Path(tmp)):
+                    # Script-dir candidate may exist in a real install;
+                    # point __file__ away by patching candidates.
+                    with mock.patch.object(
+                            hook, "config_candidates",
+                            return_value=[Path(missing)]):
+                        self.assertIsNone(hook.load_config())
+
+    def test_endpoint_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "claude-hooks.json"
+            path.write_text(json.dumps(
+                {"device": "mac-home", "token": "t"}))
+            with mock.patch.object(
+                    hook, "config_candidates", return_value=[path]):
+                config = hook.load_config()
+        self.assertEqual(config["endpoint"], hook.DEFAULT_ENDPOINT)
+        self.assertEqual(config["device"], "mac-home")
+
+
+def write_jsonl(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(entry if isinstance(entry, str)
+                    else json.dumps(entry))
+            f.write("\n")
+
+
+class HarvestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "projects"
+        # Session s1: two bursts 2h apart -> two segments at 30min gap.
+        write_jsonl(self.root / "-home-u-example-project" / "s1.jsonl", [
+            {"type": "user", "sessionId": "s1", "cwd": "/home/u/example-project",
+             "timestamp": "2026-12-10T09:00:00.000Z",
+             "message": {"content": "secret prompt"}},
+            {"type": "assistant", "sessionId": "s1",
+             "cwd": "/home/u/example-project",
+             "timestamp": "2026-12-10T09:05:00.000Z",
+             "message": {"content": "secret reply"}},
+            "corrupt line",
+            {"type": "user", "sessionId": "s1", "cwd": "/home/u/example-project",
+             "timestamp": "2026-12-10T11:00:00.000Z"},
+            {"type": "assistant", "sessionId": "s1",
+             "timestamp": "2026-12-10T11:02:00.000Z"},
+            {"type": "system", "sessionId": "s1"},  # no timestamp
+        ])
+        # Subagent transcript must be ignored.
+        write_jsonl(
+            self.root / "-home-u-example-project" / "s1" / "subagents" / "a.jsonl",
+            [{"type": "assistant", "sessionId": "s1",
+              "timestamp": "2026-12-10T23:00:00.000Z"}])
+        # Session s2 on another day/project.
+        write_jsonl(self.root / "-home-u-other" / "s2.jsonl", [
+            {"type": "user", "sessionId": "s2", "cwd": "/home/u/other",
+             "timestamp": "2026-12-12T10:00:00.000Z"},
+        ])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_segments_and_fields(self):
+        sessions = harvest.scan_transcripts(self.root)
+        self.assertEqual(set(sessions), {"s1", "s2"})
+        records = harvest.session_records("win-home", sessions, 30, None)
+        self.assertEqual(len(records), 3)
+        first = records[0]
+        self.assertEqual(first["source"], "log-harvest")
+        self.assertEqual(first["kind"], "session")
+        self.assertFalse(first["passive"])
+        self.assertEqual(first["project"], "example-project")
+        self.assertTrue(first["meta"]["harvest"])
+        self.assertEqual(first["meta"]["segment_entry_count"], 2)
+        self.assertEqual(
+            hook.parse_iso(first["end"]) - hook.parse_iso(first["start"]),
+            datetime.timedelta(minutes=5))
+        self.assertNotIn("secret", json.dumps(records))
+        # Deterministic keys: re-harvest yields identical records.
+        again = harvest.session_records(
+            "win-home", harvest.scan_transcripts(self.root), 30, None)
+        self.assertEqual(records, again)
+
+    def test_since_filters_old_segments(self):
+        sessions = harvest.scan_transcripts(self.root)
+        since = harvest.parse_since("2026-12-11")
+        records = harvest.session_records("win-home", sessions, 30, since)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["project"], "other")
+
+    def test_history_records_skip_text(self):
+        history = Path(self.tmp.name) / "history.jsonl"
+        write_jsonl(history, [
+            {"display": "secret prompt", "pastedContents": {},
+             "timestamp": 1765357200000,  # 2025-12-10T09:00:00Z
+             "project": "/home/u/example-project", "sessionId": "s9"},
+            "corrupt",
+        ])
+        records = harvest.history_records("win-home", history, None)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["kind"], "prompt")
+        self.assertEqual(records[0]["project"], "example-project")
+        self.assertNotIn("secret", json.dumps(records))
+
+
+if __name__ == "__main__":
+    unittest.main()

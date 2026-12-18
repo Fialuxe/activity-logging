@@ -1,0 +1,982 @@
+/**
+ * Activity-logging base — receiving/processing Worker
+ * (DESIGN.md sections 3, 6, 7, 9, 14, 16 server items).
+ *
+ * Storage: Cloudflare D1, binding DB (see migrations/schema.sql).
+ *   records       raw activity records (common ingest schema)
+ *   devices       heartbeat / ingest dead-man-switch state
+ *   blocks        computed blocks + calendar write state
+ *   daily_reports nightly coverage + silent-device report
+ *
+ * Endpoints:
+ *   POST /ingest          per-device write token
+ *   POST /heartbeat       per-device write token
+ *   GET  /health/devices  read token
+ *   GET  /records         read token (?device&from&to&limit)
+ *   GET  /blocks          read token (?device&date)
+ *   GET  /report/latest   read token
+ *   GET  /status          device write token (?device=...); own
+ *                         device's last ingest/heartbeat, recent
+ *                         coverage, silent-device names, and calendar
+ *                         writer state. This is the app-facing status
+ *                         view (2026-12-18 decision: calendar writing
+ *                         is server-only, the app shows server status
+ *                         instead of writing events itself). Scoped to
+ *                         the caller's device so no broad read token
+ *                         ever ships in an app (section 9).
+ * Cron (wrangler.toml): every 5min during 03:00-03:55 JST; computes
+ * yesterday's blocks per device, stores them, writes the calendar
+ * when configured (max 40 inserts per run, section 6), and stores
+ * the coverage + silent-device report.
+ *
+ * Secrets (wrangler secret put, never in code):
+ *   DEVICE_TOKENS  JSON map device -> write token, e.g.
+ *                  {"win-home":"...","android":"..."}
+ *   WRITE_TOKEN    legacy single write token, mapped to device
+ *                  "android" (ScreenTime Bridge compatibility)
+ *   READ_TOKEN     read-only token for Mu
+ *   EXCLUDE_PATTERNS  optional JSON array of substrings; records whose
+ *                  title or domain contains one are dropped (section 9)
+ *   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REFRESH_TOKEN /
+ *   CALENDAR_IDS / DEVICE_GROUPS — optional calendar writer config
+ *                  (see calendar.js and README.md). Absent = disabled.
+ *
+ * Token separation (section 9): a device token can only write that
+ * device's data and can never read history; the read token cannot
+ * write.
+ */
+
+import {makeBlocks} from './blocks.js';
+import {
+  calendarConfig, getAccessToken, syncBlocksToCalendar, blockKey,
+  MAX_INSERTS_PER_RUN,
+} from './calendar.js';
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_RECORDS_PER_INGEST = 2000;
+const MAX_RECORDS_PER_QUERY = 5000;
+const SILENT_THRESHOLD_MS = 26 * 3600_000;
+const JST_OFFSET_MS = 9 * 3600_000;
+
+/**
+ * Returns a JSON response.
+ * @param {!Object} obj
+ * @param {number=} status
+ * @return {!Response}
+ */
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {'content-type': 'application/json; charset=utf-8'},
+  });
+}
+
+/**
+ * Returns a JSON error response.
+ * @param {number} status
+ * @param {string} message
+ * @return {!Response}
+ */
+function errorResponse(status, message) {
+  return jsonResponse({error: message}, status);
+}
+
+/**
+ * Extracts the bearer token from the Authorization header.
+ * @param {!Request} request
+ * @return {?string}
+ */
+function bearerToken(request) {
+  const header = request.headers.get('authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+/**
+ * Constant-time token comparison. Fails closed when unconfigured.
+ * @param {?string} provided
+ * @param {?string} expected
+ * @return {boolean}
+ */
+function tokenEquals(provided, expected) {
+  if (!provided || !expected) return false;
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Parses DEVICE_TOKENS plus the legacy WRITE_TOKEN into a map of
+ * device -> array of accepted write tokens.
+ * @param {!Object} env
+ * @return {!Map<string, !Array<string>>}
+ */
+export function deviceTokenMap(env) {
+  const map = new Map();
+  if (env.DEVICE_TOKENS) {
+    try {
+      const parsed = JSON.parse(env.DEVICE_TOKENS);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [device, token] of Object.entries(parsed)) {
+          if (typeof token === 'string' && token.length > 0) {
+            map.set(device, [token]);
+          }
+        }
+      }
+    } catch {
+      // Malformed secret: no device tokens, fail closed below.
+    }
+  }
+  if (env.WRITE_TOKEN) {
+    const existing = map.get('android') || [];
+    if (!existing.includes(env.WRITE_TOKEN)) {
+      existing.push(env.WRITE_TOKEN);
+    }
+    map.set('android', existing);
+  }
+  return map;
+}
+
+/**
+ * Whether the request carries a write token for exactly this device.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {string} device
+ * @return {boolean}
+ */
+function isDeviceAuthorized(request, env, device) {
+  const provided = bearerToken(request);
+  const tokens = deviceTokenMap(env).get(device) || [];
+  return tokens.some((token) => tokenEquals(provided, token));
+}
+
+/**
+ * Whether the request carries the read token.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @return {boolean}
+ */
+function isReadAuthorized(request, env) {
+  return tokenEquals(bearerToken(request), env.READ_TOKEN);
+}
+
+/**
+ * Validates a "YYYY-MM-DD" date string, including calendar validity.
+ * @param {*} s
+ * @return {boolean}
+ */
+function isValidDateString(s) {
+  if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/**
+ * JST day window [startMs, endMs) for a "YYYY-MM-DD" date.
+ * @param {string} date
+ * @return {{startMs: number, endMs: number}}
+ */
+export function jstDayWindow(date) {
+  const startMs = Date.parse(date + 'T00:00:00+09:00');
+  return {startMs, endMs: startMs + 24 * 3600_000};
+}
+
+/**
+ * "YYYY-MM-DD" of an epoch-ms instant in JST.
+ * @param {number} ms
+ * @return {string}
+ */
+export function jstDateString(ms) {
+  return new Date(ms + JST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * Parses a time given as epoch ms number, numeric string, ISO string,
+ * or "YYYY-MM-DD" (JST midnight).
+ * @param {*} value
+ * @return {?number}
+ */
+function parseTimeMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || value.length === 0) return null;
+  if (/^\d+$/.test(value)) return Number(value);
+  if (DATE_RE.test(value)) return Date.parse(value + 'T00:00:00+09:00');
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Extracts the hostname from a URL or domain-ish string.
+ * @param {*} value
+ * @return {?string}
+ */
+function hostnameOf(value) {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  try {
+    return new URL(value).hostname || null;
+  } catch {
+    // Bare "example.com/path" form.
+    const host = value.split('/')[0].split('?')[0].trim().toLowerCase();
+    return host && host.includes('.') ? host : null;
+  }
+}
+
+/**
+ * Parses EXCLUDE_PATTERNS (JSON array of substrings, section 9).
+ * @param {!Object} env
+ * @return {!Array<string>} Lowercased non-empty patterns.
+ */
+function excludePatterns(env) {
+  if (!env.EXCLUDE_PATTERNS) return [];
+  try {
+    const parsed = JSON.parse(env.EXCLUDE_PATTERNS);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+        .filter((p) => typeof p === 'string' && p.length > 0)
+        .map((p) => p.toLowerCase());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Validates and normalizes one incoming record for storage, applying
+ * the section 9 privacy rules: full URLs are stripped to their domain
+ * unless meta.allow_full_url is true.
+ * @param {*} raw Incoming record.
+ * @param {string} device Batch device (records must match it).
+ * @param {?number} batchClockOffsetMs received - sent_at, or null.
+ * @param {number} receivedAtMs
+ * @return {{record: ?Object, error: ?string}}
+ */
+function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {record: null, error: 'record must be an object'};
+  }
+  if (raw.device !== undefined && raw.device !== device) {
+    return {record: null, error: 'record.device does not match batch device'};
+  }
+  const startMs = parseTimeMs(raw.start_ms ?? raw.start);
+  const endMs = parseTimeMs(raw.end_ms ?? raw.end);
+  if (startMs === null || endMs === null) {
+    return {record: null, error: 'start/end must be ISO strings or epoch ms'};
+  }
+  if (endMs < startMs) {
+    return {record: null, error: 'end is before start'};
+  }
+  for (const field of ['source', 'kind', 'app', 'title', 'domain',
+    'project', 'idempotency_key']) {
+    if (raw[field] !== undefined && raw[field] !== null &&
+        typeof raw[field] !== 'string') {
+      return {record: null, error: field + ' must be a string'};
+    }
+  }
+  const meta = (raw.meta && typeof raw.meta === 'object' &&
+    !Array.isArray(raw.meta)) ? {...raw.meta} : {};
+  // Privacy: domain only by default (section 9). A full URL may arrive
+  // as meta.url, record.url, or stuffed into domain; keep it only when
+  // the record explicitly allows it.
+  const fullUrl = typeof meta.url === 'string' ? meta.url :
+    (typeof raw.url === 'string' ? raw.url : null);
+  let domain = hostnameOf(raw.domain) || hostnameOf(fullUrl);
+  if (fullUrl && meta.allow_full_url === true) {
+    meta.url = fullUrl;
+  } else {
+    delete meta.url;
+  }
+  if (raw.domain && !domain) domain = null;
+  const schemaVersion = Number.isInteger(raw.schema_version) ?
+    raw.schema_version : 1;
+  const clockOffsetMs = Number.isFinite(raw.clock_offset_ms) ?
+    Math.round(raw.clock_offset_ms) : batchClockOffsetMs;
+  const idempotencyKey = raw.idempotency_key ||
+    [device, startMs, endMs, raw.app || '', raw.title || '', domain || '']
+        .join(':');
+  return {
+    error: null,
+    record: {
+      device,
+      source: raw.source ?? null,
+      kind: raw.kind ?? 'foreground',
+      start_ms: startMs,
+      end_ms: endMs,
+      app: raw.app ?? null,
+      title: raw.title ?? null,
+      domain,
+      project: raw.project ?? null,
+      input_active: raw.input_active === undefined ||
+          raw.input_active === null ? null : (raw.input_active ? 1 : 0),
+      passive: raw.passive ? 1 : 0,
+      schema_version: schemaVersion,
+      clock_offset_ms: clockOffsetMs,
+      idempotency_key: idempotencyKey,
+      meta: JSON.stringify(meta),
+      received_at_ms: receivedAtMs,
+    },
+  };
+}
+
+/**
+ * Whether a normalized record matches the exclusion list (title or
+ * domain substring, case-insensitive).
+ * @param {!Object} record
+ * @param {!Array<string>} patterns Lowercased.
+ * @return {boolean}
+ */
+function isExcluded(record, patterns) {
+  if (patterns.length === 0) return false;
+  const title = (record.title || '').toLowerCase();
+  const domain = (record.domain || '').toLowerCase();
+  return patterns.some((p) => title.includes(p) || domain.includes(p));
+}
+
+/**
+ * Upserts a devices row, updating one timestamp column.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {string} column 'last_heartbeat_ms' | 'last_ingest_ms'
+ * @param {number} atMs
+ * @return {!Promise<void>}
+ */
+async function touchDevice(env, device, column, atMs) {
+  await env.DB.prepare(
+      `INSERT INTO devices (device, ${column}) VALUES (?, ?)
+       ON CONFLICT(device) DO UPDATE SET ${column} = excluded.${column}`)
+      .bind(device, atMs).run();
+}
+
+/**
+ * Reads a JSON request body object, or returns null.
+ * @param {!Request} request
+ * @return {!Promise<?Object>}
+ */
+async function readJsonObject(request) {
+  try {
+    const body = await request.json();
+    return (body && typeof body === 'object' && !Array.isArray(body)) ?
+      body : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * POST /ingest (device write token). Body:
+ * {device, sent_at, records: [...]}. Invalid records are rejected
+ * individually (counted, with reasons) so one bad record cannot block
+ * an agent's retry queue forever; excluded records are dropped and
+ * counted; duplicates are ignored by idempotency_key.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @return {!Promise<!Response>}
+ */
+async function handleIngest(request, env) {
+  const body = await readJsonObject(request);
+  if (!body || typeof body.device !== 'string' || !body.device) {
+    return errorResponse(400, 'body.device must be a non-empty string');
+  }
+  if (!isDeviceAuthorized(request, env, body.device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  if (!Array.isArray(body.records)) {
+    return errorResponse(400, 'body.records must be an array');
+  }
+  if (body.records.length > MAX_RECORDS_PER_INGEST) {
+    return errorResponse(400,
+        `too many records (max ${MAX_RECORDS_PER_INGEST} per batch)`);
+  }
+  const receivedAtMs = Date.now();
+  const sentAtMs = parseTimeMs(body.sent_at);
+  const batchClockOffsetMs = sentAtMs === null ?
+    null : receivedAtMs - sentAtMs;
+  const patterns = excludePatterns(env);
+  const accepted = [];
+  const errors = [];
+  let excluded = 0;
+  body.records.forEach((raw, index) => {
+    const {record, error} = normalizeIncoming(
+        raw, body.device, batchClockOffsetMs, receivedAtMs);
+    if (error) {
+      if (errors.length < 10) errors.push({index, error});
+      return;
+    }
+    if (isExcluded(record, patterns)) {
+      excluded++;
+      return;
+    }
+    accepted.push(record);
+  });
+  let inserted = 0;
+  if (accepted.length > 0) {
+    const statements = accepted.map((r) => env.DB.prepare(
+        `INSERT OR IGNORE INTO records
+           (device, source, kind, start_ms, end_ms, app, title, domain,
+            project, input_active, passive, schema_version,
+            clock_offset_ms, idempotency_key, meta, received_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
+            r.title, r.domain, r.project, r.input_active, r.passive,
+            r.schema_version, r.clock_offset_ms, r.idempotency_key,
+            r.meta, r.received_at_ms));
+    const results = await env.DB.batch(statements);
+    inserted = results.reduce(
+        (sum, res) => sum + ((res.meta && res.meta.changes) || 0), 0);
+  }
+  await touchDevice(env, body.device, 'last_ingest_ms', receivedAtMs);
+  return jsonResponse({
+    device: body.device,
+    received: body.records.length,
+    inserted,
+    duplicates: accepted.length - inserted,
+    excluded,
+    rejected: body.records.length - accepted.length - excluded,
+    errors,
+    clock_offset_ms: batchClockOffsetMs,
+  });
+}
+
+/**
+ * POST /heartbeat (device write token). Body {device, sent_at}.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @return {!Promise<!Response>}
+ */
+async function handleHeartbeat(request, env) {
+  const body = await readJsonObject(request);
+  if (!body || typeof body.device !== 'string' || !body.device) {
+    return errorResponse(400, 'body.device must be a non-empty string');
+  }
+  if (!isDeviceAuthorized(request, env, body.device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const receivedAtMs = Date.now();
+  const sentAtMs = parseTimeMs(body.sent_at);
+  await touchDevice(env, body.device, 'last_heartbeat_ms', receivedAtMs);
+  return jsonResponse({
+    device: body.device,
+    last_heartbeat_ms: receivedAtMs,
+    clock_offset_ms: sentAtMs === null ? null : receivedAtMs - sentAtMs,
+  });
+}
+
+/**
+ * All known devices: rows in devices plus devices that have tokens
+ * configured but have never been seen (those are silent by definition).
+ * @param {!Object} env
+ * @return {!Promise<!Array<!Object>>}
+ */
+async function knownDevices(env) {
+  const {results} = await env.DB.prepare(
+      'SELECT device, last_heartbeat_ms, last_ingest_ms FROM devices')
+      .all();
+  const byDevice = new Map(results.map((row) => [row.device, row]));
+  for (const device of deviceTokenMap(env).keys()) {
+    if (!byDevice.has(device)) {
+      byDevice.set(device, {
+        device, last_heartbeat_ms: null, last_ingest_ms: null,
+      });
+    }
+  }
+  return [...byDevice.values()].sort(
+      (a, b) => a.device.localeCompare(b.device));
+}
+
+/**
+ * Silent = no heartbeat for > 26h, or never (section 14-2).
+ * @param {?number} lastHeartbeatMs
+ * @param {number} nowMs
+ * @return {boolean}
+ */
+function isSilent(lastHeartbeatMs, nowMs) {
+  return lastHeartbeatMs === null || lastHeartbeatMs === undefined ||
+    nowMs - lastHeartbeatMs > SILENT_THRESHOLD_MS;
+}
+
+/**
+ * Latest stored daily report, parsed, or null.
+ * @param {!Object} env
+ * @return {!Promise<?Object>}
+ */
+async function latestReport(env) {
+  const row = await env.DB.prepare(
+      'SELECT date, report, created_at_ms FROM daily_reports ' +
+      'ORDER BY date DESC LIMIT 1').first();
+  if (!row) return null;
+  try {
+    return {...JSON.parse(row.report), date: row.date,
+      stored_at_ms: row.created_at_ms};
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET /health/devices (read token): per-device heartbeat/ingest,
+ * silent flag, and latest coverage when a report exists.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @return {!Promise<!Response>}
+ */
+async function handleHealthDevices(request, env) {
+  if (!isReadAuthorized(request, env)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const nowMs = Date.now();
+  const report = await latestReport(env);
+  const devices = (await knownDevices(env)).map((row) => ({
+    device: row.device,
+    last_heartbeat_ms: row.last_heartbeat_ms,
+    last_ingest_ms: row.last_ingest_ms,
+    silent: isSilent(row.last_heartbeat_ms, nowMs),
+    coverage: report && report.devices && report.devices[row.device] ?
+      report.devices[row.device].coverage : null,
+  }));
+  return jsonResponse({
+    now_ms: nowMs,
+    silent_threshold_ms: SILENT_THRESHOLD_MS,
+    devices,
+    silent_devices: devices.filter((d) => d.silent).map((d) => d.device),
+  });
+}
+
+
+/**
+ * GET /status?device=... (that device's write token): the app-facing
+ * status view. Returns only the caller's own last ingest/heartbeat,
+ * its coverage for the most recent reported days, the names of
+ * silent devices (dead-man switch, section 14-2), and whether the
+ * server-side calendar writer is configured. No records, titles, or
+ * other devices' data — a leaked device token reveals nothing here
+ * beyond what its owner already knows.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handleStatus(request, env, url) {
+  const device = url.searchParams.get('device');
+  if (!device) return errorResponse(400, 'device is required');
+  if (!isDeviceAuthorized(request, env, device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const nowMs = Date.now();
+  const devices = await knownDevices(env);
+  const own = devices.find((row) => row.device === device) ||
+    {device, last_heartbeat_ms: null, last_ingest_ms: null};
+  const {results: reportRows} = await env.DB.prepare(
+      'SELECT date, report FROM daily_reports ORDER BY date DESC LIMIT 7')
+      .all();
+  const coverageDays = [];
+  for (const row of reportRows) {
+    let coverage = null;
+    try {
+      const parsed = JSON.parse(row.report);
+      const entry = parsed.devices && parsed.devices[device];
+      if (entry && entry.coverage) coverage = entry.coverage;
+    } catch {
+      coverage = null;
+    }
+    coverageDays.push({
+      date: row.date,
+      coverage: coverage ? coverage.coverage : null,
+      recorded_span_ms: coverage ? coverage.recorded_span_ms : null,
+      active_ms: coverage ? coverage.active_ms : null,
+      unknown_gap_ms: coverage ? coverage.unknown_gap_ms : null,
+    });
+  }
+  const config = calendarConfig(env);
+  return jsonResponse({
+    now_ms: nowMs,
+    device,
+    last_heartbeat_ms: own.last_heartbeat_ms,
+    last_ingest_ms: own.last_ingest_ms,
+    silent: isSilent(own.last_heartbeat_ms, nowMs),
+    silent_devices: devices
+        .filter((row) => isSilent(row.last_heartbeat_ms, nowMs))
+        .map((row) => row.device),
+    coverage_days: coverageDays,
+    calendar: {enabled: config.enabled, reason: config.reason},
+  });
+}
+
+/**
+ * Converts a records row to API shape (booleans, parsed meta, ISO).
+ * @param {!Object} row
+ * @return {!Object}
+ */
+function recordRowToApi(row) {
+  let meta = {};
+  try {
+    meta = row.meta ? JSON.parse(row.meta) : {};
+  } catch {
+    meta = {};
+  }
+  return {
+    ...row,
+    input_active: row.input_active === null ?
+      null : Boolean(row.input_active),
+    passive: Boolean(row.passive),
+    meta,
+    start: new Date(row.start_ms).toISOString(),
+    end: new Date(row.end_ms).toISOString(),
+  };
+}
+
+/**
+ * GET /records?device&from&to&limit (read token), for the owner.
+ * from/to accept ISO strings, epoch ms, or YYYY-MM-DD (JST midnight).
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handleGetRecords(request, env, url) {
+  if (!isReadAuthorized(request, env)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const device = url.searchParams.get('device');
+  const fromMs = parseTimeMs(url.searchParams.get('from'));
+  const toMs = parseTimeMs(url.searchParams.get('to'));
+  if (!device) return errorResponse(400, 'device is required');
+  if (fromMs === null || toMs === null) {
+    return errorResponse(400, 'from and to are required (ISO or epoch ms)');
+  }
+  if (fromMs > toMs) return errorResponse(400, 'from must be <= to');
+  let limit = Number(url.searchParams.get('limit')) || 1000;
+  limit = Math.min(Math.max(1, Math.floor(limit)), MAX_RECORDS_PER_QUERY);
+  const {results} = await env.DB.prepare(
+      `SELECT * FROM records
+       WHERE device = ? AND start_ms < ? AND end_ms > ?
+       ORDER BY start_ms ASC LIMIT ?`)
+      .bind(device, toMs, fromMs, limit).all();
+  return jsonResponse({
+    device,
+    from_ms: fromMs,
+    to_ms: toMs,
+    count: results.length,
+    records: results.map(recordRowToApi),
+  });
+}
+
+/**
+ * Fetches raw records overlapping a window, as block-algorithm input.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {number} startMs
+ * @param {number} endMs
+ * @return {!Promise<!Array<!Object>>}
+ */
+async function fetchRecords(env, device, startMs, endMs) {
+  const {results} = await env.DB.prepare(
+      `SELECT * FROM records
+       WHERE device = ? AND start_ms < ? AND end_ms > ?
+       ORDER BY start_ms ASC`)
+      .bind(device, endMs, startMs).all();
+  return results;
+}
+
+/**
+ * Device type for the block algorithm: phone sessions end at
+ * screen-off (no AFK trim); everything else is PC.
+ * @param {string} device
+ * @return {string}
+ */
+function deviceTypeFor(device) {
+  return /android|phone|pixel|iphone/i.test(device) ? 'phone' : 'pc';
+}
+
+/**
+ * Computes blocks + coverage for one device-day from raw records.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {string} date
+ * @return {!Promise<{blocks: !Array<!Object>, coverage: !Object,
+ *     records: !Array<!Object>}>}
+ */
+async function computeDay(env, device, date) {
+  const {startMs, endMs} = jstDayWindow(date);
+  const records = await fetchRecords(env, device, startMs, endMs);
+  const {blocks, coverage} = makeBlocks(records, {
+    deviceType: deviceTypeFor(device),
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+  });
+  return {blocks, coverage, records};
+}
+
+/**
+ * GET /blocks?device&date (read token): stored blocks when the cron
+ * has computed them, otherwise computed on demand from records.
+ * Coverage is always computed fresh from the day's records.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @return {!Promise<!Response>}
+ */
+async function handleGetBlocks(request, env, url) {
+  if (!isReadAuthorized(request, env)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  const device = url.searchParams.get('device');
+  const date = url.searchParams.get('date');
+  if (!device) return errorResponse(400, 'device is required');
+  if (!isValidDateString(date)) {
+    return errorResponse(400, 'date must be YYYY-MM-DD');
+  }
+  const {results: stored} = await env.DB.prepare(
+      'SELECT block, calendar_event_id, written FROM blocks ' +
+      'WHERE device = ? AND date = ? ORDER BY block_key ASC')
+      .bind(device, date).all();
+  const computed = await computeDay(env, device, date);
+  if (stored.length > 0) {
+    const blocks = stored.map((row) => ({
+      ...JSON.parse(row.block),
+      calendar_event_id: row.calendar_event_id,
+      written: Boolean(row.written),
+    })).sort((a, b) => a.start_ms - b.start_ms);
+    return jsonResponse({
+      device, date, source: 'stored', blocks,
+      coverage: computed.coverage,
+    });
+  }
+  return jsonResponse({
+    device, date, source: 'computed', blocks: computed.blocks,
+    coverage: computed.coverage,
+  });
+}
+
+/**
+ * GET /report/latest (read token).
+ * @param {!Request} request
+ * @param {!Object} env
+ * @return {!Promise<!Response>}
+ */
+async function handleLatestReport(request, env) {
+  if (!isReadAuthorized(request, env)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  return jsonResponse({report: await latestReport(env)});
+}
+
+/**
+ * Stores computed blocks for a device-day, preserving calendar write
+ * state for unchanged blocks and dropping rows that no longer exist
+ * in the recomputation.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {string} date
+ * @param {!Array<!Object>} blocks
+ * @param {number} nowMs
+ * @return {!Promise<void>}
+ */
+async function storeBlocks(env, device, date, blocks, nowMs) {
+  const {results: existing} = await env.DB.prepare(
+      'SELECT block_key, block, calendar_event_id, written FROM blocks ' +
+      'WHERE device = ? AND date = ?').bind(device, date).all();
+  const existingByKey = new Map(existing.map((r) => [r.block_key, r]));
+  const desiredKeys = new Set();
+  const statements = [];
+  for (const block of blocks) {
+    const key = blockKey(device, date, block);
+    desiredKeys.add(key);
+    const blockJson = JSON.stringify(block);
+    const prev = existingByKey.get(key);
+    const unchanged = prev && prev.block === blockJson;
+    statements.push(env.DB.prepare(
+        `INSERT INTO blocks
+           (device, date, block_key, block, calendar_event_id, written,
+            updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device, date, block_key) DO UPDATE SET
+           block = excluded.block,
+           calendar_event_id = excluded.calendar_event_id,
+           written = excluded.written,
+           updated_at_ms = excluded.updated_at_ms`)
+        .bind(device, date, key, blockJson,
+            unchanged ? prev.calendar_event_id : null,
+            unchanged ? prev.written : 0, nowMs));
+  }
+  for (const row of existing) {
+    if (!desiredKeys.has(row.block_key)) {
+      statements.push(env.DB.prepare(
+          'DELETE FROM blocks WHERE device = ? AND date = ? ' +
+          'AND block_key = ?').bind(device, date, row.block_key));
+    }
+  }
+  if (statements.length > 0) await env.DB.batch(statements);
+}
+
+/**
+ * Records calendar sync results (event ids, written flags) in blocks.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {string} date
+ * @param {!Object} sync Result of syncBlocksToCalendar.
+ * @return {!Promise<void>}
+ */
+async function recordCalendarSync(env, device, date, sync) {
+  const statements = [];
+  for (const {block_key, event_id} of [...sync.inserted, ...sync.kept]) {
+    statements.push(env.DB.prepare(
+        'UPDATE blocks SET calendar_event_id = ?, written = 1 ' +
+        'WHERE device = ? AND date = ? AND block_key = ?')
+        .bind(event_id, device, date, block_key));
+  }
+  if (statements.length > 0) await env.DB.batch(statements);
+}
+
+/**
+ * Nightly job: compute yesterday's (JST) blocks per device, store
+ * them, write calendars when configured within the shared insert
+ * budget, and store the coverage + silent-device report. Exported
+ * for tests; the scheduled handler gates it to the 03:00 JST hour.
+ * @param {!Object} env
+ * @param {number} nowMs
+ * @param {!Object=} options {fetchFn, date} — date overrides the
+ *     target day (tests / manual backfill).
+ * @return {!Promise<!Object>} The stored report.
+ */
+export async function runNightly(env, nowMs, options = {}) {
+  const date = options.date || jstDateString(nowMs - 24 * 3600_000);
+  const devices = await knownDevices(env);
+  const config = calendarConfig(env);
+  let accessToken = null;
+  let calendarError = null;
+  if (config.enabled) {
+    try {
+      accessToken = await getAccessToken(env, options.fetchFn || fetch);
+    } catch (e) {
+      calendarError = e.message;
+    }
+  }
+  let insertBudget = MAX_INSERTS_PER_RUN;
+  const reportDevices = {};
+  for (const row of devices) {
+    const {blocks, coverage} = await computeDay(env, row.device, date);
+    await storeBlocks(env, row.device, date, blocks, nowMs);
+    let calendar = {enabled: false, reason: config.reason};
+    if (config.enabled && accessToken) {
+      try {
+        const sync = await syncBlocksToCalendar(
+            env, row.device, date, blocks, {
+              fetchFn: options.fetchFn,
+              accessToken,
+              maxInserts: insertBudget,
+            });
+        insertBudget -= sync.inserted.length;
+        await recordCalendarSync(env, row.device, date, sync);
+        calendar = {
+          enabled: sync.enabled,
+          reason: sync.reason,
+          calendar_id: sync.calendar_id,
+          inserted: sync.inserted.length,
+          kept: sync.kept.length,
+          deleted: sync.deleted.length,
+          remaining_inserts: sync.remaining_inserts,
+          remaining_deletes: sync.remaining_deletes,
+        };
+      } catch (e) {
+        calendar = {enabled: true, error: e.message};
+      }
+    } else if (config.enabled && calendarError) {
+      calendar = {enabled: true, error: calendarError};
+    }
+    reportDevices[row.device] = {
+      block_count: blocks.length,
+      coverage: {
+        coverage: coverage.coverage,
+        recorded_span_ms: coverage.recorded_span_ms,
+        active_ms: coverage.active_ms,
+        awake_estimate_ms: coverage.awake_estimate_ms,
+        unknown_gap_ms: coverage.unknown_gap_ms,
+        known_gap_ms: coverage.known_gap_ms,
+      },
+      silent: isSilent(row.last_heartbeat_ms, nowMs),
+      last_heartbeat_ms: row.last_heartbeat_ms,
+      last_ingest_ms: row.last_ingest_ms,
+      calendar,
+    };
+  }
+  const report = {
+    date,
+    generated_at_ms: nowMs,
+    devices: reportDevices,
+    silent_devices: Object.entries(reportDevices)
+        .filter(([, d]) => d.silent).map(([device]) => device),
+  };
+  await env.DB.prepare(
+      `INSERT INTO daily_reports (date, report, created_at_ms)
+       VALUES (?, ?, ?)
+       ON CONFLICT(date) DO UPDATE SET
+         report = excluded.report,
+         created_at_ms = excluded.created_at_ms`)
+      .bind(date, JSON.stringify(report), nowMs).run();
+  return report;
+}
+
+export default {
+  /**
+   * Routes requests.
+   * @param {!Request} request
+   * @param {!Object} env
+   * @return {!Promise<!Response>}
+   */
+  async fetch(request, env) {
+    if (!env.DB) return errorResponse(500, 'DB binding is not configured');
+    const url = new URL(request.url);
+    try {
+      if (request.method === 'GET' && url.pathname === '/') {
+        return jsonResponse({service: 'activity-logging', ok: true});
+      }
+      if (request.method === 'POST' && url.pathname === '/ingest') {
+        return await handleIngest(request, env);
+      }
+      if (request.method === 'POST' && url.pathname === '/heartbeat') {
+        return await handleHeartbeat(request, env);
+      }
+      if (request.method === 'GET' && url.pathname === '/health/devices') {
+        return await handleHealthDevices(request, env);
+      }
+      if (request.method === 'GET' && url.pathname === '/records') {
+        return await handleGetRecords(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname === '/blocks') {
+        return await handleGetBlocks(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname === '/status') {
+        return await handleStatus(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname === '/report/latest') {
+        return await handleLatestReport(request, env);
+      }
+      return errorResponse(404, 'not found');
+    } catch (e) {
+      return errorResponse(500, 'internal error: ' +
+          (e && e.message ? e.message : String(e)));
+    }
+  },
+
+  /**
+   * Cron entry. wrangler.toml fires every 5 minutes during
+   * 18:00-18:55 UTC = 03:00-03:55 JST; the hour check here is a
+   * second guard so a misconfigured trigger cannot run it at noon.
+   * Split runs converge: blocks are recomputed deterministically and
+   * the calendar sync inserts at most 40 per run.
+   * @param {!Object} event Scheduled event (scheduledTime epoch ms).
+   * @param {!Object} env
+   * @param {!Object} ctx Execution context.
+   * @return {!Promise<?Object>} Report, or null when outside window.
+   */
+  async scheduled(event, env, ctx) {
+    const nowMs = event && event.scheduledTime ?
+      event.scheduledTime : Date.now();
+    const jstHour = new Date(nowMs + JST_OFFSET_MS).getUTCHours();
+    if (jstHour !== 3) return null;
+    const report = await runNightly(env, nowMs);
+    if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.resolve(report));
+    return report;
+  },
+};

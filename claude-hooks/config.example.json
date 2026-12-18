@@ -1,0 +1,5 @@
+{
+  "device": "win-home",
+  "token": "REPLACE_WITH_DEVICE_TOKEN",
+  "endpoint": "https://activity.example.workers.dev/ingest"
+}

@@ -1,0 +1,244 @@
+/**
+ * Tests for calendar.js with a mocked fetch: disabled configuration
+ * (no network, no fake writes), enabled sync (token exchange, list by
+ * marker, insert/delete/keep diff), the 40-insert split limit, and
+ * the section 14-5 description rules.
+ */
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import {
+  calendarConfig, resolveCalendarId, syncBlocksToCalendar,
+  eventBodyForBlock, formatDurationJa, MAX_INSERTS_PER_RUN,
+} from '../calendar.js';
+
+const MIN = 60_000;
+const T0 = Date.parse('2026-12-17T09:00:00+09:00');
+const DATE = '2026-12-17';
+
+const ENABLED_ENV = {
+  GOOGLE_CLIENT_ID: 'client-id-for-tests',
+  GOOGLE_CLIENT_SECRET: 'client-secret-for-tests',
+  GOOGLE_REFRESH_TOKEN: 'refresh-token-for-tests',
+  CALENDAR_IDS: JSON.stringify({
+    pc: 'pc-cal@group.calendar.google.com',
+    smartphone: 'phone-cal@group.calendar.google.com',
+  }),
+};
+
+/**
+ * Builds a block object in blocks.js output shape.
+ * @param {number} startMin
+ * @param {number} durMin
+ * @param {string} app
+ * @param {!Object=} extra
+ * @return {!Object}
+ */
+function block(startMin, durMin, app, extra = {}) {
+  return {
+    app,
+    title: 'Secret window title',
+    titles: ['Secret window title'],
+    domain: null, project: null, category: null,
+    start_ms: T0 + startMin * MIN,
+    end_ms: T0 + (startMin + durMin) * MIN,
+    span_ms: durMin * MIN,
+    active_ms: durMin * MIN,
+    detours: [], detour_candidate: false,
+    ...extra,
+  };
+}
+
+/**
+ * Mock Google fetch: token endpoint + calendar list/insert/delete,
+ * backed by an in-memory event store the test can inspect.
+ * @param {!Array<!Object>=} existingEvents
+ * @return {{fetchFn: function, calls: !Array<!Object>,
+ *     events: !Map<string, !Object>}}
+ */
+function makeGoogleMock(existingEvents = []) {
+  const events = new Map(existingEvents.map((e) => [e.id, e]));
+  const calls = [];
+  let nextId = 1;
+  const fetchFn = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    calls.push({url: String(url), method, body: init.body});
+    if (String(url).startsWith('https://oauth2.googleapis.com/token')) {
+      return Response.json({access_token: 'access-for-tests',
+        expires_in: 3600});
+    }
+    if (method === 'GET') {
+      return Response.json({items: [...events.values()]});
+    }
+    if (method === 'POST') {
+      const id = 'event-' + nextId++;
+      const body = JSON.parse(init.body);
+      events.set(id, {id, ...body});
+      return Response.json({id});
+    }
+    if (method === 'DELETE') {
+      const id = decodeURIComponent(String(url).split('/').pop());
+      events.delete(id);
+      return new Response(null, {status: 204});
+    }
+    return new Response(null, {status: 405});
+  };
+  return {fetchFn, calls, events};
+}
+
+test('disabled when config absent: no fetch, no fake writes', async () => {
+  let fetchCalled = false;
+  const result = await syncBlocksToCalendar(
+      {}, 'win-home', DATE, [block(0, 30, 'Unity')], {
+        fetchFn: async () => {
+          fetchCalled = true;
+          throw new Error('must not be called');
+        },
+      });
+  assert.equal(result.enabled, false);
+  assert.match(result.reason, /calendar_not_configured/);
+  assert.equal(result.inserted.length, 0);
+  assert.equal(fetchCalled, false);
+  assert.equal(calendarConfig({}).enabled, false);
+  assert.equal(calendarConfig(ENABLED_ENV).enabled, true);
+});
+
+test('resolveCalendarId: group defaults, DEVICE_GROUPS, direct id',
+    () => {
+      assert.equal(resolveCalendarId(ENABLED_ENV, 'win-home'),
+          'pc-cal@group.calendar.google.com');
+      assert.equal(resolveCalendarId(ENABLED_ENV, 'android'),
+          'phone-cal@group.calendar.google.com');
+      const custom = {
+        ...ENABLED_ENV,
+        CALENDAR_IDS: JSON.stringify({work: 'work-cal', 'win-home': 'direct'}),
+        DEVICE_GROUPS: JSON.stringify({'mac-home': 'work'}),
+      };
+      assert.equal(resolveCalendarId(custom, 'win-home'), 'direct');
+      assert.equal(resolveCalendarId(custom, 'mac-home'), 'work-cal');
+      assert.equal(resolveCalendarId(custom, 'unknown-device'), null);
+    });
+
+test('enabled sync inserts blocks with marker + active time, and ' +
+    'never writes window title text (14-5)', async () => {
+  const mock = makeGoogleMock();
+  const blocks = [
+    block(0, 60, 'Unity', {
+      span_ms: 70 * MIN, active_ms: 55 * MIN, category: 'unity',
+      detours: [{app: 'Chrome', domain: 'amazon.co.jp',
+        active_ms: 1 * MIN, detour_candidate: true}],
+    }),
+    block(70, 10, 'Slack'),
+  ];
+  const result = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(result.enabled, true);
+  assert.equal(result.inserted.length, 2);
+  assert.equal(result.remaining_inserts, 0);
+  // Token exchange happened exactly once.
+  assert.equal(mock.calls.filter(
+      (c) => c.url.includes('oauth2.googleapis.com')).length, 1);
+  // List was scoped by the private extended property marker.
+  const listCall = mock.calls.find((c) => c.method === 'GET');
+  assert.ok(decodeURIComponent(listCall.url).includes(
+      'activityLogMarker=activity-log:win-home:2026-12-17'));
+  const [unityEvent] = [...mock.events.values()];
+  assert.equal(unityEvent.summary, 'Unity');
+  assert.match(unityEvent.description, /実利用 55分/);
+  assert.match(unityEvent.description, /↪ amazon\.co\.jp 1分/);
+  assert.match(unityEvent.description,
+      /activity-log:win-home:2026-12-17/);
+  assert.ok(!unityEvent.description.includes('Secret window title'));
+  assert.equal(
+      unityEvent.extendedProperties.private.activityLogMarker,
+      'activity-log:win-home:2026-12-17');
+});
+
+test('re-sync keeps unchanged events and deletes stale ones', async () => {
+  const mock = makeGoogleMock();
+  const blocks = [block(0, 30, 'Unity'), block(30, 10, 'Slack')];
+  await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(mock.events.size, 2);
+  // Second run, same blocks: all kept, nothing inserted/deleted.
+  const again = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(again.kept.length, 2);
+  assert.equal(again.inserted.length, 0);
+  assert.equal(again.deleted.length, 0);
+  // Third run, Slack gone and Unity changed: delete both, insert one.
+  const changed = [block(0, 45, 'Unity')];
+  const third = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
+  assert.equal(third.deleted.length, 2);
+  assert.equal(third.inserted.length, 1);
+  assert.equal(mock.events.size, 1);
+});
+
+test('split limit: at most 40 inserts per run, remainder reported ' +
+    'and inserted by the next run', async () => {
+  const mock = makeGoogleMock();
+  const blocks = Array.from({length: 90}, (_, i) =>
+    block(i * 10, 5, 'App' + i));
+  const first = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(first.inserted.length, MAX_INSERTS_PER_RUN);
+  assert.equal(first.remaining_inserts, 50);
+  const second = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(second.kept.length, 40);
+  assert.equal(second.inserted.length, 40);
+  assert.equal(second.remaining_inserts, 10);
+  const third = await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  assert.equal(third.inserted.length, 10);
+  assert.equal(third.remaining_inserts, 0);
+  assert.equal(mock.events.size, 90);
+});
+
+test('eventBodyForBlock: description carries active, detour notes, ' +
+    'candidate label; formatDurationJa', () => {
+  const body = eventBodyForBlock('win-home', DATE, block(0, 30, 'Chrome', {
+    active_ms: 90_000, span_ms: 30 * MIN, detour_candidate: true,
+  }));
+  assert.match(body.description, /実利用 1\.5分/);
+  assert.match(body.description, /detour候補/);
+  assert.equal(formatDurationJa(45_000), '45秒');
+  assert.equal(formatDurationJa(60_000), '1分');
+  assert.equal(formatDurationJa(62 * MIN), '62分');
+});
+
+test('diff sync: unchanged day performs zero calendar writes',
+    async () => {
+      const mock = makeGoogleMock();
+      const blocks = [block(0, 30, 'Unity'), block(30, 10, 'Slack'),
+        block(60, 20, 'Chrome')];
+      await syncBlocksToCalendar(
+          ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+      const mutationsBefore = mock.calls.filter(
+          (c) => c.method === 'POST' &&
+            !c.url.includes('oauth2.googleapis.com') ||
+            c.method === 'DELETE').length;
+      // Recompute the identical day (nightly cron re-run): the diff
+      // must find everything kept and write nothing at all — no
+      // delete-all/reinsert power algorithm.
+      const again = await syncBlocksToCalendar(
+          ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+      const mutationsAfter = mock.calls.filter(
+          (c) => c.method === 'POST' &&
+            !c.url.includes('oauth2.googleapis.com') ||
+            c.method === 'DELETE').length;
+      assert.equal(again.kept.length, 3);
+      assert.equal(again.inserted.length, 0);
+      assert.equal(again.deleted.length, 0);
+      assert.equal(mutationsAfter, mutationsBefore);
+      // One changed block: exactly one delete + one insert.
+      const changed = [block(0, 30, 'Unity'), block(30, 15, 'Slack'),
+        block(60, 20, 'Chrome')];
+      const third = await syncBlocksToCalendar(
+          ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
+      assert.equal(third.kept.length, 2);
+      assert.equal(third.inserted.length, 1);
+      assert.equal(third.deleted.length, 1);
+    });

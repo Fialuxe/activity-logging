@@ -1,0 +1,366 @@
+/**
+ * Google Calendar writer for the activity-logging base
+ * (DESIGN.md sections 6, 7 step 8, 14-5).
+ *
+ * Behind configuration: unless GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+ * GOOGLE_REFRESH_TOKEN and CALENDAR_IDS are all present, the writer is
+ * disabled and every entry point reports that without touching the
+ * network. The nightly cron then only computes and stores blocks —
+ * no fake writes.
+ *
+ * Idempotency: every event this writer creates carries private
+ * extended properties
+ *   activityLogMarker   = "activity-log:{device}:{date}"
+ *   activityLogBlockKey = "{device}:{date}:{start_ms}:{app}"
+ * A sync lists existing events by the marker, keeps unchanged ones,
+ * deletes stale/changed ones, and inserts missing ones. Re-running
+ * (including the 5-minute cron split, max 40 inserts per run for the
+ * Workers free-tier subrequest limit, section 6) converges instead
+ * of duplicating.
+ *
+ * Privacy (section 14-5): the event title is the app name and the
+ * description carries active time and detour notes only. Window/tab
+ * title text is NOT written by default; it stays in D1.
+ */
+
+export const MAX_INSERTS_PER_RUN = 40;
+/** Total calendar mutations per run, keeping subrequests under 50. */
+export const MAX_MUTATIONS_PER_RUN = 44;
+
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const CALENDAR_API = 'https://www.googleapis.com/calendar/v3';
+
+/**
+ * Parses a JSON-object env var, returning null when absent/malformed.
+ * @param {*} raw
+ * @return {?Object}
+ */
+function parseJsonObject(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ?
+      parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads calendar configuration from env.
+ * CALENDAR_IDS is a JSON map from device-group to calendarId, e.g.
+ * {"pc": "...@group.calendar.google.com", "smartphone": "..."}.
+ * DEVICE_GROUPS optionally maps a device to its group, e.g.
+ * {"win-home": "pc", "android": "smartphone"}; a device id present
+ * directly in CALENDAR_IDS also works. Without DEVICE_GROUPS,
+ * "android"/phone-like devices map to "smartphone", the rest to "pc".
+ * @param {!Object} env
+ * @return {{enabled: boolean, reason: ?string, calendarIds: ?Object,
+ *     deviceGroups: ?Object}}
+ */
+export function calendarConfig(env) {
+  const calendarIds = parseJsonObject(env.CALENDAR_IDS);
+  const deviceGroups = parseJsonObject(env.DEVICE_GROUPS) || {};
+  const missing = [];
+  if (!env.GOOGLE_CLIENT_ID) missing.push('GOOGLE_CLIENT_ID');
+  if (!env.GOOGLE_CLIENT_SECRET) missing.push('GOOGLE_CLIENT_SECRET');
+  if (!env.GOOGLE_REFRESH_TOKEN) missing.push('GOOGLE_REFRESH_TOKEN');
+  if (!calendarIds || Object.keys(calendarIds).length === 0) {
+    missing.push('CALENDAR_IDS');
+  }
+  if (missing.length > 0) {
+    return {
+      enabled: false,
+      reason: 'calendar_not_configured: missing ' + missing.join(', '),
+      calendarIds,
+      deviceGroups,
+    };
+  }
+  return {enabled: true, reason: null, calendarIds, deviceGroups};
+}
+
+/**
+ * Resolves the calendarId for a device, or null when unmapped.
+ * @param {!Object} env
+ * @param {string} device
+ * @return {?string}
+ */
+export function resolveCalendarId(env, device) {
+  const {calendarIds, deviceGroups} = calendarConfig(env);
+  if (!calendarIds) return null;
+  if (typeof calendarIds[device] === 'string') return calendarIds[device];
+  const group = deviceGroups[device] ||
+    (/android|phone|pixel|iphone/i.test(device) ? 'smartphone' : 'pc');
+  return typeof calendarIds[group] === 'string' ? calendarIds[group] : null;
+}
+
+/**
+ * Deterministic per-block key, stable across recomputation of the
+ * same day so cron split runs and re-runs converge.
+ * @param {string} device
+ * @param {string} date "YYYY-MM-DD" (JST).
+ * @param {!Object} block Block from blocks.js.
+ * @return {string}
+ */
+export function blockKey(device, date, block) {
+  return `${device}:${date}:${block.start_ms}:${block.app || ''}`;
+}
+
+/**
+ * Marker identifying all events of one device-day.
+ * @param {string} device
+ * @param {string} date
+ * @return {string}
+ */
+export function markerFor(device, date) {
+  return `activity-log:${device}:${date}`;
+}
+
+/**
+ * Formats a duration as Japanese minutes for descriptions:
+ * "45秒", "1分", "1.5分", "62分".
+ * @param {number} ms
+ * @return {string}
+ */
+export function formatDurationJa(ms) {
+  if (ms < 60_000) return `${Math.round(ms / 1000)}秒`;
+  const minutes = ms / 60_000;
+  const rounded = Math.round(minutes * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}分`;
+}
+
+/**
+ * Builds the Calendar event body for one block. Title = app name;
+ * description = active time (section 14: span alone misleads),
+ * detour notes, category, marker. No window-title text (14-5).
+ * @param {string} device
+ * @param {string} date
+ * @param {!Object} block
+ * @return {!Object}
+ */
+export function eventBodyForBlock(device, date, block) {
+  const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
+  if (block.span_ms > block.active_ms + 60_000) {
+    lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
+  }
+  for (const detour of block.detours || []) {
+    const label = detour.domain || detour.app || '不明';
+    const candidate = detour.detour_candidate ? '（detour候補）' : '';
+    lines.push(`↪ ${label} ${formatDurationJa(detour.active_ms)}${candidate}`);
+  }
+  if (block.detour_candidate) lines.push('detour候補');
+  if (block.category) lines.push(`カテゴリ: ${block.category}`);
+  lines.push(markerFor(device, date));
+  return {
+    summary: block.app || '不明',
+    description: lines.join('\n'),
+    start: {
+      dateTime: new Date(block.start_ms).toISOString(),
+      timeZone: 'Asia/Tokyo',
+    },
+    end: {
+      dateTime: new Date(block.end_ms).toISOString(),
+      timeZone: 'Asia/Tokyo',
+    },
+    extendedProperties: {
+      private: {
+        activityLogMarker: markerFor(device, date),
+        activityLogBlockKey: blockKey(device, date, block),
+      },
+    },
+  };
+}
+
+/**
+ * Exchanges the refresh token for an access token.
+ * @param {!Object} env
+ * @param {function=} fetchFn Injectable for tests.
+ * @return {!Promise<string>}
+ */
+export async function getAccessToken(env, fetchFn = fetch) {
+  const response = await fetchFn(TOKEN_URL, {
+    method: 'POST',
+    headers: {'content-type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      refresh_token: env.GOOGLE_REFRESH_TOKEN,
+      grant_type: 'refresh_token',
+    }).toString(),
+  });
+  if (!response.ok) {
+    throw new Error('google token exchange failed: HTTP ' + response.status);
+  }
+  const json = await response.json();
+  if (!json.access_token) {
+    throw new Error('google token exchange returned no access_token');
+  }
+  return json.access_token;
+}
+
+/**
+ * Lists existing marker events for one device-day (paginated, capped).
+ * @param {string} calendarId
+ * @param {string} device
+ * @param {string} date
+ * @param {string} accessToken
+ * @param {function} fetchFn
+ * @return {!Promise<!Array<!Object>>}
+ */
+async function listMarkerEvents(calendarId, device, date, accessToken,
+    fetchFn) {
+  const dayStartMs = Date.parse(date + 'T00:00:00+09:00');
+  const items = [];
+  let pageToken;
+  for (let page = 0; page < 3; page++) {
+    const params = new URLSearchParams({
+      timeMin: new Date(dayStartMs).toISOString(),
+      timeMax: new Date(dayStartMs + 24 * 3600_000).toISOString(),
+      singleEvents: 'true',
+      maxResults: '250',
+      privateExtendedProperty:
+        'activityLogMarker=' + markerFor(device, date),
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const response = await fetchFn(
+        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+        `/events?${params.toString()}`,
+        {headers: {authorization: 'Bearer ' + accessToken}});
+    if (!response.ok) {
+      throw new Error('calendar list failed: HTTP ' + response.status);
+    }
+    const json = await response.json();
+    items.push(...(json.items || []));
+    pageToken = json.nextPageToken;
+    if (!pageToken) break;
+  }
+  return items;
+}
+
+/**
+ * Whether an existing event already matches the desired body.
+ * @param {!Object} existing Calendar event resource.
+ * @param {!Object} desired Body from eventBodyForBlock.
+ * @return {boolean}
+ */
+function eventMatches(existing, desired) {
+  const startMs = Date.parse(
+      (existing.start && (existing.start.dateTime || existing.start.date)) ||
+      '');
+  const endMs = Date.parse(
+      (existing.end && (existing.end.dateTime || existing.end.date)) || '');
+  return existing.summary === desired.summary &&
+    (existing.description || '') === desired.description &&
+    startMs === Date.parse(desired.start.dateTime) &&
+    endMs === Date.parse(desired.end.dateTime);
+}
+
+/**
+ * Syncs one device-day's blocks to its calendar.
+ * Disabled configuration: returns immediately, no network.
+ * At most maxInserts inserts (default 40, section 6) and
+ * MAX_MUTATIONS_PER_RUN total mutations happen per call; the rest is
+ * reported as remaining for the next cron run.
+ * @param {!Object} env
+ * @param {string} device
+ * @param {string} date "YYYY-MM-DD" (JST).
+ * @param {!Array<!Object>} blocks Desired blocks for the day.
+ * @param {!Object=} options {fetchFn, accessToken, maxInserts}
+ * @return {!Promise<!Object>} {enabled, calendar_id, inserted:
+ *     [{block_key, event_id}], kept: [{block_key, event_id}],
+ *     deleted: [eventId], remaining_inserts, remaining_deletes,
+ *     reason?}
+ */
+export async function syncBlocksToCalendar(env, device, date, blocks,
+    options = {}) {
+  const config = calendarConfig(env);
+  const empty = {
+    inserted: [], kept: [], deleted: [],
+    remaining_inserts: 0, remaining_deletes: 0,
+  };
+  if (!config.enabled) {
+    return {enabled: false, reason: config.reason, calendar_id: null,
+      ...empty};
+  }
+  const calendarId = resolveCalendarId(env, device);
+  if (!calendarId) {
+    return {enabled: false, reason: 'no_calendar_for_device',
+      calendar_id: null, ...empty};
+  }
+  const fetchFn = options.fetchFn || fetch;
+  const maxInserts = options.maxInserts ?? MAX_INSERTS_PER_RUN;
+  const accessToken = options.accessToken ||
+    await getAccessToken(env, fetchFn);
+  const authHeaders = {authorization: 'Bearer ' + accessToken};
+
+  const desired = new Map();
+  for (const block of blocks) {
+    desired.set(blockKey(device, date, block),
+        eventBodyForBlock(device, date, block));
+  }
+  const existing = await listMarkerEvents(
+      calendarId, device, date, accessToken, fetchFn);
+
+  const kept = [];
+  const toDelete = []; // event ids: stale or changed
+  const presentKeys = new Set();
+  for (const event of existing) {
+    const key = event.extendedProperties &&
+      event.extendedProperties.private &&
+      event.extendedProperties.private.activityLogBlockKey;
+    const body = key ? desired.get(key) : undefined;
+    if (body && !presentKeys.has(key) && eventMatches(event, body)) {
+      kept.push({block_key: key, event_id: event.id});
+      presentKeys.add(key);
+    } else {
+      toDelete.push(event.id);
+    }
+  }
+  const toInsert = [...desired.entries()]
+      .filter(([key]) => !presentKeys.has(key));
+
+  const inserted = [];
+  let mutations = 0;
+  for (const [key, body] of toInsert) {
+    if (inserted.length >= maxInserts ||
+        mutations >= MAX_MUTATIONS_PER_RUN) break;
+    const response = await fetchFn(
+        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`,
+        {
+          method: 'POST',
+          headers: {...authHeaders, 'content-type': 'application/json'},
+          body: JSON.stringify(body),
+        });
+    if (!response.ok) {
+      throw new Error('calendar insert failed: HTTP ' + response.status);
+    }
+    const json = await response.json();
+    inserted.push({block_key: key, event_id: json.id});
+    mutations++;
+  }
+  const deleted = [];
+  for (const eventId of toDelete) {
+    if (mutations >= MAX_MUTATIONS_PER_RUN) break;
+    const response = await fetchFn(
+        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+        `/events/${encodeURIComponent(eventId)}`,
+        {method: 'DELETE', headers: authHeaders});
+    // 404/410: already gone, which is the desired end state.
+    if (!response.ok && response.status !== 404 &&
+        response.status !== 410) {
+      throw new Error('calendar delete failed: HTTP ' + response.status);
+    }
+    deleted.push(eventId);
+    mutations++;
+  }
+  return {
+    enabled: true,
+    reason: null,
+    calendar_id: calendarId,
+    inserted,
+    kept,
+    deleted,
+    remaining_inserts: toInsert.length - inserted.length,
+    remaining_deletes: toDelete.length - deleted.length,
+  };
+}

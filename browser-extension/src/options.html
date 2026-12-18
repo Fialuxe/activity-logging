@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Activity Log (browser) — options</title>
+<style>
+  body {
+    font-family: system-ui, sans-serif;
+    margin: 2rem auto;
+    max-width: 36rem;
+    padding: 0 1rem;
+    line-height: 1.5;
+  }
+  label { display: block; font-weight: 600; margin-top: 1.25rem; }
+  .hint { font-weight: 400; color: #555; font-size: 0.9em; }
+  input[type="text"], input[type="password"], input[type="url"],
+  textarea {
+    box-sizing: border-box;
+    width: 100%;
+    padding: 0.4rem;
+    margin-top: 0.25rem;
+    font: inherit;
+  }
+  textarea { min-height: 6rem; }
+  .checkbox { font-weight: 400; }
+  .checkbox input { margin-right: 0.4rem; }
+  button { font: inherit; padding: 0.4rem 1rem; margin-top: 1.25rem; }
+  #message { min-height: 1.5em; margin-top: 0.75rem; }
+  #message.error { color: #b00020; }
+  h2 { margin-top: 2.5rem; font-size: 1.1rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Activity Log (browser)</h1>
+<p>
+  Records the focused window's active tab (title and domain) as
+  activity intervals. Page contents, form input, and incognito
+  windows are never recorded. Recording starts once a device id and
+  write token are saved.
+</p>
+
+<label for="device">Device id
+  <span class="hint">— must match the device the write token was
+  issued for, e.g. <code>win-home</code>. Use the same id as the PC
+  agent on this machine.</span>
+</label>
+<input type="text" id="device" autocomplete="off" spellcheck="false"
+    placeholder="win-home">
+
+<label for="token">Write token
+  <span class="hint">— this device's write-only token. Stored in
+  this browser profile only; it can write this device's records and
+  cannot read history.</span>
+</label>
+<input type="password" id="token" autocomplete="off" spellcheck="false">
+
+<label for="endpoint">Endpoint
+  <span class="hint">— ingest Worker base URL. The manifest only
+  grants host permission for the default origin; a different
+  endpoint also needs a manifest edit (see README).</span>
+</label>
+<input type="url" id="endpoint" autocomplete="off" spellcheck="false">
+
+<label for="exclude">Exclusion list
+  <span class="hint">— one substring per line, matched
+  case-insensitively against tab title and domain. Matching time is
+  kept as <code>app:"excluded"</code> with title and domain
+  dropped.</span>
+</label>
+<textarea id="exclude" spellcheck="false"
+    placeholder="1password&#10;example-private-title"></textarea>
+
+<label class="checkbox" for="allow-full-url">
+  <input type="checkbox" id="allow-full-url">
+  Record full URL (default off: domain only)
+</label>
+
+<button id="save" type="button">Save</button>
+<button id="send-now" type="button">Send now</button>
+<p id="message" role="status"></p>
+
+<h2>Status</h2>
+<dl>
+  <dt>Recording</dt><dd id="status-current">—</dd>
+  <dt>Queued records</dt><dd id="status-queue">—</dd>
+  <dt>Dropped (queue cap)</dt><dd id="status-dropped">—</dd>
+  <dt>Last send</dt><dd id="status-send">—</dd>
+  <dt>Last heartbeat</dt><dd id="status-heartbeat">—</dd>
+</dl>
+
+<script type="module" src="options.js"></script>
+</body>
+</html>
