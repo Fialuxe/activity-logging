@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Tests for the activity-logging Worker (index.js): auth separation,
- * ingest idempotency, exclusion list, domain stripping, heartbeat
- * silence, records/blocks reads, nightly cron (disabled + enabled
- * calendar, 40-insert split across runs), and the report endpoint.
- * D1 is the node:sqlite stub with the real schema (d1-stub.js).
+ * @fileoverview Tests for the activity-logging Worker (index.js): auth
+ * separation, ingest idempotency, exclusion list, domain stripping, heartbeat
+ * silence, records/blocks reads, nightly cron (disabled + enabled calendar,
+ * 40-insert split across runs), and the report endpoint. D1 is the node:sqlite
+ * stub with the real schema (d1-stub.js).
  */
 
 import assert from 'node:assert/strict';
@@ -320,7 +320,7 @@ function makeGoogleMock() {
         parsed.pathname.split('/calendars/')[1].split('/')[0]);
     if (method === 'GET') {
       const marker = (parsed.searchParams.get('privateExtendedProperty') ||
-        '').split('=').slice(1).join('=');
+          '').split('=').slice(1).join('=');
       const items = [...events.values()].filter((e) =>
         e._calendar === calendarId &&
         e.extendedProperties.private.activityLogMarker === marker);

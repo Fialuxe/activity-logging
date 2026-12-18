@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Tests for calendar.js with a mocked fetch: disabled configuration
- * (no network, no fake writes), enabled sync (token exchange, list by
- * marker, insert/delete/keep diff), the 40-insert split limit, and
- * the section 14-5 description rules.
+ * @fileoverview Tests for calendar.js with a mocked fetch: disabled
+ * configuration (no network, no fake writes), enabled sync (token exchange,
+ * list by marker, insert/delete/keep diff), the 40-insert split limit, and the
+ * section 14-5 description rules.
  */
 
 import assert from 'node:assert/strict';
@@ -221,8 +221,8 @@ test('diff sync: unchanged day performs zero calendar writes',
           ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
       const mutationsBefore = mock.calls.filter(
           (c) => c.method === 'POST' &&
-            !c.url.includes('oauth2.googleapis.com') ||
-            c.method === 'DELETE').length;
+              !c.url.includes('oauth2.googleapis.com') ||
+              c.method === 'DELETE').length;
       // Recompute the identical day (nightly cron re-run): the diff
       // must find everything kept and write nothing at all — no
       // delete-all/reinsert power algorithm.
@@ -230,8 +230,8 @@ test('diff sync: unchanged day performs zero calendar writes',
           ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
       const mutationsAfter = mock.calls.filter(
           (c) => c.method === 'POST' &&
-            !c.url.includes('oauth2.googleapis.com') ||
-            c.method === 'DELETE').length;
+              !c.url.includes('oauth2.googleapis.com') ||
+              c.method === 'DELETE').length;
       assert.equal(again.kept.length, 3);
       assert.equal(again.inserted.length, 0);
       assert.equal(again.deleted.length, 0);

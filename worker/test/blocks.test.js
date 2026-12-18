@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Tests for blocks.js (DESIGN.md section 7 + section 14 additions).
- * Times are epoch ms built from a JST morning base so durations read
- * naturally. Run with `node --test`.
+ * @fileoverview Tests for blocks.js (DESIGN.md section 7 + section 14
+ * additions). Times are epoch ms built from a JST morning base so durations
+ * read naturally. Run with `node --test`.
  */
 
 import assert from 'node:assert/strict';
@@ -259,7 +259,8 @@ test('detour candidate: A-B-A + anchor mismatch, labelled candidate ' +
 
       const rescued = makeBlocks(records, {
         rules: [
-          {field: 'project', pattern: 'example-project', category: 'example-project'},
+          {field: 'project', pattern: 'example-project',
+            category: 'example-project'},
           {field: 'domain', pattern: 'amazon', category: 'shopping',
             rescue: true},
         ],

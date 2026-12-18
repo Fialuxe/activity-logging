@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Pure logic for the activity-logging browser extension
+ * @fileoverview Pure logic for the activity-logging browser extension
  * (DESIGN.md sections 3, 5, 7, 9, 14; build step 5 in section 11).
  *
  * This module has no chrome.* calls, no network, and no storage, so it
@@ -35,7 +35,7 @@
  * just closes the open tab interval). The PC agent already records
  * whatever app took focus; a browser-side "(none)"/afk stream would
  * double-count it. Where the extension is the only source (e.g. a
- * university PC), unfocused time is an unknown blank, while locked /
+ * shared PC), unfocused time is an unknown blank, while locked /
  * idle time is still recorded as afk because chrome.idle reports
  * system-wide input, not browser input.
  */
@@ -51,7 +51,7 @@ export const APP_EXCLUDED = 'excluded';
 
 /** Default ingest endpoint base URL (no trailing path). */
 export const DEFAULT_ENDPOINT =
-  'https://activity.example.workers.dev';
+    'https://activity.example.workers.dev';
 
 /** No input for this long is afk (section 7). */
 export const AFK_MS = 5 * 60_000;
@@ -187,7 +187,7 @@ export function matchesExclusion(patterns, tab) {
 export function truncateTitle(title) {
   const text = typeof title === 'string' ? title : '';
   return text.length > MAX_TITLE_CHARS ?
-    text.slice(0, MAX_TITLE_CHARS) : text;
+      text.slice(0, MAX_TITLE_CHARS) : text;
 }
 
 /**
@@ -293,7 +293,7 @@ export function validateOptions(raw) {
   const device = typeof raw.device === 'string' ? raw.device.trim() : '';
   const token = typeof raw.token === 'string' ? raw.token.trim() : '';
   let endpoint = typeof raw.endpoint === 'string' ?
-    raw.endpoint.trim().replace(/\/+$/, '') : '';
+      raw.endpoint.trim().replace(/\/+$/, '') : '';
   if (endpoint.length === 0) endpoint = DEFAULT_ENDPOINT;
   if (device.length === 0) errors.push('device id is empty');
   if (token.length === 0) errors.push('write token is empty');
@@ -301,9 +301,9 @@ export function validateOptions(raw) {
   try {
     const parsed = new URL(endpoint);
     endpointOk = parsed.protocol === 'https:' ||
-      (parsed.protocol === 'http:' &&
-        (parsed.hostname === 'localhost' ||
-          parsed.hostname === '127.0.0.1'));
+        (parsed.protocol === 'http:' &&
+          (parsed.hostname === 'localhost' ||
+            parsed.hostname === '127.0.0.1'));
   } catch {
     endpointOk = false;
   }
@@ -512,10 +512,10 @@ export class IntervalBuilder {
       return cur.excluded === desired.excluded;
     }
     return cur.title === desired.title &&
-      cur.domain === desired.domain &&
-      cur.url === desired.url &&
-      cur.scheme === desired.scheme &&
-      cur.audible === desired.audible;
+        cur.domain === desired.domain &&
+        cur.url === desired.url &&
+        cur.scheme === desired.scheme &&
+        cur.audible === desired.audible;
   }
 
   /**
@@ -532,14 +532,14 @@ export class IntervalBuilder {
     if (this.started && atMs < this.lastAtMs) return [];
     const desired = this.desiredState(sample);
     const active = desired !== null && desired.kind === 'tab' &&
-      sample.inputActive === true;
+        sample.inputActive === true;
     const out = [];
 
     // Sleep / browser closed / starved worker: the tab was not being
     // observed during the gap, so close at the last observed sample
     // and leave the gap an unknown blank (section 14-1).
     const gap = this.started && this.maxGapMs > 0 &&
-      atMs - this.lastAtMs > this.maxGapMs;
+        atMs - this.lastAtMs > this.maxGapMs;
     if (gap && this.cur) {
       const record = this.closeAt(this.lastAtMs);
       if (record) out.push(record);
@@ -575,7 +575,7 @@ export class IntervalBuilder {
       // 5 minutes without input becomes afk and closes the interval
       // trimmed. Audible (passive) and afk intervals split normally.
       const canSplit = desired.kind === 'afk' || active ||
-        desired.audible;
+          desired.audible;
       if (canSplit && this.splitMs > 0 &&
           atMs - this.cur.startMs >= this.splitMs) {
         const record = this.closeAt(atMs);
@@ -633,7 +633,7 @@ export class IntervalBuilder {
     this.cur = null;
     if (!cur || endMs <= cur.startMs) return null;
     const excluded = cur.kind === 'tab' && (cur.excluded ||
-      matchesExclusion(this.exclude, cur));
+        matchesExclusion(this.exclude, cur));
     let app;
     let title;
     let domain;

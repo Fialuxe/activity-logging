@@ -50,7 +50,7 @@ Prerequisite: `wrangler` logged in to the Cloudflare account
 
 ```sh
 # 1. Create the D1 database, paste the printed database_id into
-#    wrangler.toml (replace REPLACE_WITH_YOUR_D1_DATABASE_ID).
+#    wrangler.toml (replace REPLACE_WITH_D1_DATABASE_ID).
 npx wrangler d1 create activity-logging
 
 # 2. Apply the schema to the remote database.
@@ -141,13 +141,18 @@ and insert only what is missing.
 ## Tests
 
 ```sh
-node --test    # or npm test; Node 24 (uses node:sqlite for the D1 stub)
+node --test    # or npm test; Node 22.5+ (uses node:sqlite for the D1 stub)
 ```
 
 Covers auth separation, ingest idempotency, exclusion, domain
 stripping, heartbeat silence, the block algorithm including the
 section 14 sleep-gap regression, the calendar writer with mocked
 fetch (disabled + enabled, 40-insert split), and the nightly cron.
+
+Naming note: JavaScript identifiers follow the Google style
+(lowerCamelCase), while record and block fields (`start_ms`,
+`block_key`, `input_active`, ...) are snake_case on purpose, because
+they mirror the D1 columns and the JSON ingest/read API.
 
 ## Known limits / not yet done
 

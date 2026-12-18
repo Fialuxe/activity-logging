@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Options page for the activity-logging browser extension.
+ * @fileoverview Options page for the activity-logging browser extension.
  *
  * Settings are stored under 'options' in chrome.storage.local (the
  * write token included: it is write-only for this one device,
@@ -62,31 +62,31 @@ function renderStatus(runtime, options) {
     current.textContent = 'not configured (device id / token missing)';
   } else if (!runtime || !runtime.current) {
     current.textContent = options.device +
-      ': no focused browser window';
+        ': no focused browser window';
   } else if (runtime.current.kind === 'afk') {
     current.textContent = options.device + ': afk since ' +
-      formatTime(runtime.current.startMs);
+        formatTime(runtime.current.startMs);
   } else if (runtime.current.app === 'excluded') {
     current.textContent = options.device + ': excluded tab since ' +
-      formatTime(runtime.current.startMs);
+        formatTime(runtime.current.startMs);
   } else {
     current.textContent = options.device + ': ' +
-      (runtime.current.domain || '(internal page)') + ' since ' +
-      formatTime(runtime.current.startMs);
+        (runtime.current.domain || '(internal page)') + ' since ' +
+        formatTime(runtime.current.startMs);
   }
   el('status-queue').textContent =
-    String(runtime && Array.isArray(runtime.queue) ?
-      runtime.queue.length : 0);
+      String(runtime && Array.isArray(runtime.queue) ?
+        runtime.queue.length : 0);
   el('status-dropped').textContent =
-    String((runtime && runtime.droppedCount) || 0);
+      String((runtime && runtime.droppedCount) || 0);
   el('status-send').textContent =
-    formatTime(runtime && runtime.lastSendAtMs) +
-    (runtime && runtime.lastSendError ?
-      ' — last error: ' + runtime.lastSendError : '');
+      formatTime(runtime && runtime.lastSendAtMs) +
+      (runtime && runtime.lastSendError ?
+        ' — last error: ' + runtime.lastSendError : '');
   el('status-heartbeat').textContent =
-    formatTime(runtime && runtime.lastHeartbeatAtMs) +
-    (runtime && runtime.lastHeartbeatError ?
-      ' — last error: ' + runtime.lastHeartbeatError : '');
+      formatTime(runtime && runtime.lastHeartbeatAtMs) +
+      (runtime && runtime.lastHeartbeatError ?
+        ' — last error: ' + runtime.lastHeartbeatError : '');
 }
 
 /**

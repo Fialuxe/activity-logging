@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Google Calendar writer for the activity-logging base
+ * @fileoverview Google Calendar writer for the activity-logging base
  * (DESIGN.md sections 6, 7 step 8, 14-5).
  *
  * Behind configuration: unless GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
@@ -43,7 +43,7 @@ function parseJsonObject(raw) {
   try {
     const parsed = JSON.parse(raw);
     return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ?
-      parsed : null;
+        parsed : null;
   } catch {
     return null;
   }
@@ -93,7 +93,7 @@ export function resolveCalendarId(env, device) {
   if (!calendarIds) return null;
   if (typeof calendarIds[device] === 'string') return calendarIds[device];
   const group = deviceGroups[device] ||
-    (/android|phone|pixel|iphone/i.test(device) ? 'smartphone' : 'pc');
+      (/android|phone|pixel|iphone/i.test(device) ? 'smartphone' : 'pc');
   return typeof calendarIds[group] === 'string' ? calendarIds[group] : null;
 }
 
@@ -177,7 +177,8 @@ export function eventBodyForBlock(device, date, block) {
 /**
  * Exchanges the refresh token for an access token.
  * @param {!Object} env
- * @param {function=} fetchFn Injectable for tests.
+ * @param {function(string, !Object=): !Promise<!Response>=} fetchFn
+ *     Injectable for tests.
  * @return {!Promise<string>}
  */
 export async function getAccessToken(env, fetchFn = fetch) {
@@ -207,7 +208,7 @@ export async function getAccessToken(env, fetchFn = fetch) {
  * @param {string} device
  * @param {string} date
  * @param {string} accessToken
- * @param {function} fetchFn
+ * @param {function(string, !Object=): !Promise<!Response>} fetchFn
  * @return {!Promise<!Array<!Object>>}
  */
 async function listMarkerEvents(calendarId, device, date, accessToken,
@@ -222,7 +223,7 @@ async function listMarkerEvents(calendarId, device, date, accessToken,
       singleEvents: 'true',
       maxResults: '250',
       privateExtendedProperty:
-        'activityLogMarker=' + markerFor(device, date),
+          'activityLogMarker=' + markerFor(device, date),
     });
     if (pageToken) params.set('pageToken', pageToken);
     const response = await fetchFn(
@@ -253,9 +254,9 @@ function eventMatches(existing, desired) {
   const endMs = Date.parse(
       (existing.end && (existing.end.dateTime || existing.end.date)) || '');
   return existing.summary === desired.summary &&
-    (existing.description || '') === desired.description &&
-    startMs === Date.parse(desired.start.dateTime) &&
-    endMs === Date.parse(desired.end.dateTime);
+      (existing.description || '') === desired.description &&
+      startMs === Date.parse(desired.start.dateTime) &&
+      endMs === Date.parse(desired.end.dateTime);
 }
 
 /**
@@ -293,7 +294,7 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   const fetchFn = options.fetchFn || fetch;
   const maxInserts = options.maxInserts ?? MAX_INSERTS_PER_RUN;
   const accessToken = options.accessToken ||
-    await getAccessToken(env, fetchFn);
+      await getAccessToken(env, fetchFn);
   const authHeaders = {authorization: 'Bearer ' + accessToken};
 
   const desired = new Map();
@@ -309,8 +310,8 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   const presentKeys = new Set();
   for (const event of existing) {
     const key = event.extendedProperties &&
-      event.extendedProperties.private &&
-      event.extendedProperties.private.activityLogBlockKey;
+        event.extendedProperties.private &&
+        event.extendedProperties.private.activityLogBlockKey;
     const body = key ? desired.get(key) : undefined;
     if (body && !presentKeys.has(key) && eventMatches(event, body)) {
       kept.push({block_key: key, event_id: event.id});

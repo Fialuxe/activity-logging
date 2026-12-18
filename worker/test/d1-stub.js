@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * In-memory D1 stub for tests, backed by node:sqlite (Node 24) with
- * the real migrations/schema.sql applied, so SQL errors, UNIQUE
- * constraints and upserts behave as they will on D1. Implements the
- * subset of the D1 API the Worker uses:
+ * @fileoverview In-memory D1 stub for tests, backed by node:sqlite (Node 22.5+)
+ * with the real migrations/schema.sql applied, so SQL errors, UNIQUE
+ * constraints and upserts behave as they will on D1. Implements the subset of
+ * the D1 API the Worker uses:
  * prepare(sql).bind(...).run() / .all() / .first(), and batch().
  */
 

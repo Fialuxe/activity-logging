@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Tests for the browser extension's pure logic (src/logic.js):
+ * @fileoverview Tests for the browser extension's pure logic (src/logic.js):
  * domain stripping, exclusion matching, interval building (change /
  * split / gap / afk / lock / audible / excluded / none), state
  * snapshot-restore across service-worker restarts, queue cap,
@@ -375,7 +375,7 @@ test('partitionQueueByDevice separates a previous device backlog', () => {
   const queue = [{device: 'win-home'}, {device: 'win-laptop'},
     {device: 'win-home'}];
   const {sendable, mismatched} =
-    partitionQueueByDevice(queue, 'win-home');
+      partitionQueueByDevice(queue, 'win-home');
   assert.equal(sendable.length, 2);
   assert.equal(mismatched, 1);
 });

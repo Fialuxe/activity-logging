@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Activity-logging browser extension — background service worker
- * (DESIGN.md sections 5, 9, 11 step 5; one Chromium MV3 codebase for
- * Edge and Chrome).
+ * @fileoverview Activity-logging browser extension — background service worker
+ * (DESIGN.md sections 5, 9, 11 step 5; one Chromium MV3 codebase for Edge and
+ * Chrome).
  *
  * What it does: samples the active tab of the focused window on tab
  * activation/update, window focus change, idle-state change, and a
@@ -145,8 +145,9 @@ async function readSample() {
   if (idleState === 'locked') {
     return {atMs, kind: 'afk', reason: 'lock'};
   }
-  const window = await chrome.windows.getLastFocused();
-  if (!window || !window.focused || window.type !== 'normal') {
+  const focusedWindow = await chrome.windows.getLastFocused();
+  if (!focusedWindow || !focusedWindow.focused ||
+      focusedWindow.type !== 'normal') {
     // Idle with no focused browser window: still system afk, which
     // is worth recording as a known blank when this extension is the
     // only source on the machine.
@@ -154,7 +155,7 @@ async function readSample() {
     return {atMs, kind: 'none'};
   }
   const tabs = await chrome.tabs.query(
-      {active: true, windowId: window.id});
+      {active: true, windowId: focusedWindow.id});
   const tab = tabs[0];
   if (!tab || tab.incognito || !tab.url) {
     if (idleState === 'idle') return {atMs, kind: 'afk', reason: 'idle'};
@@ -226,7 +227,7 @@ async function flushQueue(options, runtime) {
     runtime.queue = sendable;
     runtime.droppedCount += mismatched;
     runtime.lastSendError = 'dropped ' + mismatched +
-      ' queued record(s) from a previous device id';
+        ' queued record(s) from a previous device id';
     console.warn('activity-log: ' + runtime.lastSendError);
     await saveRuntime(runtime);
   }
@@ -243,7 +244,7 @@ async function flushQueue(options, runtime) {
     } catch (error) {
       runtime.failures += 1;
       runtime.nextRetryAtMs = Date.now() +
-        backoffDelayMs(runtime.failures - 1);
+          backoffDelayMs(runtime.failures - 1);
       runtime.lastSendError = error.message;
       await saveRuntime(runtime);
       return;
@@ -286,7 +287,7 @@ async function sendHeartbeat(options, runtime) {
  * rejected by the Worker anyway; the time before setup stays an
  * honest blank).
  * @param {{forceFlush: (boolean|undefined),
- *     forceHeartbeat: (boolean|undefined)}} args
+ *     forceHeartbeat: (boolean|undefined)}=} args
  * @return {!Promise<void>}
  */
 async function cycle(args = {}) {

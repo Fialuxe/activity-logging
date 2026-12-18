@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Activity-logging base — receiving/processing Worker
+ * @fileoverview Activity-logging base — receiving/processing Worker
  * (DESIGN.md sections 3, 6, 7, 9, 14, 16 server items).
  *
  * Storage: Cloudflare D1, binding DB (see migrations/schema.sql).
@@ -281,12 +281,12 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
     }
   }
   const meta = (raw.meta && typeof raw.meta === 'object' &&
-    !Array.isArray(raw.meta)) ? {...raw.meta} : {};
+      !Array.isArray(raw.meta)) ? {...raw.meta} : {};
   // Privacy: domain only by default (section 9). A full URL may arrive
   // as meta.url, record.url, or stuffed into domain; keep it only when
   // the record explicitly allows it.
   const fullUrl = typeof meta.url === 'string' ? meta.url :
-    (typeof raw.url === 'string' ? raw.url : null);
+      (typeof raw.url === 'string' ? raw.url : null);
   let domain = hostnameOf(raw.domain) || hostnameOf(fullUrl);
   if (fullUrl && meta.allow_full_url === true) {
     meta.url = fullUrl;
@@ -295,12 +295,12 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
   }
   if (raw.domain && !domain) domain = null;
   const schemaVersion = Number.isInteger(raw.schema_version) ?
-    raw.schema_version : 1;
+      raw.schema_version : 1;
   const clockOffsetMs = Number.isFinite(raw.clock_offset_ms) ?
-    Math.round(raw.clock_offset_ms) : batchClockOffsetMs;
+      Math.round(raw.clock_offset_ms) : batchClockOffsetMs;
   const idempotencyKey = raw.idempotency_key ||
-    [device, startMs, endMs, raw.app || '', raw.title || '', domain || '']
-        .join(':');
+      [device, startMs, endMs, raw.app || '', raw.title || '', domain || '']
+          .join(':');
   return {
     error: null,
     record: {
@@ -363,7 +363,7 @@ async function readJsonObject(request) {
   try {
     const body = await request.json();
     return (body && typeof body === 'object' && !Array.isArray(body)) ?
-      body : null;
+        body : null;
   } catch {
     return null;
   }
@@ -401,7 +401,7 @@ async function handleIngest(request, env) {
   const receivedAtMs = Date.now();
   const sentAtMs = parseTimeMs(body.sent_at);
   const batchClockOffsetMs = sentAtMs === null ?
-    null : receivedAtMs - sentAtMs;
+      null : receivedAtMs - sentAtMs;
   const patterns = excludePatterns(env);
   const accepted = [];
   const errors = [];
@@ -506,7 +506,7 @@ async function knownDevices(env) {
  */
 function isSilent(lastHeartbeatMs, nowMs) {
   return lastHeartbeatMs === null || lastHeartbeatMs === undefined ||
-    nowMs - lastHeartbeatMs > SILENT_THRESHOLD_MS;
+      nowMs - lastHeartbeatMs > SILENT_THRESHOLD_MS;
 }
 
 /**
@@ -546,7 +546,7 @@ async function handleHealthDevices(request, env) {
     last_ingest_ms: row.last_ingest_ms,
     silent: isSilent(row.last_heartbeat_ms, nowMs),
     coverage: report && report.devices && report.devices[row.device] ?
-      report.devices[row.device].coverage : null,
+        report.devices[row.device].coverage : null,
   }));
   return jsonResponse({
     now_ms: nowMs,
@@ -579,7 +579,7 @@ async function handleStatus(request, env, url) {
   const nowMs = Date.now();
   const devices = await knownDevices(env);
   const own = devices.find((row) => row.device === device) ||
-    {device, last_heartbeat_ms: null, last_ingest_ms: null};
+      {device, last_heartbeat_ms: null, last_ingest_ms: null};
   const {results: reportRows} = await env.DB.prepare(
       'SELECT date, report FROM daily_reports ORDER BY date DESC LIMIT 7')
       .all();
@@ -631,7 +631,7 @@ function recordRowToApi(row) {
   return {
     ...row,
     input_active: row.input_active === null ?
-      null : Boolean(row.input_active),
+        null : Boolean(row.input_active),
     passive: Boolean(row.passive),
     meta,
     start: new Date(row.start_ms).toISOString(),
@@ -1056,7 +1056,7 @@ export default {
    */
   async scheduled(event, env, ctx) {
     const nowMs = event && event.scheduledTime ?
-      event.scheduledTime : Date.now();
+        event.scheduledTime : Date.now();
     const jstHour = new Date(nowMs + JST_OFFSET_MS).getUTCHours();
     if (jstHour !== 3) return null;
     const report = await runNightly(env, nowMs);

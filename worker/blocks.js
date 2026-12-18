@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Block formation for the activity-logging base (DESIGN.md section 7,
- * with the section 14 additions). Pure deterministic code: records in,
- * calendar blocks + coverage out. No network, no storage.
+ * @fileoverview Block formation for the activity-logging base (DESIGN.md
+ * section 7, with the section 14 additions). Pure deterministic code: records
+ * in, calendar blocks + coverage out. No network, no storage.
  *
  * Records are the common ingest schema (section 3). Times may be given
  * as start_ms/end_ms (epoch milliseconds, what D1 stores) or as ISO
@@ -68,12 +68,24 @@ export const DEFAULT_OPTIONS = {
 export const DEFAULT_RULES = [
   {field: 'project', pattern: 'example-project', category: 'example-project'},
   {field: 'domain', pattern: '(^|\\.)amazon\\.', category: 'shopping'},
-  {field: 'domain', pattern: '(^|\\.)youtube\\.|(^|\\.)youtu\\.be$', category: 'video'},
+  {
+    field: 'domain',
+    pattern: '(^|\\.)youtube\\.|(^|\\.)youtu\\.be$',
+    category: 'video',
+  },
   {field: 'domain', pattern: 'github\\.com$', category: 'coding'},
   {field: 'domain', pattern: 'docs\\.google\\.com$', category: 'docs'},
   {field: 'app', pattern: 'unity', category: 'unity'},
-  {field: 'app', pattern: 'code|visual studio|intellij|android studio', category: 'coding'},
-  {field: 'app', pattern: 'slack|discord|teams|line', category: 'communication'},
+  {
+    field: 'app',
+    pattern: 'code|visual studio|intellij|android studio',
+    category: 'coding',
+  },
+  {
+    field: 'app',
+    pattern: 'slack|discord|teams|line',
+    category: 'communication',
+  },
   {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'browsing'},
   {field: 'title', pattern: 'amazon', category: 'shopping'},
 ];
@@ -136,7 +148,7 @@ export const DEFAULT_LAUNCHER_APPS = [
 function isLauncherRecord(r, opts) {
   const packages = opts.launcherPackages || DEFAULT_LAUNCHER_PACKAGES;
   const pkg = (r.meta && typeof r.meta.package === 'string') ?
-    r.meta.package : r.title;
+      r.meta.package : r.title;
   if (pkg && packages.includes(pkg)) return true;
   const apps = opts.launcherApps || DEFAULT_LAUNCHER_APPS;
   return Boolean(r.app && apps.includes(r.app));
@@ -180,7 +192,7 @@ function normalizeRecord(r) {
     project: typeof r.project === 'string' && r.project ? r.project : null,
     // D1 stores booleans as 0/1/null; accept all spellings.
     input_active: r.input_active === null || r.input_active === undefined ?
-      null : Boolean(r.input_active),
+        null : Boolean(r.input_active),
     passive: Boolean(r.passive),
     meta,
   };
@@ -238,7 +250,7 @@ export function classifyRecord(rec, rules = DEFAULT_RULES) {
         .sort((a, b) => (b.priority || 0) - (a.priority || 0));
     for (const rule of fieldRules) {
       const re = rule.pattern instanceof RegExp ?
-        rule.pattern : new RegExp(rule.pattern, 'i');
+          rule.pattern : new RegExp(rule.pattern, 'i');
       if (re.test(value)) {
         return {
           category: rule.category,
@@ -352,9 +364,9 @@ function heartbeatMerge(records, opts) {
     // Input/passive state changes break the heartbeat chain, so AFK
     // trim later sees the inactive stretch as its own segment.
     const sameState =
-      (last && (last.input_active === null || r.input_active === null ||
-        last.input_active === r.input_active) &&
-       last.passive === r.passive);
+        (last && (last.input_active === null || r.input_active === null ||
+          last.input_active === r.input_active) &&
+         last.passive === r.passive);
     if (last && sameState && last.app === r.app &&
         last.title === r.title &&
         last.domain === r.domain && gap <= opts.heartbeatGapMs) {
@@ -637,7 +649,7 @@ function annotateBlocks(blocks, gapMarkers, opts) {
     const gapMs = prev ? block.start_ms - prev.end_ms : null;
     block.gap_before_ms = gapMs;
     block.gap_before_kind = prev ?
-      classifyGap(prev.end_ms, block.start_ms, gapMarkers) : null;
+        classifyGap(prev.end_ms, block.start_ms, gapMarkers) : null;
     block.is_session_start = !prev || gapMs > opts.sessionGapMs;
     block.is_sphere_start = !prev || gapMs > opts.sphereGapMs;
     if (prev && block.is_session_start) sessionIndex++;
@@ -723,6 +735,8 @@ function toBlock(seg) {
  * @param {!Array<!Object>} records Raw records (for gap markers).
  * @param {number} windowStartMs
  * @param {number} windowEndMs
+ * @param {!Object=} options Same options as makeBlocks(); used here to
+ *     recognize launcher records as home-screen time.
  * @return {!Object} Coverage summary with classified gaps.
  */
 export function computeCoverage(
@@ -798,7 +812,7 @@ export function makeBlocks(records, options = {}) {
   const normalized = (records || []).map(normalizeRecord).filter(Boolean)
       .filter((r) => nowMs === null || r.start_ms < nowMs)
       .map((r) => nowMs === null ? r :
-        {...r, end_ms: Math.min(r.end_ms, nowMs)});
+          {...r, end_ms: Math.min(r.end_ms, nowMs)});
   // 0. dedupe exact repeats, sort.
   const seen = new Set();
   const deduped = [];
@@ -846,10 +860,10 @@ export function makeBlocks(records, options = {}) {
   const blocks = segments.map(toBlock);
 
   const windowStartMs = options.windowStartMs ??
-    (deduped.length ? deduped[0].start_ms : 0);
+      (deduped.length ? deduped[0].start_ms : 0);
   const windowEndMs = options.windowEndMs ??
-    (deduped.length ?
-      Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
+      (deduped.length ?
+        Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
   const coverage = computeCoverage(
       blocks, deduped, windowStartMs, windowEndMs, opts);
   return {blocks, coverage};
