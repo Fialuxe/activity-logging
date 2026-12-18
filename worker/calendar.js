@@ -153,86 +153,157 @@ export function formatDurationJa(ms) {
  * plus the Claude Code prompt head or the media-session playing
  * title when present (owner's choice); description = active time
  * (section 14: span alone misleads), project, detour notes,
- * category, marker. No other window-title text (14-5).
+ * marker. No other window-title text (14-5).
  * @param {string} device
  * @param {string} date
  * @param {!Object} block
  * @return {!Object}
  */
-const CATEGORY_LABELS = {
-  making: '制作・作業', dialogue: '相談・対話', research: '調べもの',
-  watching: '動画視聴', music: '音楽', lab: '研究室・連絡',
-  personal: '私的連絡', check: '確認・手続き', move: '移動',
-  rhythm: '生活リズム', study: '学習', shopping: '買い物',
-  game: 'ゲーム', other: 'その他',
-  // Pre-2026-12-18 stored blocks.
-  coding: '制作・作業', unity: '制作・作業', ai: '相談・対話',
-  browsing: '調べもの', video: '動画視聴',
-  communication: '連絡', admin: '確認・手続き', docs: '制作・作業',
-  life: '生活リズム',
-};
+/**
+ * Google Calendar event colorId per app, so the day reads by
+ * colour and does not blend into other calendars (e.g. sleep).
+ * 1 lavender, 2 sage, 3 grape, 4 flamingo, 5 banana,
+ * 6 tangerine, 7 peacock, 8 graphite, 9 blueberry, 10 basil,
+ * 11 tomato. Lavender/graphite are avoided (sleep-like / dull);
+ * unknown apps hash into the remaining palette, stable per name.
+ */
+const APP_COLORS = [
+  [/edge|chrome|firefox|safari/i, '7'],
+  [/claude code/i, '6'],
+  [/\bmuse\b/i, '3'],
+  [/slack|discord|teams|line/i, '10'],
+  [/gmail|mail/i, '11'],
+  [/docs|sheets|slides|drive|notion/i, '9'],
+  [/youtube|netflix|prime video|twitch/i, '11'],
+  [/spotify|music/i, '10'],
+  [/unity|code|visual studio|android studio/i, '9'],
+  [/amazon|メルカリ|mercari|paypay|bank|証券/i, '5'],
+  [/zoom|meet/i, '2'],
+  [/calendar|clock|alexa/i, '2'],
+];
+const COLOR_PALETTE = ['2', '3', '4', '5', '6', '7', '9', '10', '11'];
 
 /**
- * Google Calendar event colorId per activity category, so the day
- * reads by colour and does not blend into other calendars (e.g.
- * sleep). 1 lavender, 2 sage, 3 grape, 4 flamingo, 5 banana,
- * 6 tangerine, 7 peacock, 8 graphite, 9 blueberry, 10 basil,
- * 11 tomato.
+ * Colour for one app name.
+ * @param {?string} app
+ * @return {string} Google Calendar colorId.
  */
-const CATEGORY_COLORS = {
-  making: '9', dialogue: '3', research: '7', watching: '11',
-  music: '6', lab: '10', personal: '4', check: '5', move: '2',
-  rhythm: '2', study: '2', shopping: '4', game: '8', other: '8',
-  coding: '9', unity: '9', ai: '3', browsing: '7', video: '11',
-  communication: '10', admin: '5', docs: '9', life: '2',
-};
+export function colorIdForApp(app) {
+  const name = app || '';
+  for (const [pattern, colorId] of APP_COLORS) {
+    if (pattern.test(name)) return colorId;
+  }
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return COLOR_PALETTE[hash % COLOR_PALETTE.length];
+}
+
+/**
+ * Importance ranking for the event title detail (2026-12-18):
+ * the dominant app is the block body, but a weak-but-important
+ * item is written on top. Ranked detail candidates:
+ *   1. media-session playing title
+ *   2. Claude Code prompt head
+ *   3. call / payment / confirmation signals among folded
+ *      detours (short but consequential; ordinary message apps
+ *      get their own blocks and are not promoted)
+ *   4. project name
+ *   5. domain
+ * Intentional Edge needs no detail: Edge itself is the title.
+ * @param {!Object} block
+ * @return {?string}
+ */
+const IMPORTANT_DETOUR =
+    /電話|call|paypay|支払|決済|bank|証券|確認|認証/i;
+export function titleDetailForBlock(block) {
+  const media = (block.media_titles || []).find((t) => t);
+  if (media) return media;
+  if (block.app === 'Claude Code') {
+    const head = (block.titles || []).find((t) => t) || block.title;
+    if (head) return head;
+  }
+  for (const detour of block.detours || []) {
+    if (detour.title) return detour.title;
+  }
+  for (const detour of block.detours || []) {
+    const label = detour.domain || detour.app;
+    if (label && IMPORTANT_DETOUR.test(label)) return label;
+  }
+  return block.project || block.domain || null;
+}
+
+
+/**
+ * Display times: rounded to minutes; blocks starting in the same
+ * minute as an earlier block shift by 1-minute increments so
+ * overlapping blocks (Slack/LINE at 13:00) stay visible instead
+ * of stacking exactly. Deterministic order (start, app) keeps
+ * diff idempotency stable; records/blocks are unchanged.
+ * @param {!Array<!Object>} blocks
+ * @return {!Array<!Object>} Blocks with display_start_ms/end_ms.
+ */
+export function displayTimes(blocks) {
+  const sorted = [...blocks].sort((a, b) =>
+      a.start_ms - b.start_ms || (a.app || '').localeCompare(b.app || ''));
+  const usedStarts = new Set();
+  return sorted.map((block) => {
+    let start = Math.round(block.start_ms / 60_000) * 60_000;
+    while (usedStarts.has(start)) start += 60_000;
+    usedStarts.add(start);
+    let end = Math.round(block.end_ms / 60_000) * 60_000;
+    if (end <= start) end = start + 60_000;
+    return {...block, display_start_ms: start, display_end_ms: end};
+  });
+}
 
 export function eventBodyForBlock(device, date, block) {
   const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
-  // Constituent apps/titles with times (semantic merge keeps detail
-  // in the description; the title carries category + detail).
-  const jst = (ms) => new Date(ms + 9 * 3600_000).toISOString().slice(11, 16);
-  for (const part of block.parts || []) {
-    const label = part.detail && part.detail !== part.app ?
-        `${part.app || '不明'}「${part.detail}」` : (part.app || '不明');
-    lines.push(`${jst(part.start_ms)}–${jst(part.end_ms)} ${label}` +
-        ` ${formatDurationJa(part.active_ms)}`);
-  }
   if (block.project) lines.push(`プロジェクト: ${block.project}`);
+  const ctx = block.context;
+  if (ctx) {
+    if (ctx.cwd) lines.push(`作業ディレクトリ: ${ctx.cwd}`);
+    if ((ctx.prompts || []).length) {
+      lines.push('プロンプト:');
+      for (const head of ctx.prompts) lines.push(`- ${head}`);
+      if (ctx.prompt_count > ctx.prompts.length) {
+        lines.push(`- …他${ctx.prompt_count - ctx.prompts.length}件`);
+      }
+    }
+    if ((ctx.files || []).length) {
+      lines.push(`触ったファイル: ${ctx.files.join(', ')}`);
+    }
+  }
   if (block.span_ms > block.active_ms + 60_000) {
     lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
   }
   for (const detour of block.detours || []) {
-    const label = detour.domain || detour.app || '不明';
+    const base = detour.domain || detour.app || '不明';
+    const label = detour.title ? `${base}「${detour.title}」` : base;
     const candidate = detour.detour_candidate ? '（detour候補）' : '';
     lines.push(`↪ ${label} ${formatDurationJa(detour.active_ms)}${candidate}`);
   }
   if (block.detour_candidate) lines.push('detour候補');
   lines.push(markerFor(device, date));
-  // Title = activity category + most meaningful detail (project,
-  // video title, prompt head, domain), never the bare app name
-  // (2026-12-18). Unclassified blocks fall back to その他 + detail.
-  const label = CATEGORY_LABELS[block.category] ||
-      ((block.media_titles || []).length ? '動画視聴' : 'その他');
-  const detail = block.detail ||
-      (block.media_titles || []).find((t) => t) ||
-      (block.app === 'Claude Code' ?
-        (block.titles || []).find((t) => t) || block.title : null) ||
-      block.project || block.domain || null;
+  // Title = dominant app name + highest-importance detail.
+  const app = block.app || '不明';
+  const detail = titleDetailForBlock(block);
   return {
-    summary: detail ? `${label}：${detail}` : label,
-    colorId: CATEGORY_COLORS[block.category] ||
-        ((block.media_titles || []).length ? CATEGORY_COLORS.watching : '8'),
+    summary: detail && detail !== app ? `${app}: ${detail}` : app,
+    colorId: colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
-      dateTime: new Date(floorToSecondMs(block.start_ms)).toISOString(),
+      dateTime: new Date(block.display_start_ms ??
+          Math.round(block.start_ms / 60_000) * 60_000).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
     end: {
       // A sub-second block still needs end after start.
       dateTime: new Date(Math.max(
-          floorToSecondMs(block.end_ms),
-          floorToSecondMs(block.start_ms) + 1000)).toISOString(),
+          block.display_end_ms ??
+              Math.round(block.end_ms / 60_000) * 60_000,
+          (block.display_start_ms ??
+              Math.round(block.start_ms / 60_000) * 60_000) +
+              60_000)).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
     extendedProperties: {
@@ -374,7 +445,7 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
   const authHeaders = {authorization: 'Bearer ' + accessToken};
 
   const desired = new Map();
-  for (const block of blocks) {
+  for (const block of displayTimes(blocks)) {
     desired.set(blockKey(device, date, block),
         eventBodyForBlock(device, date, block));
   }

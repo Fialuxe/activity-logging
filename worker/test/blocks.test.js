@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {makeBlocks, classifyRecord, computeCoverage} from '../blocks.js';
+import {makeBlocks, computeCoverage} from '../blocks.js';
 
 const MIN = 60_000;
 const SEC = 1000;
@@ -84,10 +84,10 @@ test('heartbeat merge does not join different titles', () => {
         rec(10, 10, 'Chrome', {title: 'B', domain: 'b.example'}),
       ];
       const {blocks} = makeBlocks(records);
-      // Semantic merge joins same-category browsing into one block;
-      // both titles/domains survive as parts.
-      assert.equal(blocks.length, 1);
-      assert.equal(blocks[0].parts.length, 2);
+      // Different domains are different blocks (no category merge).
+      assert.equal(blocks.length, 2);
+      assert.deepEqual(blocks.map((b) => b.domain),
+          ['a.example', 'b.example']);
     });
 
 test('AFK trim: wholly input-inactive >=5min stretch is removed ' +
@@ -111,9 +111,7 @@ test('AFK trim keeps passive activity and short inactive stretches',
         rec(23, 10, 'Unity', {input_active: true}),
       ];
       const {blocks} = makeBlocks(records);
-      // All three are making: one work-sphere block, parts kept.
-      assert.equal(blocks.length, 1);
-      assert.deepEqual(blocks[0].parts.map((part) => part.app),
+      assert.deepEqual(blocks.map((b) => b.app),
           ['Claude Code', 'Docs', 'Unity']);
     });
 
@@ -231,10 +229,8 @@ test('detour >=2min is an independent block; <2min folds', () => {
         rec(30, 2, 'Chrome', {domain: 'amazon.co.jp'}),
         rec(32, 30, 'Unity'),
       ]).blocks;
-      // Semantic merge absorbs the short shopping detour between
-      // two development blocks; it remains as a detour note.
-      assert.equal(independent.length, 1);
-      assert.equal(independent[0].detours.length, 1);
+      assert.deepEqual(independent.map((b) => b.app),
+          ['Unity', 'Chrome', 'Unity']);
     });
 
 test('session boundary >15min, sphere boundary >30min', () => {
@@ -250,28 +246,15 @@ test('session boundary >15min, sphere boundary >30min', () => {
       assert.equal(blocks[2].sphere_index, 1);
     });
 
-test('detour candidate: A-B-A + anchor mismatch, labelled candidate ' +
-    'only; rescue rule exempts', () => {
+test('detour candidate: A-B-A return, labelled candidate only', () => {
       const records = [
         rec(0, 40, 'Unity', {project: 'example-project'}),
         rec(40, 5, 'Chrome', {domain: 'amazon.co.jp', title: 'Amazon'}),
         rec(45, 40, 'Unity', {project: 'example-project'}),
       ];
       const {blocks} = makeBlocks(records);
-      const amazon = blocks[1];
-      assert.equal(amazon.category, 'shopping');
-      assert.equal(amazon.anchor_category, 'example-project');
-      assert.equal(amazon.detour_candidate, true);
-
-      const rescued = makeBlocks(records, {
-        rules: [
-          {field: 'project', pattern: 'example-project',
-            category: 'example-project'},
-          {field: 'domain', pattern: 'amazon', category: 'shopping',
-            rescue: true},
-        ],
-      }).blocks;
-      assert.equal(rescued[1].detour_candidate, false);
+      assert.equal(blocks[1].app, 'Chrome');
+      assert.equal(blocks[1].detour_candidate, true);
     });
 
 test('no detour candidate without A-B-A return', () => {
@@ -281,21 +264,6 @@ test('no detour candidate without A-B-A return', () => {
         rec(45, 40, 'Slack'),
       ]);
       assert.equal(blocks[1].detour_candidate, false);
-    });
-
-test('classification priority: project > domain > app > title', () => {
-      assert.equal(classifyRecord({
-        project: 'example-project', domain: 'amazon.co.jp', app: 'Chrome',
-        title: 'Amazon',
-      }).category, 'example-project');
-      assert.equal(classifyRecord({
-        domain: 'www.amazon.co.jp', app: 'Chrome', title: 'x',
-      }).category, 'shopping');
-      assert.equal(classifyRecord({app: 'Slack', title: 'Amazon'})
-          .category, 'lab');
-      assert.equal(classifyRecord({app: 'Unknown', title: 'Amazon.co.jp'})
-          .category, 'shopping');
-      assert.equal(classifyRecord({app: 'Unknown'}).category, null);
     });
 
 test('coverage: known sleep/afk leave the denominator; unknown gap ' +
@@ -491,7 +459,7 @@ test('log-harvest Claude Code session keeps its title (not AFK-trimmed)',
       assert.ok(blocks[0].titles.includes('second prompt'));
     });
 
-test('semantic merge: same category across apps merges, parts kept', () => {
+test('per-app blocks: no category merge across apps', () => {
   const base = Date.parse('2026-12-18T10:00:00+09:00');
   const rec = (app, startMin, endMin) => ({
     device: 'android', source: 'screentime-bridge', kind: 'foreground',
@@ -503,13 +471,11 @@ test('semantic merge: same category across apps merges, parts kept', () => {
     rec('Chrome', 0, 10), rec('Google', 12, 20), rec('Chrome', 25, 40),
     rec('Slack', 45, 50), rec('Gmail', 52, 54), rec('Slack', 56, 65),
   ], {deviceType: 'phone'});
-  assert.equal(blocks.length, 2);
-  assert.equal(blocks[0].category, 'research');
-  assert.ok(blocks[0].parts.length + blocks[0].detours.length >= 3);
-  assert.equal(blocks[1].category, 'lab');
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Chrome', 'Google', 'Chrome', 'Slack', 'Gmail', 'Slack']);
 });
 
-test('Edge >=5min foreground stays independent of category merge', () => {
+test('Edge >=5min foreground stays independent', () => {
   const base = Date.parse('2026-12-18T10:00:00+09:00');
   const rec = (app, startMin, endMin, extra = {}) => ({
     device: 'android', source: 'screentime-bridge', kind: 'foreground',
@@ -517,7 +483,7 @@ test('Edge >=5min foreground stays independent of category merge', () => {
     app, title: null, domain: null, project: null,
     input_active: true, passive: false, meta: {}, ...extra,
   });
-  // Same-category neighbours on both sides must not absorb Edge,
+  // Neighbours on both sides must not absorb Edge,
   // and a short detour must not fold into it or extend its span.
   const {blocks} = makeBlocks([
     rec('Google', 0, 10), rec('Edge', 12, 22), rec('Slack', 22, 23),
@@ -527,17 +493,16 @@ test('Edge >=5min foreground stays independent of category merge', () => {
   assert.equal(edge.length, 1);
   assert.equal(edge[0].start_ms, base + 12 * 60000);
   assert.equal(edge[0].end_ms, base + 22 * 60000);
-  assert.equal(edge[0].parts.length, 1);
   assert.equal(edge[0].detours.length, 0);
   // Short Edge (<5min) still folds/merges as before.
   const short = makeBlocks([
     rec('Google', 0, 10), rec('Edge', 12, 15), rec('Google', 17, 27),
   ], {deviceType: 'phone'}).blocks;
-  assert.equal(short.length, 1);
-  assert.equal(short[0].category, 'research');
+  assert.deepEqual(short.map((b) => b.app),
+      ['Google', 'Edge', 'Google']);
 });
 
-test('work sphere interleaves, personal contact bounds it', () => {
+test('adjacent apps stay separate blocks', () => {
   const base = Date.parse('2026-12-18T12:00:00+09:00');
   const rec = (app, startMin, endMin) => ({
     device: 'android', source: 'screentime-bridge', kind: 'foreground',
@@ -550,7 +515,155 @@ test('work sphere interleaves, personal contact bounds it', () => {
     rec('Bumble', 23, 26), rec('Slack', 26, 35),
     rec('平戸バス', 40, 42),
   ], {deviceType: 'phone'});
-  assert.deepEqual(blocks.map((b) => b.category),
-      ['lab', 'personal', 'lab', 'move']);
-  assert.ok(blocks[0].parts.length + blocks[0].detours.length >= 3);
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Slack', 'Docs', 'Slack', 'Bumble', 'Slack', '平戸バス']);
+});
+
+test('phone: <10s foreground and system intrusions form no block', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startS, endS, extra = {}) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startS * 1000, end_ms: base + endS * 1000,
+    app, title: extra.title || null, domain: null, project: null,
+    input_active: true, passive: false, meta: extra.meta || {},
+  });
+  const {blocks} = makeBlocks([
+    rec('Edge', 0, 600),
+    rec('System UI', 600, 660, {meta: {package: 'com.android.systemui'}}),
+    rec('Gmail', 660, 665),
+    rec('Muse', 665, 900),
+  ], {deviceType: 'phone'});
+  assert.deepEqual(blocks.map((b) => b.app), ['Edge', 'Muse']);
+});
+
+test('overlapping apps: dominant wins, weaker in detours', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startMin, endMin, extra = {}) => ({
+    device: 'mac-home', source: extra.source || 'pc-agent',
+    kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: extra.title || null, domain: null, project: null,
+    input_active: true, passive: Boolean(extra.passive), meta: {},
+  });
+  // Long passive Claude session behind shorter foreground Chrome:
+  // Claude has far more active time, so Claude is the block and
+  // Chrome the note. Protected Edge (>=5min) is never absorbed.
+  const {blocks} = makeBlocks([
+    rec('Claude Code', 0, 60, {passive: true, title: 'fix blocks',
+        source: 'claude-hook'}),
+    rec('Chrome', 10, 20),
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].app, 'Claude Code');
+  assert.equal(blocks[0].detours[0].app, 'Chrome');
+  const protectedEdge = makeBlocks([
+    rec('Claude Code', 0, 60, {passive: true, title: 'fix blocks',
+        source: 'claude-hook'}),
+    rec('Edge', 10, 20),
+  ]).blocks;
+  assert.deepEqual(protectedEdge.map((b) => b.app),
+      ['Claude Code', 'Edge']);
+  // Foreground dominant, weak Claude prompt survives as detour
+  // title for calendar importance ranking.
+  const weak = makeBlocks([
+    rec('Edge', 0, 60),
+    rec('Claude Code', 10, 15, {passive: true, title: 'ship it',
+        source: 'claude-hook'}),
+  ]).blocks;
+  assert.equal(weak.length, 1);
+  assert.equal(weak[0].app, 'Edge');
+  assert.equal(weak[0].detours[0].title, 'ship it');
+});
+
+test('trivial Claude titles never reach block titles (POOGI)', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (title, startMin, endMin) => ({
+    device: 'mac-home', source: 'log-harvest', kind: 'session',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app: 'Claude Code', title, domain: null, project: null,
+    input_active: false, passive: true, meta: {},
+  });
+  const {blocks} = makeBlocks([
+    rec('/exit', 0, 30), rec('!build.sh', 30, 60),
+    rec('implement quality loop', 60, 90),
+  ]);
+  const titles = blocks.flatMap((b) => b.titles || []);
+  assert.ok(!titles.includes('/exit'));
+  assert.ok(!titles.includes('!build.sh'));
+  assert.ok(titles.includes('implement quality loop'));
+});
+
+test('short search series merges into one joined-title block', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startMin, endMin) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {},
+  });
+  // Google 2min -> Edge 2.5min -> Google 1.5min: one row.
+  const {blocks} = makeBlocks([
+    rec('Slack', 0, 10),
+    rec('Google', 10, 12), rec('Edge', 12, 14.5), rec('Google', 14.5, 16),
+    rec('Slack', 16, 30),
+  ], {deviceType: 'phone'});
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Slack', 'Google, Edge', 'Slack']);
+  assert.equal(blocks[1].active_ms, 6 * 60000);
+  assert.deepEqual(blocks[1].apps, ['Google', 'Edge']);
+  assert.deepEqual(blocks[1].detours.map((d) => d.app),
+      ['Google', 'Edge', 'Google']);
+  // A long stretch breaks the series; intentional Edge stays alone.
+  const long = makeBlocks([
+    rec('Google', 0, 2), rec('Edge', 2, 12), rec('Google', 12, 14),
+  ], {deviceType: 'phone'}).blocks;
+  assert.deepEqual(long.map((b) => b.app), ['Google', 'Edge', 'Google']);
+  // Non-search app between short searches breaks the series.
+  const broken = makeBlocks([
+    rec('Google', 0, 2), rec('Slack', 2, 12), rec('Edge', 12, 14),
+  ], {deviceType: 'phone'}).blocks;
+  assert.deepEqual(broken.map((b) => b.app), ['Google', 'Slack', 'Edge']);
+  // A lone short search stretch keeps ordinary detour behaviour.
+  const lone = makeBlocks([
+    rec('Slack', 0, 10), rec('Google', 10, 11), rec('Slack', 11, 30),
+  ], {deviceType: 'phone'}).blocks;
+  assert.deepEqual(lone.map((b) => b.app), ['Slack']);
+});
+
+test('short work/personal communication series merge, never cross', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startMin, endMin) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {},
+  });
+  const {blocks} = makeBlocks([
+    rec('Unity', 0, 10),
+    // Work series: Slack -> Gmail -> Docs, each <3min.
+    rec('Slack', 10, 12), rec('Gmail', 12, 13.5), rec('Docs', 13.5, 15),
+    // Personal series right after: must not merge with work.
+    rec('LINE', 15, 17), rec('Bumble', 17, 19.5),
+    rec('Unity', 19.5, 40),
+  ], {deviceType: 'phone'});
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Unity', 'Slack, Gmail, Docs', 'LINE, Bumble', 'Unity']);
+  assert.equal(blocks[1].active_ms, 5 * 60000);
+  assert.equal(blocks[2].active_ms, 4.5 * 60000);
+});
+
+test('brief Edge hop bridges a work series, personal does not', () => {
+  const base = Date.parse('2026-12-18T12:00:00+09:00');
+  const rec = (app, startMin, endMin) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start_ms: base + startMin * 60000, end_ms: base + endMin * 60000,
+    app, title: null, domain: null, project: null,
+    input_active: true, passive: false, meta: {},
+  });
+  const {blocks} = makeBlocks([
+    rec('Slack', 0, 1), rec('Edge', 1, 1.2), rec('Gmail', 1.2, 2.5),
+    rec('LINE', 2.5, 3.5), rec('Slack', 3.5, 4.5), rec('Gmail', 4.5, 5.5),
+  ], {deviceType: 'phone'});
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Slack, Gmail', 'LINE', 'Slack, Gmail']);
 });

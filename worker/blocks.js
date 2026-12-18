@@ -21,8 +21,8 @@
  *      trimmed retroactively (the whole stretch, not just past 5min).
  *      Passive activity (Claude running, audio, calls) is kept. Phone
  *      sessions already end at screen-off, so no AFK trim there.
- *   3. classification by regex rules, project > domain > app > title
- *   4. block formation per device: <= 5s noise dropped; same-app
+ *   3. block formation per device: foreground < 10s dropped
+ *      (detail-layer points exempt); same-app
  *      reappearance merges across a gap <= 10min only when the gap is
  *      idle/afk/screen-off or unknown-but-short; detours < 2min fold
  *      into a neighbouring block's notes; >= 2min is its own block.
@@ -31,10 +31,10 @@
  *      never happen again — see the regression tests).
  *   5. session boundaries: > 15min gap = device session boundary,
  *      > 30min = working-sphere boundary.
- *   6. detour candidates: A-B-A return pattern + B's category differs
- *      from the dominant category of the preceding 30min (the anchor),
- *      unless a rescue rule exempts B (e.g. buying parts on Amazon).
- *      Labelled candidate only, never asserted.
+ *   6. detour candidates: A-B-A return pattern with B independent.
+ *      Labelled candidate only, never asserted. Overlapping blocks
+ *      resolve to the dominant app by active time; the weaker one
+ *      survives as a detour note in the description.
  *
  * Span vs active (section 14): a block's span (end-start, including
  * merged idle gaps and folded detours) and its active time (union of
@@ -52,94 +52,24 @@ export const DEFAULT_OPTIONS = {
   sessionGapMs: 15 * 60_000,
   sphereGapMs: 30 * 60_000,
   anchorWindowMs: 30 * 60_000,
-  // Semantic merge (2026-12-18): adjacent blocks of the same
-  // activity category merge across gaps up to this long.
-  categoryMergeGapMs: 20 * 60_000,
   // Edge foreground at/above this active time is intentional use
   // (2026-12-18): it stays an independent block, never folded into
-  // or merged with neighbouring category blocks. Shorter Edge
+  // or merged with neighbouring blocks. Shorter Edge
   // stretches fold/merge as before. 5min matches the AFK/absorb
   // threshold already used in this pipeline.
   edgeIndependentMs: 5 * 60_000,
+  // Foreground shorter than this is not something Takuma did;
+  // it is not recorded as a block at all (2026-12-18).
+  minForegroundMs: 10_000,
+  // A sequence of short (< 3min each) search/browser stretches
+  // (Google app -> Edge -> ...) is one search activity, not
+  // fragments (2026-12-18): consecutive such segments merge into
+  // one block titled with the joined app names, e.g.
+  // "Google, Edge". Gaps between them must also be short.
+  searchSeriesMaxMs: 3 * 60_000,
+  searchSeriesGapMs: 2 * 60_000,
   // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
   deviceType: 'pc',
-};
-
-/**
- * Default classification rules. A rule matches when its pattern matches
- * the named field; fields are tried in project > domain > app > title
- * order, rules within a field in array order (higher `priority` first).
- * `rescue: true` exempts a match from detour-candidate labelling
- * (section 7 step 6 keyword rescue). This is a starting set, meant to
- * be edited as the user's own rules accumulate; callers may pass their
- * own array via options.rules.
- */
-export const DEFAULT_RULES = [
-  {field: 'project', pattern: 'example-project', category: 'example-project'},
-  {field: 'domain', pattern: '(^|\\.)amazon\\.', category: 'shopping'},
-  {
-    field: 'domain',
-    pattern: '(^|\\.)youtube\\.|(^|\\.)youtu\\.be$',
-    category: 'watching',
-  },
-  {field: 'domain', pattern: 'github\\.com$', category: 'making'},
-  {field: 'domain', pattern: 'docs\\.google\\.com$', category: 'making'},
-  {field: 'app', pattern: 'unity', category: 'making'},
-  {
-    field: 'app',
-    pattern: 'code|visual studio|intellij|android studio',
-    category: 'making',
-  },
-  // Life units derived from 2026-12-17/18 records (DESIGN s20):
-  // lab contact and personal contact are different boundaries;
-  // transit apps mark movement, clock/alexa/sleep mark rhythm.
-  {field: 'app', pattern: '平戸バス|乗換|maps|transit', category: 'move'},
-  {
-    field: 'app',
-    pattern: 'clock|alexa|sleep|health|settings|files|play services',
-    category: 'rhythm',
-  },
-  {field: 'app', pattern: 'line|bumble|tinder|pairs', category: 'personal'},
-  {
-    field: 'app',
-    pattern: 'slack|discord|teams',
-    category: 'lab',
-  },
-  {
-    field: 'app',
-    pattern: 'screentime bridge|nutrition bridge|activity log',
-    category: 'making',
-  },
-  {field: 'app', pattern: 'chrome|edge|firefox|safari', category: 'research'},
-  {field: 'app', pattern: 'claude code', category: 'making'},
-  {field: 'app', pattern: '\\bmuse\\b', category: 'dialogue'},
-  {field: 'app', pattern: 'gmail|mail|calendar|drive|sheets|slides|notion|bank|証券|paypay|wallet', category: 'check'},
-  {field: 'app', pattern: 'docs', category: 'making'},
-  {field: 'app', pattern: 'youtube|netflix|prime video|hulu|twitch', category: 'watching'},
-  {field: 'app', pattern: 'spotify|apple music|youtube music', category: 'music'},
-  {field: 'app', pattern: 'zoom|meet|webex', category: 'lab'},
-  {field: 'app', pattern: 'google$', category: 'research'},
-  {field: 'domain', pattern: 'spotify\\.|music\\.', category: 'music'},
-  {field: 'domain', pattern: 'wikipedia|scholar|arxiv|qiita|zenn', category: 'study'},
-  {field: 'title', pattern: 'amazon', category: 'shopping'},
-];
-
-/** Display labels for activity categories (calendar titles). */
-export const CATEGORY_LABELS = {
-  making: '制作・作業',
-  dialogue: '相談・対話',
-  research: '調べもの',
-  watching: '動画視聴',
-  music: '音楽',
-  lab: '研究室・連絡',
-  personal: '私的連絡',
-  check: '確認・手続き',
-  move: '移動',
-  rhythm: '生活リズム',
-  study: '学習',
-  shopping: '買い物',
-  game: 'ゲーム',
-  other: 'その他',
 };
 
 /** Kinds that mark known non-activity rather than activity itself. */
@@ -207,6 +137,57 @@ function isLauncherRecord(r, opts) {
 }
 
 /**
+ * Android system intrusions (notification shade, permission
+ * dialogs, installers, choosers) are forced on the user, not
+ * foreground activity he chose (2026-12-18). They form no block;
+ * the time reads as a home gap. Matched by package or label,
+ * overridable via options.systemPackages / options.systemApps.
+ */
+export const DEFAULT_SYSTEM_PACKAGES = [
+  'com.android.systemui',
+  'com.google.android.permissioncontroller',
+  'com.android.permissioncontroller',
+  'com.google.android.packageinstaller',
+  'com.android.packageinstaller',
+  'com.android.intentresolver',
+  'com.google.android.gms', // Google Play services
+  'com.google.android.gsf', // Google Services Framework
+  'com.google.android.configupdater',
+  'com.google.android.captiveportallogin',
+  'com.android.captiveportallogin',
+  'com.google.android.documentsui', // file picker
+  'com.android.documentsui',
+  'com.google.android.apps.wellbeing',
+  'com.android.bluetooth',
+  'com.android.nfc',
+  'com.android.printspooler',
+  'com.google.android.apps.restore',
+  'com.google.android.apps.setupwizard',
+  'com.android.emergency',
+  'com.google.android.safetycenter.resources',
+];
+export const DEFAULT_SYSTEM_APPS = [
+  'System UI', 'Permission controller', 'Package installer',
+  'Android System', 'Intent Resolver', 'Google Play services',
+  'Google Services Framework', 'Files', 'Bluetooth', 'NFC Service',
+];
+
+/**
+ * Whether a normalized record is an Android system intrusion.
+ * @param {!Object} r Normalized record.
+ * @param {!Object} opts Options (systemPackages/systemApps).
+ * @return {boolean}
+ */
+function isSystemIntrusion(r, opts) {
+  const packages = opts.systemPackages || DEFAULT_SYSTEM_PACKAGES;
+  const pkg = (r.meta && typeof r.meta.package === 'string') ?
+      r.meta.package : r.title;
+  if (pkg && packages.includes(pkg)) return true;
+  const apps = opts.systemApps || DEFAULT_SYSTEM_APPS;
+  return Boolean(r.app && apps.includes(r.app));
+}
+
+/**
  * Parses a time given as epoch ms, epoch seconds (small numbers are
  * still treated as ms — callers must not pass seconds), or ISO string.
  * @param {*} value
@@ -219,6 +200,37 @@ function parseTimeMs(value) {
     return Number.isNaN(ms) ? null : ms;
   }
   return null;
+}
+
+const TRIVIAL_ACKS = new Set([
+  'ok', 'okay', 'yes', 'no', 'y', 'n', 'thanks', 'thank you',
+  'はい', 'うん', 'おけ', '了解', 'りょうかい', 'ありがとう',
+  'ありがとうございます', 'お願いします', 'おねがいします',
+  'やって', '続けて', 'つづけて',
+]);
+
+/**
+ * Whether a Claude Code prompt head is trivial (slash command,
+ * shell escape, bare path/URL, acknowledgement). Title quality was
+ * enforced only at capture; historical trivial titles (e.g. /exit)
+ * leaked into calendar titles (POOGI 2026-12-18). Presentation
+ * filters them too, so old records need no re-harvest to display
+ * cleanly. Mirrors isTrivialTitle in index.js (ingest backfill).
+ * @param {?string} title
+ * @return {boolean}
+ */
+export function isTrivialTitle(title) {
+  if (!title) return true;
+  const line = title.trim();
+  if (!line || line.startsWith('<') || line.startsWith('!')) return true;
+  if (/^\/[A-Za-z][\w-]*(\s+\S.*)?$/.test(line)) return true;
+  if (/^(?:\/|~\/|\.\/|\.\.\/|[A-Za-z]:[\\/])\S*$/.test(line)) return true;
+  if (/^https?:\/\/\S+$/.test(line)) return true;
+  if (/^[\w.-]+\.[A-Za-z0-9]{1,8}$/.test(line)) return true;
+  const normalized = line
+      .replace(/^[。.!！?？、,\s　]+|[。.!！?？、,\s　]+$/g, '')
+      .toLowerCase();
+  return TRIVIAL_ACKS.has(normalized) || normalized.length <= 2;
 }
 
 /**
@@ -239,7 +251,10 @@ function normalizeRecord(r) {
     start_ms: startMs,
     end_ms: endMs,
     app: typeof r.app === 'string' && r.app ? r.app : null,
-    title: typeof r.title === 'string' && r.title ? r.title : null,
+    // Trivial Claude prompt heads never reach titles/detours.
+    title: typeof r.title === 'string' && r.title &&
+        !(r.app === 'Claude Code' && isTrivialTitle(r.title)) ?
+        r.title : null,
     domain: typeof r.domain === 'string' && r.domain ? r.domain : null,
     project: typeof r.project === 'string' && r.project ? r.project : null,
     // D1 stores booleans as 0/1/null; accept all spellings.
@@ -284,36 +299,6 @@ function unionMs(intervals) {
     }
   }
   return total + (curEnd - curStart);
-}
-
-/**
- * Classifies one record/segment by regex rules.
- * Field order project > domain > app > title; within a field, higher
- * priority first, then array order.
- * @param {!Object} rec Fields project/domain/app/title.
- * @param {!Array<!Object>=} rules Rule array (default DEFAULT_RULES).
- * @return {{category: ?string, rescue: boolean, matched_field: ?string}}
- */
-export function classifyRecord(rec, rules = DEFAULT_RULES) {
-  for (const field of ['project', 'domain', 'app', 'title']) {
-    const value = rec[field];
-    if (!value) continue;
-    const fieldRules = rules
-        .filter((rule) => rule.field === field)
-        .sort((a, b) => (b.priority || 0) - (a.priority || 0));
-    for (const rule of fieldRules) {
-      const re = rule.pattern instanceof RegExp ?
-          rule.pattern : new RegExp(rule.pattern, 'i');
-      if (re.test(value)) {
-        return {
-          category: rule.category,
-          rescue: Boolean(rule.rescue),
-          matched_field: field,
-        };
-      }
-    }
-  }
-  return {category: null, rescue: false, matched_field: null};
 }
 
 /**
@@ -365,6 +350,48 @@ function mergeAllowed(gapMs, gapKind, opts) {
   return MERGEABLE_GAP_KINDS.has(gapKind) || gapKind === 'unknown';
 }
 
+
+/**
+ * Daily-report context from meta.context (Claude Code cwd, prompt
+ * heads, files), validated and capped. Legacy tools/commands in
+ * stored records are dropped here and never displayed.
+ * @param {!Object} meta
+ * @return {?Object}
+ */
+function contextFromMeta(meta) {
+  const c = meta && meta.context;
+  if (!c || typeof c !== 'object') return null;
+  const strings = (v, cap) => Array.isArray(v) ?
+      v.filter((x) => typeof x === 'string' && x).slice(0, cap) : [];
+  const context = {
+    cwd: typeof c.cwd === 'string' && c.cwd ? c.cwd : null,
+    prompts: strings(c.prompts, 12),
+    prompt_count: typeof c.prompt_count === 'number' ?
+        c.prompt_count : null,
+    files: strings(c.files, 20),
+  };
+  return (context.cwd || context.prompts.length ||
+      context.files.length) ?
+      context : null;
+}
+
+/** Merges src context into dst (union of prompt/file lists). */
+function mergeContext(dst, src) {
+  if (!src) return dst;
+  if (!dst) return src;
+  if (!dst.cwd) dst.cwd = src.cwd;
+  for (const key of ['prompts', 'files']) {
+    for (const item of src[key] || []) {
+      if (!dst[key].includes(item)) dst[key].push(item);
+    }
+  }
+  dst.prompts = dst.prompts.slice(0, 12);
+  dst.files = dst.files.slice(0, 20);
+  dst.prompt_count = Math.max(dst.prompt_count || 0,
+      src.prompt_count || 0, dst.prompts.length) || null;
+  return dst;
+}
+
 /**
  * Builds a segment (pre-block unit) from one normalized record.
  * @param {!Object} r
@@ -393,6 +420,7 @@ function segmentFrom(r) {
     // sessions vanished and only plain hook blocks remained).
     passive: r.passive || r.app === 'Claude Code',
     meta: r.meta,
+    context: contextFromMeta(r.meta),
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
     detours: [],
@@ -414,7 +442,7 @@ function activeMs(seg) {
  * Whether a segment/block is a protected independent Edge stretch:
  * foreground (non-passive) Edge with at least edgeIndependentMs of
  * active time. Such blocks are not folded into, absorbed by, or
- * semantically merged with neighbours, and detours are not folded
+ * merged with neighbours, and detours are not folded
  * into them either, so their boundaries stay as recorded.
  * @param {!Object} seg
  * @param {!Object} opts
@@ -567,7 +595,8 @@ function mergeSameApp(segments, gapMarkers, opts) {
   const out = [];
   for (const seg of segments) {
     const last = out[out.length - 1];
-    if (last && identityKey(last) === identityKey(seg)) {
+    if (last && !last.search_series && !seg.search_series &&
+        identityKey(last) === identityKey(seg)) {
       const gapMs = seg.start_ms - last.end_ms;
       const gapKind = classifyGap(last.end_ms, seg.start_ms, gapMarkers);
       if (mergeAllowed(gapMs, gapKind, opts)) {
@@ -581,6 +610,7 @@ function mergeSameApp(segments, gapMarkers, opts) {
         for (const t of seg.media_titles || []) {
           if (!last.media_titles.includes(t)) last.media_titles.push(t);
         }
+        last.context = mergeContext(last.context, seg.context);
         last.passive = last.passive && seg.passive;
         continue;
       }
@@ -596,6 +626,7 @@ function mergeSameApp(segments, gapMarkers, opts) {
  * @param {!Object} src
  */
 function mergeTitles(dst, src) {
+  dst.context = mergeContext(dst.context, src.context);
   for (const t of src.titles || []) {
     if (!dst.titles.includes(t)) dst.titles.push(t);
   }
@@ -613,12 +644,175 @@ function detourNote(seg) {
   return {
     app: seg.app,
     domain: seg.domain,
-    category: seg.category ?? null,
     start_ms: seg.start_ms,
     end_ms: seg.end_ms,
     active_ms: activeMs(seg),
+    // Title detail survives folding so calendar.js can rank
+    // weak-but-important items (Claude prompt, media title) for
+    // the event title even when another app dominates the block.
+    title: (seg.media_titles || []).find((t) => t) ||
+        (seg.app === 'Claude Code' ?
+          (seg.titles || []).find((t) => t) : null) || null,
     detour_candidate: false,
   };
+}
+
+/**
+ * Short-stretch series (2026-12-18): a sequence of short
+ * (< 3min each) stretches within one series is one activity
+ * spilling across apps, not fragments. Series never merge with
+ * each other — work communication and personal communication
+ * stay separate rows even back to back. Matched by app label
+ * (or search-engine domain for the search series). Overridable
+ * via options.series (array of {name, apps}).
+ */
+export const DEFAULT_SERIES = [
+  {
+    name: 'search',
+    apps: [
+      'Google', 'Google Search', 'Search', 'Edge', 'Microsoft Edge',
+      'Chrome', 'Google Chrome', 'Firefox', 'Safari', 'Brave',
+      'DuckDuckGo', 'Bing', 'Yahoo', 'Opera', 'Vivaldi', 'Arc',
+      'Samsung Internet',
+    ],
+  },
+  {
+    name: 'work-communication',
+    apps: [
+      'Slack', 'Gmail', 'Docs', 'Google Docs', 'Sheets',
+      'Google Sheets', 'Slides', 'Google Slides', 'Drive',
+      'Google Drive', 'Microsoft Teams', 'Teams', 'Google Chat',
+      'Chatwork', 'Outlook', 'Google Calendar', 'Calendar',
+    ],
+  },
+  {
+    name: 'personal-communication',
+    apps: [
+      'LINE', 'Bumble', 'Messenger', 'Facebook Messenger',
+      'WhatsApp', 'Telegram', 'Signal', 'Discord', 'Instagram',
+      'Threads', 'X', 'Twitter',
+    ],
+  },
+];
+const SEARCH_DOMAIN =
+    /(^|\.)(google\.[a-z.]+|bing\.com|duckduckgo\.com|search\.yahoo\.[a-z.]+|yahoo\.co\.jp|ecosia\.org|startpage\.com|brave\.com)$/i;
+
+/**
+ * Series name for a short foreground segment, or null when the
+ * segment is long, passive, or in no series.
+ * @param {!Object} seg
+ * @param {!Object} opts
+ * @return {?string}
+ */
+function shortSeriesOf(seg, opts) {
+  if (seg.passive || activeMs(seg) >= opts.searchSeriesMaxMs) {
+    return null;
+  }
+  const series = opts.series || DEFAULT_SERIES;
+  const app = seg.app ? seg.app.trim().toLowerCase() : null;
+  for (const s of series) {
+    if (app && s.apps.some((a) => a.toLowerCase() === app)) {
+      return s.name;
+    }
+  }
+  if (seg.domain && SEARCH_DOMAIN.test(seg.domain)) return 'search';
+  return null;
+}
+
+/**
+ * Step 4a2: merge a sequence of short same-series segments into
+ * one block titled with the joined app names in order of first
+ * appearance ("Google, Edge", "Slack, Gmail", "LINE, Bumble").
+ * Constituents survive as detour notes so the description still
+ * shows each stretch. Runs before detour folding, which would
+ * otherwise scatter the fragments into neighbours. A lone short
+ * stretch is untouched (ordinary detour rules apply), a long
+ * (>= 3min) stretch breaks the series (intentional Edge stays
+ * independent), and a different series breaks it too.
+ * @param {!Array<!Object>} segments Sorted.
+ * @param {!Array<!Object>} gapMarkers
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function mergeShortSeries(segments, gapMarkers, opts) {
+  const out = [];
+  let i = 0;
+  while (i < segments.length) {
+    const series = shortSeriesOf(segments[i], opts);
+    if (!series) {
+      out.push(segments[i]);
+      i += 1;
+      continue;
+    }
+    const run = [segments[i]];
+    const bridges = [];
+    let j = i + 1;
+    while (j < segments.length) {
+      // A brief search/browser hop (e.g. Edge for 12s between
+      // Slack and Gmail) bridges a work/personal series without
+      // breaking it; work and personal never bridge each other.
+      let next = j;
+      if (shortSeriesOf(segments[j], opts) !== series) {
+        if (series !== 'search' &&
+            shortSeriesOf(segments[j], opts) === 'search' &&
+            activeMs(segments[j]) < 60_000 &&
+            j + 1 < segments.length &&
+            shortSeriesOf(segments[j + 1], opts) === series) {
+          bridges.push(segments[j]);
+          next = j + 1;
+        } else {
+          break;
+        }
+      }
+      const gapMs = segments[next].start_ms - run[run.length - 1].end_ms;
+      const gapKind = classifyGap(
+          run[run.length - 1].end_ms, segments[next].start_ms, gapMarkers);
+      if (gapMs > opts.searchSeriesGapMs || gapKind === 'sleep') break;
+      run.push(segments[next]);
+      j = next + 1;
+    }
+    if (run.length < 2) {
+      out.push(segments[i]);
+      i += 1;
+      continue;
+    }
+    const apps = [];
+    for (const seg of run) {
+      if (seg.app && !apps.includes(seg.app)) apps.push(seg.app);
+    }
+    const merged = {
+      ...run[0],
+      app: apps.join(', '),
+      apps,
+      series,
+      // Joined title carries the meaning; a single domain/project
+      // would mislabel the whole series.
+      domain: null,
+      project: null,
+      title: null,
+      start_ms: Math.min(...run.map((s) => s.start_ms)),
+      end_ms: Math.max(...run.map((s) => s.end_ms)),
+      intervals: run.flatMap((s) => s.intervals),
+      flood_ms: run.reduce((sum, s) => sum + (s.flood_ms || 0), 0),
+      titles: [],
+      media_titles: [],
+      detours: [],
+      passive: false,
+      search_series: true,
+    };
+    for (const seg of run) {
+      merged.detours.push(detourNote(seg), ...seg.detours);
+      mergeTitles(merged, seg);
+    }
+    for (const seg of bridges) {
+      merged.detours.push(detourNote(seg), ...seg.detours);
+      merged.end_ms = Math.max(merged.end_ms, seg.end_ms);
+    }
+    merged.detours.sort((a, b) => a.start_ms - b.start_ms);
+    out.push(merged);
+    i = j;
+  }
+  return out;
 }
 
 /**
@@ -641,7 +835,9 @@ function foldDetours(segments, gapMarkers, opts) {
     const cur = segments[i];
     const mid = segments[i + 1];
     const next = segments[i + 2];
-    if (mid && next && !isIndependentEdge(cur, opts) &&
+    if (mid && next && !cur.search_series && !mid.search_series &&
+        !next.search_series &&
+        !isIndependentEdge(cur, opts) &&
         identityKey(next) === identityKey(cur) &&
         mid.end_ms - mid.start_ms < opts.detourMaxMs &&
         mergeAllowed(next.start_ms - cur.end_ms,
@@ -656,6 +852,7 @@ function foldDetours(segments, gapMarkers, opts) {
       for (const t of next.media_titles || []) {
         if (!cur.media_titles.includes(t)) cur.media_titles.push(t);
       }
+      cur.context = mergeContext(cur.context, next.context);
       aba.push(cur);
       i += 3;
     } else {
@@ -667,9 +864,13 @@ function foldDetours(segments, gapMarkers, opts) {
   const out = [];
   for (let j = 0; j < aba.length; j++) {
     const block = aba[j];
-    const isShort = block.end_ms - block.start_ms < opts.detourMaxMs;
+    // A merged search series is one activity row even when its
+    // total span is short; do not fold it into a neighbour.
+    const isShort = !block.search_series &&
+        block.end_ms - block.start_ms < opts.detourMaxMs;
     const prev = out[out.length - 1];
-    if (isShort && prev && !isIndependentEdge(prev, opts) &&
+    if (isShort && prev && !prev.search_series &&
+        !isIndependentEdge(prev, opts) &&
         mergeAllowed(block.start_ms - prev.end_ms,
             classifyGap(prev.end_ms, block.start_ms, gapMarkers), opts)) {
       prev.detours.push(detourNote(block), ...block.detours);
@@ -682,7 +883,8 @@ function foldDetours(segments, gapMarkers, opts) {
     // the previous block is beyond the distance cap (e.g. a short
     // block right after waking folds into the morning block, never
     // across the sleep gap into last night's block).
-    if (isShort && next && !isIndependentEdge(next, opts) &&
+    if (isShort && next && !next.search_series &&
+        !isIndependentEdge(next, opts) &&
         next.end_ms - next.start_ms >= opts.detourMaxMs &&
         mergeAllowed(next.start_ms - block.end_ms,
             classifyGap(block.end_ms, next.start_ms, gapMarkers), opts)) {
@@ -708,173 +910,6 @@ function foldDetours(segments, gapMarkers, opts) {
 
 
 /**
- * Step 4c: semantic merge (2026-12-18, supersedes one-app-one-block
- * for the calendar): adjacent blocks whose activity category is the
- * same merge across gaps up to categoryMergeGapMs, so a stretch of
- * e.g. browsing across Edge and Google search reads as one event.
- * Constituents are kept in `parts` for the description; detail is
- * not lost. Unclassified blocks never merge semantically. The gap
- * cap keeps sleep-separated stretches apart.
- * @param {!Array<!Object>} blocks Sorted blocks.
- * @param {!Object} opts
- * @return {!Array<!Object>}
- */
-function semanticMerge(blocks, opts, gapMarkers = []) {
-  // Absorb a short intervening block between two same-category
-  // blocks (Slack -> Gmail 2min -> Slack reads as one stretch).
-  const absorbed = [];
-  for (let i = 0; i < blocks.length; i++) {
-    const prev = absorbed[absorbed.length - 1];
-    const cur = blocks[i];
-    const next = blocks[i + 1];
-    if (prev && next && prev.category && prev.category === next.category &&
-        !isIndependentEdge(prev, opts) && !isIndependentEdge(next, opts) &&
-        !isIndependentEdge(cur, opts) &&
-        !BOUNDARY_CATEGORIES.has(cur.category) &&
-        cur.category !== prev.category &&
-        activeMs(cur) < 5 * 60_000 &&
-        next.start_ms - prev.end_ms <= 30 * 60_000) {
-      prev.detours.push(detourNote(cur), ...cur.detours);
-      prev.end_ms = Math.max(prev.end_ms, cur.end_ms);
-      continue;
-    }
-    absorbed.push(cur);
-  }
-  blocks = absorbed;
-  const out = [];
-  for (const block of blocks) {
-    const last = out[out.length - 1];
-    if (last && last.category && block.category &&
-        !isIndependentEdge(last, opts) && !isIndependentEdge(block, opts) &&
-        last.category === block.category &&
-        block.start_ms - last.end_ms <= opts.categoryMergeGapMs &&
-        block.start_ms - last.end_ms > -opts.categoryMergeGapMs &&
-        !['afk', 'sleep', 'screen_off'].includes(
-            classifyGap(last.end_ms, block.start_ms, gapMarkers))) {
-      last.end_ms = Math.max(last.end_ms, block.end_ms);
-      last.intervals.push(...block.intervals);
-      last.flood_ms += block.flood_ms || 0;
-      last.detours.push(...block.detours);
-      mergeTitles(last, block);
-      if (!last.project && block.project) last.project = block.project;
-      last.parts.push(...(block.parts || [partOf(block)]));
-      last.passive = last.passive && block.passive;
-      continue;
-    }
-    block.parts = block.parts || [partOf(block)];
-    out.push(block);
-  }
-  return out;
-}
-
-/**
- * Categories that bound a stretch of life rather than interleaving
- * with work: personal contact, watching, movement and rhythm are
- * never absorbed into a neighbouring work sphere (2026-12-18 data:
- * Bumble folded into Slack, bus checks labelled generic life).
- */
-const BOUNDARY_CATEGORIES = new Set(
-    ['personal', 'watching', 'move', 'rhythm']);
-/** Categories that interleave inside one work sphere. */
-const SPHERE_CATEGORIES = new Set(
-    ['making', 'dialogue', 'research', 'lab', 'check', 'study']);
-
-/**
- * Step 4d: work-sphere merge. Real days interleave lab contact,
- * docs, search, AI dialogue and mail checks inside one stretch
- * (2026-12-18 12:09-13:51); category boundaries there are not life
- * boundaries. Adjacent sphere blocks merge across a gap <= 15min
- * when at least one side is a short interleaving piece (<10min
- * active) — two long stretches of different kinds stay separate.
- * Protected Edge and boundary categories break the sphere. The
- * merged category is the dominant one by active time; parts keep
- * the constituents for the description.
- * @param {!Array<!Object>} blocks
- * @param {!Object} opts
- * @param {!Array<!Object>} gapMarkers
- * @return {!Array<!Object>}
- */
-function sphereMerge(blocks, opts, gapMarkers = []) {
-  const out = [];
-  for (const block of blocks) {
-    const last = out[out.length - 1];
-    const gap = last ? block.start_ms - last.end_ms : Infinity;
-    if (last && SPHERE_CATEGORIES.has(last.category) &&
-        SPHERE_CATEGORIES.has(block.category) &&
-        !isIndependentEdge(last, opts) && !isIndependentEdge(block, opts) &&
-        gap <= 15 * 60_000 && gap > -15 * 60_000 &&
-        Math.min(activeMs(last), activeMs(block)) < 10 * 60_000 &&
-        block.end_ms - last.start_ms <= 3 * 3600_000 &&
-        !['afk', 'sleep', 'screen_off'].includes(
-            classifyGap(last.end_ms, block.start_ms, gapMarkers))) {
-      const dominant = activeMs(block) > activeMs(last) ? block : last;
-      last.category = dominant.category;
-      last.app = dominant.app;
-      if (!last.project && block.project) last.project = block.project;
-      last.end_ms = Math.max(last.end_ms, block.end_ms);
-      last.intervals.push(...block.intervals);
-      last.flood_ms += block.flood_ms || 0;
-      last.detours.push(...block.detours);
-      mergeTitles(last, block);
-      last.parts.push(...(block.parts || [partOf(block)]));
-      last.passive = last.passive && block.passive;
-      continue;
-    }
-    block.parts = block.parts || [partOf(block)];
-    out.push(block);
-  }
-  return out;
-}
-
-/**
- * Constituent summary of one pre-merge block for descriptions.
- * @param {!Object} seg
- * @return {!Object}
- */
-function partOf(seg) {
-  return {
-    app: seg.app,
-    domain: seg.domain,
-    start_ms: seg.start_ms,
-    end_ms: seg.end_ms,
-    active_ms: activeMs(seg),
-    detail: seg.project ||
-        (seg.media_titles || []).find((t) => t) ||
-        (seg.app === 'Claude Code' ?
-          (seg.titles || []).find((t) => t) : null) ||
-        seg.domain || null,
-  };
-}
-
-/**
- * Dominant category by active time among blocks overlapping a window.
- * @param {!Array<!Object>} blocks
- * @param {number} windowStart
- * @param {number} windowEnd
- * @return {?string}
- */
-function dominantCategory(blocks, windowStart, windowEnd) {
-  const totals = new Map();
-  for (const b of blocks) {
-    if (!b.category) continue;
-    const overlap = Math.min(b.end_ms, windowEnd) -
-        Math.max(b.start_ms, windowStart);
-    if (overlap > 0) {
-      totals.set(b.category, (totals.get(b.category) || 0) + overlap);
-    }
-  }
-  let best = null;
-  let bestMs = 0;
-  for (const [category, ms] of totals) {
-    if (ms > bestMs) {
-      best = category;
-      bestMs = ms;
-    }
-  }
-  return best;
-}
-
-/**
  * Steps 5-6: session/sphere boundaries and detour-candidate flags,
  * applied in place on the final block list.
  * @param {!Array<!Object>} blocks Sorted final blocks.
@@ -898,38 +933,59 @@ function annotateBlocks(blocks, gapMarkers, opts) {
     block.session_index = sessionIndex;
     block.sphere_index = sphereIndex;
     block.detour_candidate = false;
-    block.anchor_category = null;
   }
-  // A-B-A with B independent (>= detourMaxMs): candidate when B's
-  // category differs from the anchor (dominant category of the
-  // preceding anchorWindowMs) and no rescue rule exempted B.
+  // A-B-A with B independent (>= detourMaxMs): detour candidate.
   for (let i = 1; i + 1 < blocks.length; i++) {
     const a = blocks[i - 1];
     const b = blocks[i];
     const a2 = blocks[i + 1];
-    if (identityKey(a) !== identityKey(a2)) continue;
-    if (identityKey(a) === identityKey(b)) continue;
-    const anchor = dominantCategory(
-        blocks.slice(0, i), b.start_ms - opts.anchorWindowMs, b.start_ms);
-    b.anchor_category = anchor;
-    if (anchor && b.category && b.category !== anchor && !b.rescue) {
+    if (identityKey(a) === identityKey(a2) &&
+        identityKey(a) !== identityKey(b)) {
       b.detour_candidate = true;
     }
   }
-  // Folded detour notes inside an A-B-A block are candidates under
-  // the same anchor rule.
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i];
-    for (const note of block.detours) {
-      const anchor = dominantCategory(
-          blocks.slice(0, i + 1),
-          note.start_ms - opts.anchorWindowMs, note.start_ms);
-      if (anchor && note.category && note.category !== anchor) {
-        note.detour_candidate = true;
-        note.anchor_category = anchor;
+}
+
+/**
+ * Overlapping blocks: the dominant app wins. When two blocks
+ * overlap by at least half the weaker block's span, the one with
+ * more active time (foreground beats passive on a tie) stays as
+ * the calendar block and the weaker becomes a detour note in its
+ * description, so parallel detail is not lost. Protected Edge
+ * stretches are never the weaker side.
+ * @param {!Array<!Object>} blocks Sorted blocks.
+ * @param {!Object} opts
+ * @return {!Array<!Object>}
+ */
+function resolveDominant(blocks, opts) {
+  const strength = (b) => activeMs(b) * 2 + (b.passive ? 0 : 1);
+  const out = [];
+  for (const block of blocks) {
+    let absorbed = false;
+    for (const kept of out) {
+      const overlap = Math.min(kept.end_ms, block.end_ms) -
+          Math.max(kept.start_ms, block.start_ms);
+      if (overlap <= 0) continue;
+      const weakerSpan = Math.min(
+          kept.end_ms - kept.start_ms, block.end_ms - block.start_ms);
+      if (overlap < weakerSpan / 2) continue;
+      if (strength(block) > strength(kept) && !kept.search_series &&
+          !isIndependentEdge(kept, opts)) {
+        block.detours.push(detourNote(kept), ...kept.detours);
+        mergeTitles(block, kept);
+        out.splice(out.indexOf(kept), 1, block);
+      } else if (!block.search_series && !isIndependentEdge(block, opts)) {
+        kept.detours.push(detourNote(block), ...block.detours);
+        mergeTitles(kept, block);
+      } else {
+        continue;
       }
+      absorbed = true;
+      break;
     }
+    if (!absorbed) out.push(block);
   }
+  return out.sort((a, b) => a.start_ms - b.start_ms);
 }
 
 /**
@@ -942,12 +998,12 @@ function toBlock(seg) {
   const detourMs = seg.detours.reduce((sum, d) => sum + d.active_ms, 0);
   return {
     app: seg.app,
+    apps: seg.apps || null,
     title: seg.title,
     titles: seg.titles.slice(0, 20),
     media_titles: (seg.media_titles || []).slice(0, 20),
     domain: seg.domain,
     project: seg.project,
-    category: seg.category ?? null,
     start_ms: seg.start_ms,
     end_ms: seg.end_ms,
     start: new Date(seg.start_ms).toISOString(),
@@ -957,12 +1013,7 @@ function toBlock(seg) {
     passive: Boolean(seg.passive),
     detour_ms: detourMs,
     detours: seg.detours,
-    parts: (seg.parts || []).slice(0, 30),
-    detail: seg.project ||
-        (seg.media_titles || []).find((t) => t) ||
-        (seg.app === 'Claude Code' ?
-          (seg.titles || []).find((t) => t) : null) ||
-        seg.domain || null,
+    context: seg.context || null,
     gap_before_ms: seg.gap_before_ms ?? null,
     gap_before_kind: seg.gap_before_kind ?? null,
     session_index: seg.session_index ?? 0,
@@ -970,7 +1021,6 @@ function toBlock(seg) {
     is_session_start: Boolean(seg.is_session_start),
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
-    anchor_category: seg.anchor_category ?? null,
   };
 }
 
@@ -990,7 +1040,8 @@ function toBlock(seg) {
 export function computeCoverage(
     blocks, records, windowStartMs, windowEndMs, options = {}) {
   const normalized = (records || []).map(normalizeRecord).filter(Boolean)
-      .map((r) => isLauncherRecord(r, options) ? {...r, kind: 'home'} : r);
+      .map((r) => (isLauncherRecord(r, options) ||
+          isSystemIntrusion(r, options)) ? {...r, kind: 'home'} : r);
   const markers = normalized.filter((r) => GAP_KINDS.has(r.kind));
   const clip = (s, e) => [Math.max(s, windowStartMs),
     Math.min(e, windowEndMs)];
@@ -1045,14 +1096,12 @@ export function computeCoverage(
  * Main entry: records -> {blocks, coverage}.
  * @param {!Array<!Object>} records Raw records for ONE device.
  * @param {!Object=} options Overrides for DEFAULT_OPTIONS, plus:
- *     rules: classification rule array;
  *     windowStartMs/windowEndMs: coverage window (default: first
  *     record start to last record end).
  * @return {{blocks: !Array<!Object>, coverage: !Object}}
  */
 export function makeBlocks(records, options = {}) {
   const opts = {...DEFAULT_OPTIONS, ...options};
-  const rules = options.rules || DEFAULT_RULES;
   // Provisional (today) records must never stretch into the future:
   // an ongoing session closed at day end by a collector is capped at
   // run time, and records starting in the future are dropped.
@@ -1101,7 +1150,8 @@ export function makeBlocks(records, options = {}) {
   // form no block, gaps read as home (not unknown), and merges
   // across them obey the distance cap.
   for (let i = 0; i < deduped.length; i++) {
-    if (isLauncherRecord(deduped[i], opts)) {
+    if (isLauncherRecord(deduped[i], opts) ||
+        isSystemIntrusion(deduped[i], opts)) {
       deduped[i] = {...deduped[i], kind: 'home'};
     }
   }
@@ -1113,21 +1163,22 @@ export function makeBlocks(records, options = {}) {
   // 2. AFK trim.
   segments = afkTrim(segments, gapMarkers, opts);
   segments.sort((a, b) => a.start_ms - b.start_ms);
-  // 3. classification.
-  for (const seg of segments) {
-    const {category, rescue} = classifyRecord(seg, rules);
-    seg.category = (seg.media_titles || []).length ? 'watching' : category;
-    seg.rescue = rescue;
-  }
-  // 4. noise drop, same-app merge, detour folding. Merge/fold can
+  // 3. noise drop, same-app merge, detour folding. Merge/fold can
   // create new same-app adjacencies, so run merge once more after.
   segments = mergeSameApp(segments, gapMarkers, opts);
-  segments = segments.filter(
-      (seg) => seg.end_ms - seg.start_ms > opts.noiseMs);
+  segments = segments.filter((seg) => {
+    // Detail-layer points (Claude prompt heads, media titles) may
+    // be shorter; everything else needs >= 10s of active time.
+    if ((seg.media_titles || []).length || seg.app === 'Claude Code') {
+      return seg.end_ms - seg.start_ms > opts.noiseMs ||
+          (seg.titles || []).length > 0;
+    }
+    return activeMs(seg) >= opts.minForegroundMs;
+  });
+  segments = mergeShortSeries(segments, gapMarkers, opts);
   segments = foldDetours(segments, gapMarkers, opts);
   segments = mergeSameApp(segments, gapMarkers, opts);
-  segments = semanticMerge(segments, opts, gapMarkers);
-  segments = sphereMerge(segments, opts, gapMarkers);
+  segments = resolveDominant(segments, opts);
   segments.sort((a, b) => a.start_ms - b.start_ms);
   // 5-6. sessions + detour candidates.
   annotateBlocks(segments, gapMarkers, opts);

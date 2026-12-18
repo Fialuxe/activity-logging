@@ -14,7 +14,14 @@ or a failed POST never loses the record: the next hook call flushes it,
 and the server deduplicates by idempotency_key.
 
 Privacy (DESIGN.md section 9): only the first substantive line of a
-prompt, truncated to 60 characters, is recorded as the record title
+prompt, truncated to 60 characters, is recorded as the record title,
+plus daily-report context in meta.context (cwd, substantive prompt
+heads capped at 12, and in the harvester touched file basenames).
+When/how long is the block time, who is the device/agent, and what
+is cwd/project + prompts + files; tool names and commands are not
+recorded.
+No full prompt/response bodies; exclude_patterns and secret-like
+redaction apply to every context string.
 (the calendar label "Claude Code: <title>"). Slash commands, shell
 escapes, bare paths/URLs, and short acknowledgements are skipped, so
 a session that starts with "/exit" or "!build.sh" is titled by its
@@ -232,6 +239,55 @@ def prompt_head(text: Any, config: dict[str, Any]) -> str | None:
     return head[:PROMPT_HEAD_MAX_CHARS]
 
 
+CONTEXT_MAX_PROMPTS = 12
+CONTEXT_MAX_FILES = 20
+_SECRET_RE = re.compile(
+    r"(?i)(token|password|passwd|secret|api[_-]?key|authorization)"
+    r"(\s*[:=]\s*|\s+)(\S+)")
+_BEARER_RE = re.compile(r"(?i)bearer\s+\S+")
+
+
+def clean_context_text(text: Any, config: dict[str, Any],
+                       max_chars: int = 80) -> str | None:
+    """One-line context string, exclude-checked and secret-redacted."""
+    if not config.get("capture_prompt_head", True):
+        return None
+    if not isinstance(text, str):
+        return None
+    line = " ".join(text.split())
+    if not line:
+        return None
+    lowered = line.lower()
+    for pattern in config.get("exclude_patterns") or []:
+        if pattern.lower() in lowered:
+            return None
+    line = _BEARER_RE.sub("Bearer [redacted]", line)
+    line = _SECRET_RE.sub(r"\1\2[redacted]", line)
+    return line[:max_chars]
+
+
+def make_context(cwd: Any, prompts: list[str],
+                 files: list[str] | None = None) -> dict[str, Any]:
+    """Daily-report context dict; empty fields omitted."""
+    context: dict[str, Any] = {}
+    if isinstance(cwd, str) and cwd:
+        context["cwd"] = cwd
+    seen: list[str] = []
+    for head in prompts:
+        if head and head not in seen:
+            seen.append(head)
+    if seen:
+        context["prompts"] = seen[:CONTEXT_MAX_PROMPTS]
+        context["prompt_count"] = len(seen)
+    if files:
+        uniq = []
+        for name in files:
+            if name and name not in uniq:
+                uniq.append(name)
+        context["files"] = uniq[:CONTEXT_MAX_FILES]
+    return context
+
+
 def isoformat(moment: datetime.datetime) -> str:
     """Formats an aware datetime as ISO 8601 with milliseconds and offset."""
     return moment.isoformat(timespec="milliseconds")
@@ -391,6 +447,7 @@ def build_record_for_event(
     if not isinstance(session_id, str) or not session_id:
         session_id = "unknown"
     project = project_name(payload.get("cwd"))
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     meta: dict[str, Any] = {"event": event, "session_id": session_id}
     now_iso = isoformat(now)
 
@@ -398,13 +455,22 @@ def build_record_for_event(
         title = prompt_head(payload.get("prompt"), config)
         with file_lock(state_path.with_suffix(".lock")):
             state = read_state(state_path)
+            prior = state.get(session_id) or {}
+            prompts = list(prior.get("prompts") or [])
+            if title and title not in prompts:
+                prompts.append(title)
             state[session_id] = {
                 "prompt_start": now_iso,
                 "project": project,
+                "cwd": cwd or prior.get("cwd"),
                 "title": title,
+                "prompts": prompts[-CONTEXT_MAX_PROMPTS:],
                 "updated_ts": now.timestamp(),
             }
             write_state(state_path, state, now.timestamp())
+        context = make_context(cwd, prompts)
+        if context:
+            meta["context"] = context
         return make_record(
             device, "prompt", now, now, project,
             passive=False, input_active=True, meta=meta,
@@ -416,6 +482,7 @@ def build_record_for_event(
     if event == "Stop":
         prompt_start = None
         title = None
+        prompts = []
         with file_lock(state_path.with_suffix(".lock")):
             state = read_state(state_path)
             entry = state.pop(session_id, None)
@@ -426,6 +493,13 @@ def build_record_for_event(
                     project = entry.get("project")
                 if isinstance(entry.get("title"), str):
                     title = entry["title"]
+                prompts = [h for h in (entry.get("prompts") or [])
+                           if isinstance(h, str)]
+                if not cwd and isinstance(entry.get("cwd"), str):
+                    cwd = entry["cwd"]
+        context = make_context(cwd, prompts)
+        if context:
+            meta["context"] = context
         if prompt_start is not None and prompt_start <= now:
             return make_record(
                 device, "session", prompt_start, now, project,

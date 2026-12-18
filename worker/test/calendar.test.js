@@ -155,7 +155,7 @@ test('enabled sync inserts blocks with marker + active time, and ' +
   assert.ok(decodeURIComponent(listCall.url).includes(
       'activityLogMarker=activity-log:win-home:2026-12-17'));
   const [unityEvent] = [...mock.events.values()];
-  assert.equal(unityEvent.summary, '制作・作業');
+  assert.equal(unityEvent.summary, 'Unity');
   assert.match(unityEvent.description, /実利用 55分/);
   assert.match(unityEvent.description, /↪ amazon\.co\.jp 1分/);
   assert.match(unityEvent.description,
@@ -258,7 +258,7 @@ test('eventBodyForBlock: media title in summary, window title stays out', () => 
   const body = eventBodyForBlock('android', DATE, block(0, 30, 'Edge', {
     media_titles: ['Some Video'],
   }));
-  assert.equal(body.summary, '動画視聴：Some Video');
+  assert.equal(body.summary, 'Edge: Some Video');
   assert.ok(!body.description.includes('Secret window title'));
 });
 
@@ -322,3 +322,58 @@ test('regression: legacy millisecond block key is kept by content',
       assert.equal(result.inserted.length, 0);
       assert.equal(result.deleted.length, 0);
     });
+
+test('title importance: weak Claude/media/message outranks detail', () => {
+  const edge = eventBodyForBlock('android', DATE, block(0, 60, 'Edge', {
+    detours: [{app: 'Claude Code', title: 'ship it',
+      active_ms: 1 * MIN, detour_candidate: false}],
+  }));
+  assert.equal(edge.summary, 'Edge: ship it');
+  const pay = eventBodyForBlock('android', DATE, block(0, 60, 'Chrome', {
+    domain: 'example.com',
+    detours: [{app: 'PayPay', active_ms: 30_000,
+      detour_candidate: false}],
+  }));
+  assert.equal(pay.summary, 'Chrome: PayPay');
+  const plain = eventBodyForBlock('android', DATE, block(0, 60, 'Edge'));
+  assert.equal(plain.summary, 'Edge');
+  assert.equal(plain.colorId, '7');
+  assert.notEqual(eventBodyForBlock('android', DATE,
+      block(0, 60, 'Muse')).colorId, '1');
+});
+
+test('eventBodyForBlock: Claude context in description, not title', () => {
+  const body = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {
+        titles: ['表示を直して'],
+        project: 'activity-logging',
+        context: {
+          cwd: '/Users/u/activity-logging',
+          prompts: ['表示を直して', 'テストも足して'],
+          prompt_count: 2,
+          tools: {Edit: 3, Bash: 1},
+          files: ['blocks.js', 'calendar.js'],
+          commands: ['node --test'],
+        },
+      }));
+  assert.equal(body.summary, 'Claude Code: 表示を直して');
+  assert.match(body.description, /作業ディレクトリ: \/Users\/u\/activity-logging/);
+  assert.match(body.description, /- テストも足して/);
+  assert.match(body.description, /触ったファイル: blocks\.js, calendar\.js/);
+  assert.doesNotMatch(body.description, /ツール:|コマンド:|node --test/);
+  assert.match(body.description, /実利用 45分/);
+});
+
+import {displayTimes} from '../calendar.js';
+test('displayTimes: minute rounding + overlap shift, deterministic', () => {
+  const blocks = [
+    block(0, 30, 'Slack'), block(0, 30, 'LINE'), block(0, 30, 'Edge'),
+  ];
+  const out = displayTimes(blocks);
+  assert.deepEqual(out.map((b) => b.app), ['Edge', 'LINE', 'Slack']);
+  const starts = out.map((b) => b.display_start_ms);
+  assert.equal(new Set(starts).size, 3);
+  assert.equal(starts[1] - starts[0], 60_000);
+  assert.equal(starts[2] - starts[0], 120_000);
+  assert.deepEqual(displayTimes(blocks), out);
+});

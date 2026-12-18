@@ -398,6 +398,44 @@ async function readJsonObject(request) {
   }
 }
 
+
+/**
+ * Merges meta.context of stored and incoming records (union of
+ * prompt/file lists) so re-harvesting backfills daily-report
+ * context onto older records. Legacy tools/commands are stripped
+ * from the stored context on merge.
+ * @param {string} storedMeta JSON text.
+ * @param {string} incomingMeta JSON text.
+ * @return {?string} Merged meta JSON, or null when unchanged.
+ */
+function mergedMetaJson(storedMeta, incomingMeta) {
+  let stored; let incoming;
+  try {
+    stored = JSON.parse(storedMeta || '{}');
+    incoming = JSON.parse(incomingMeta || '{}');
+  } catch { return null; }
+  const inc = incoming.context;
+  if (!inc || typeof inc !== 'object') return null;
+  const cur = (stored.context && typeof stored.context === 'object') ?
+      stored.context : {};
+  const union = (a, b, cap) => {
+    const out = [...(Array.isArray(a) ? a : [])];
+    for (const item of Array.isArray(b) ? b : []) {
+      if (!out.includes(item)) out.push(item);
+    }
+    return out.slice(0, cap);
+  };
+  const merged = {
+    cwd: cur.cwd || inc.cwd || undefined,
+    prompts: union(cur.prompts, inc.prompts, 12),
+    prompt_count: Math.max(cur.prompt_count || 0,
+        inc.prompt_count || 0) || undefined,
+    files: union(cur.files, inc.files, 20),
+  };
+  if (JSON.stringify(merged) === JSON.stringify(cur)) return null;
+  return JSON.stringify({...stored, context: merged});
+}
+
 /**
  * POST /ingest (device write token). Body:
  * {device, sent_at, records: [...]}. Invalid records are rejected
@@ -464,18 +502,23 @@ async function handleIngest(request, env) {
     // judge trivial; look the existing titles up first (chunked to
     // stay under bind-variable limits) and bind the verdict.
     const storedTitles = new Map();
+    const storedMetas = new Map();
     const keys = accepted.map((r) => r.idempotency_key);
     for (let i = 0; i < keys.length; i += 100) {
       const chunk = keys.slice(i, i + 100);
       const {results} = await env.DB.prepare(
-          `SELECT idempotency_key, title FROM records
+          `SELECT idempotency_key, title, meta FROM records
            WHERE idempotency_key IN (${chunk.map(() => '?').join(',')})`)
           .bind(...chunk).all();
       for (const row of results) {
         storedTitles.set(row.idempotency_key, row.title);
+        storedMetas.set(row.idempotency_key, row.meta);
       }
     }
     const statements = accepted.map((r) => {
+      const mergedMeta = storedMetas.has(r.idempotency_key) ?
+          mergedMetaJson(storedMetas.get(r.idempotency_key), r.meta) :
+          null;
       const replaceTitle = r.title && !isTrivialTitle(r.title) &&
           storedTitles.has(r.idempotency_key) &&
           isTrivialTitle(storedTitles.get(r.idempotency_key)) &&
@@ -491,14 +534,17 @@ async function handleIngest(request, env) {
              title = CASE WHEN ? = 1 THEN excluded.title
                           ELSE COALESCE(records.title, excluded.title)
                      END,
+             meta = CASE WHEN ? = 1 THEN excluded.meta
+                         ELSE records.meta END,
              received_at_ms = excluded.received_at_ms
            WHERE excluded.end_ms != records.end_ms
               OR (records.title IS NULL AND excluded.title IS NOT NULL)
-              OR ? = 1`)
+              OR ? = 1 OR ? = 1`)
           .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
               r.title, r.domain, r.project, r.input_active, r.passive,
               r.schema_version, r.clock_offset_ms, r.idempotency_key,
-              r.meta, r.received_at_ms, replaceTitle, replaceTitle);
+              mergedMeta || r.meta, r.received_at_ms, replaceTitle,
+              mergedMeta ? 1 : 0, replaceTitle, mergedMeta ? 1 : 0);
     });
     const results = await env.DB.batch(statements);
     inserted = results.reduce(

@@ -22,9 +22,11 @@ hooks were installed (or while they were broken); where hooks ran, the
 hook records are the finer-grained truth and harvest spans overlap
 them by design.
 
-Privacy: timestamp, cwd, sessionId, entry type, and the first
-substantive line of each user prompt (truncated to 60 characters,
-the record title) are read; slash commands, shell escapes, bare
+Privacy: timestamp, cwd, sessionId, entry type, the first
+substantive line of each user prompt (60 chars; title + capped
+prompt list) and edited/read file basenames are read into
+meta.context for
+daily-report-grade records; slash commands, shell escapes, bare
 paths/URLs, and short acknowledgements are skipped, so a segment is
 titled by its first real request. Full prompt and response content
 are never copied into a record. The config's capture_prompt_head /
@@ -110,7 +112,39 @@ def user_prompt_text(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
+def touched_file(entry: dict[str, Any],
+                 config: dict[str, Any]) -> str | None:
+    """File basename touched by an assistant entry, or None.
+
+    Tool names and command text are deliberately not captured:
+    the record answers when, who, and what (cwd/project, prompts,
+    files), not how the agent worked.
+    """
+    message = entry.get("message")
+    if entry.get("type") != "assistant" or not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if not isinstance(content, list):
+        return None
+    for block in content:
+        if not (isinstance(block, dict)
+                and block.get("type") == "tool_use"):
+            continue
+        inp = block.get("input") or {}
+        if not isinstance(inp, dict):
+            continue
+        for key in ("file_path", "path", "notebook_path"):
+            value = inp.get(key)
+            if isinstance(value, str) and value:
+                file_name = hook.project_name(value)
+                if file_name and hook.clean_context_text(
+                        file_name, config, 80):
+                    return file_name
+    return None
+
+
+def scan_transcripts(root: Path,
+                     config: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Collects per-session entry timestamps and cwd from transcripts.
 
     Args:
@@ -159,6 +193,7 @@ def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
                 "entry_count": 0,
                 "user_entry_count": 0,
                 "prompts": [],
+                "files": [],
             })
             session["timestamps"].append(moment)
             session["entry_count"] += 1
@@ -167,6 +202,9 @@ def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
                 text = user_prompt_text(entry)
                 if text:
                     session["prompts"].append((moment, text))
+            file_name = touched_file(entry, config or {})
+            if file_name:
+                session["files"].append((moment, file_name))
             cwd = entry.get("cwd")
             if isinstance(cwd, str) and cwd:
                 session["cwd_counts"][cwd] += 1
@@ -174,6 +212,7 @@ def scan_transcripts(root: Path) -> dict[str, dict[str, Any]]:
     for session in sessions.values():
         session["timestamps"].sort()
         session["prompts"].sort(key=lambda item: item[0])
+        session["files"].sort(key=lambda item: item[0])
         counts = session.pop("cwd_counts")
         session["cwd"] = counts.most_common(1)[0][0] if counts else None
     return sessions
@@ -230,12 +269,20 @@ def session_records(
                 "session_entry_count": session["entry_count"],
                 "session_user_entry_count": session["user_entry_count"],
             }
-            title = None
+            heads = []
             for moment, text in session.get("prompts", []):
                 if start <= moment <= end:
-                    title = hook.prompt_head(text, config or {})
-                    if title:
-                        break
+                    head = hook.prompt_head(text, config or {})
+                    if head and head not in heads:
+                        heads.append(head)
+            title = heads[0] if heads else None
+            files = [file_name
+                     for moment, file_name in session.get("files", [])
+                     if start <= moment <= end]
+            context = hook.make_context(
+                session.get("cwd"), heads, files)
+            if context:
+                meta["context"] = context
             record = hook.make_record(
                 device, "session", start, end, project,
                 passive=True, input_active=False, meta=meta,
@@ -298,7 +345,12 @@ def history_records(
             hook.project_name(entry.get("project")),
             passive=False, input_active=True,
             meta={"harvest": True, "history": True,
-                  "session_id": session_id},
+                  "session_id": session_id,
+                  **({"context": ctx} if (ctx := hook.make_context(
+                      entry.get("project"),
+                      [h] if (h := hook.prompt_head(
+                          entry.get("display"), config or {})) else []))
+                     else {})},
             idempotency_key="%s:log-harvest:history:%s:%s" % (
                 device, session_id, hook.isoformat(moment)),
             title=hook.prompt_head(entry.get("display"), config or {}),
@@ -356,7 +408,7 @@ def main(argv: list[str]) -> int:
 
     root = Path(args.root) if args.root else (
         Path.home() / ".claude" / "projects")
-    sessions = scan_transcripts(root)
+    sessions = scan_transcripts(root, config)
     records = session_records(device, sessions, args.gap_minutes, since, config)
     if args.include_history:
         history_path = Path(args.history) if args.history else (

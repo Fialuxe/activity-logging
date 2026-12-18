@@ -10,6 +10,7 @@ No network: post_records is stubbed where flush behaviour is tested.
 
 import datetime
 import json
+import pathlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,8 +76,9 @@ class BuildRecordTest(unittest.TestCase):
         self.assertEqual(record["start"], record["end"])
         self.assertFalse(record["passive"])
         self.assertTrue(record["input_active"])
-        self.assertEqual(record["meta"],
-                         {"event": "UserPromptSubmit", "session_id": "s1"})
+        self.assertEqual(record["meta"]["context"], {
+            "cwd": "/home/u/example-project",
+            "prompts": ["fix the login bug"], "prompt_count": 1})
         self.assertNotIn("secret", json.dumps(record))
         self.assertIn("win-home:claude-hook:s1:UserPromptSubmit:",
                       record["idempotency_key"])
@@ -355,3 +357,47 @@ class HarvestTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContextTest(unittest.TestCase):
+    def test_clean_context_redacts_secrets(self):
+        cleaned = hook.clean_context_text(
+            "curl -H 'Authorization: Bearer abc123' token=xyz", CONFIG)
+        self.assertNotIn("abc123", cleaned)
+        self.assertNotIn("xyz", cleaned)
+
+    def test_harvest_context_prompts_files_no_tools_commands(self):
+        import harvest_claude_logs as harvest
+        import tempfile
+        entry = {
+            "type": "assistant", "timestamp": "2026-12-18T10:00:00Z",
+            "sessionId": "s9", "cwd": "/home/u/proj",
+            "message": {"content": [{
+                "type": "tool_use", "name": "Edit",
+                "input": {"file_path": "/home/u/proj/worker/blocks.js"}}]},
+        }
+        bash = {
+            "type": "assistant", "timestamp": "2026-12-18T10:01:00Z",
+            "sessionId": "s9", "cwd": "/home/u/proj",
+            "message": {"content": [{
+                "type": "tool_use", "name": "Bash",
+                "input": {"command": "node --test"}}]},
+        }
+        user = {
+            "type": "user", "timestamp": "2026-12-18T09:59:00Z",
+            "sessionId": "s9", "cwd": "/home/u/proj",
+            "message": {"content": "ブロック表示を直して"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "s9.jsonl"
+            path.write_text("\n".join(
+                json.dumps(e) for e in (user, entry, bash)), encoding="utf-8")
+            sessions = harvest.scan_transcripts(pathlib.Path(tmp), CONFIG)
+            records = harvest.session_records(
+                "mac-home", sessions, 30, None, CONFIG)
+        context = records[0]["meta"]["context"]
+        self.assertEqual(context["cwd"], "/home/u/proj")
+        self.assertEqual(context["prompts"], ["ブロック表示を直して"])
+        self.assertEqual(context["files"], ["blocks.js"])
+        self.assertNotIn("tools", context)
+        self.assertNotIn("commands", context)

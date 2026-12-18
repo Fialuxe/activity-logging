@@ -527,3 +527,41 @@ Add-ons掲載は、開発者住所の公開可能性を理由に採らなかっ�
 - 境界: 私的連絡・動画視聴・移動・生活リズムは作業圏に吸収しない。
 - Edge前景5分以上は意図的操作として独立ブロックを保つ（§19の
   統合・吸収・畳み込みの対象外）。5分未満は従来通り。
+- Android側の強制割り込み（System UI、権限ダイアログ、インストーラ、
+  選択画面等）は前景として記録しない。時間はhome空白として扱う。
+  スマホ前景は10秒以上続いたものだけをブロックにする。
+- 制作は広すぎるため目的で分ける: Mitama／卒論・研究／自作ツール／
+  授業・課題／Unity／文書。project・タイトルの信号で判定し、
+  タイトルに具体的な仕事名を出す。
+
+## 21. 区分は使わない（2026-12-18決定、§19・§20を差し戻し）
+
+意味区分による統合と「カテゴリ：詳細」タイトルは、生活に則さず
+広すぎる区分になるため取りやめる。ブロックはアプリ単位に戻し、
+タイトルはアプリ名（Claude Codeはプロンプト先頭、メディア再生は
+再生タイトルを添える）。色はアプリごとに割り当て、睡眠等と
+区別する。前景10秒未満とAndroidのシステム割り込み（System UI、
+権限、Google Play services等）は前景として記録しない。Edge前景
+5分以上は意図的操作として独立ブロックを保つ。アプリが重なる
+場合は実利用時間の長い支配的な方をブロックとし、弱い方は説明の
+寄り道に残す。ただし弱くても重要なもの（メディアタイトル、
+Claudeプロンプト、メッセージ・通話・支払い・確認の信号）は
+タイトルの詳細として上に書く。
+
+## Claude Code log quality POOGI (2026-12-18, iteration 1)
+
+Measure with `scripts/claude_log_quality.py` (titled %, trivial
+titles, prompt points vs intervals, duplicates, hook/harvest
+overlap). Baseline mac-home: hook n=13 titled 23%, harvest n=101
+titled 98% but 12 trivial titles (/exit, !build.sh, /login...),
+exact duplicates 0, hook intervals all overlap harvest.
+
+Constraint: title quality was enforced only at capture, so
+historical trivial titles leaked into calendar titles and could
+only be fixed by re-harvest. Fix: presentation-side trivial
+filter in worker/blocks.js (normalizeRecord) mirroring ingest
+backfill; old records display cleanly with no re-harvest.
+Next constraint candidates: hook/harvest duplicate prompt points,
+untitled hook intervals from pre-title hook versions.
+
+Claude Code records carry meta.context (cwd, substantive prompt heads capped 12, file basenames capped 20, exclude_patterns applied) so another agent can write a daily report from records alone: when/how long is block time + active, who is device/agent, what is cwd/project + prompts + files. Tool names and commands are not captured or displayed (removed 2026-12-18; legacy stored values are dropped at presentation and stripped on re-ingest merge). Calendar description shows the context, title stays app + first substantive prompt. Re-harvest backfills/merges context.
