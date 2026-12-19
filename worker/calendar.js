@@ -200,7 +200,8 @@ export function markerFor(device, date) {
   return `activity-log:${device}:${date}`;
 }
 
-export const MEMO_HEADER = '---\nメモ';
+export const MEMO_HEADER = '--\nmemo:';
+const LEGACY_MEMO_HEADER = '---\nメモ';
 
 /**
  * Extracts the user-written memo from an existing event
@@ -212,16 +213,21 @@ export const MEMO_HEADER = '---\nメモ';
  */
 export function extractMemo(description) {
   if (!description) return '';
-  const headerAt = description.indexOf(MEMO_HEADER);
-  if (headerAt >= 0) {
-    return description.slice(headerAt + MEMO_HEADER.length)
-        .replace(/^\n/, '').trimEnd();
+  for (const header of [MEMO_HEADER, LEGACY_MEMO_HEADER]) {
+    const headerAt = description.indexOf(header);
+    if (headerAt >= 0) {
+      return description.slice(headerAt + header.length)
+          .replace(/^\n/, '').trimEnd();
+    }
   }
   const marker = description.match(/^activity-log:[^\n]*$/m);
   if (marker) {
     const rest = description.slice(marker.index + marker[0].length)
         .replace(/^\n+/, '').trimEnd();
-    if (rest && rest !== '---' && rest !== 'メモ') return rest;
+    if (rest && !/^(--|---|meta:|memo:|メモ)$/m.test(rest) ||
+        (rest && rest.replace(/^(--|---|meta:|memo:|メモ)\n?/gm, '').trim())) {
+      return rest.replace(/^(--|---|meta:|memo:|メモ)\n?/gm, '').trim();
+    }
   }
   return '';
 }
@@ -554,21 +560,21 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     const duration = hours >= 1 ?
       `${Math.round(hours * 10) / 10}時間` :
       formatDurationJa(block.gap_before_ms);
-    lines.push(`空白: ${formatTimeJst(gapStart)}–` +
+    lines.push(`${formatTimeJst(gapStart)}–` +
         `${formatTimeJst(block.start_ms)} ` +
         `${GAP_LABELS[block.gap_before_kind] || '記録なし'}` +
         `（${duration}）`);
   }
   if (block.action_exception) {
-    lines.push(`操作: ${block.action_count}回（短いやり取り）`);
+    lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} 操作${block.action_count}回（短いやり取り）`);
   }
   for (const gap of (block.connected_gaps || []).slice(0, 5)) {
-    lines.push(`接続: ${formatTimeJst(gap.start_ms)}–` +
+    lines.push(`${formatTimeJst(gap.start_ms)}–` +
         `${formatTimeJst(gap.end_ms)} ` +
         `${GAP_LABELS[gap.kind] || '記録なし'}`);
   }
   if (block.pattern && block.pattern.type === 'round-trip') {
-    lines.push(`往復: ${block.pattern.apps.map(mask).join(' ⇄ ')}` +
+    lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} ${block.pattern.apps.map(mask).join(' ⇄ ')}` +
         `（${block.pattern.switches}回切替）`);
   }
   const plays = [
@@ -580,15 +586,15 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     const key = `${media.start_ms}|${media.title}`;
     if (seenPlays.has(key)) continue;
     seenPlays.add(key);
-    lines.push(`視聴${media.parallel ? '（並行）' : ''}: ` +
-        `${formatTimeJst(media.start_ms)}–` +
+    lines.push(`${formatTimeJst(media.start_ms)}–` +
         `${formatTimeJst(media.end_ms)} ` +
-        `${mask(media.app)}「${mask(media.title)}」`);
+        `${mask(media.app)}「${mask(media.title)}」` +
+        (media.parallel ? '（並行）' : ''));
   }
   // Legacy blocks without play times still list titles.
   if (!plays.length) {
     for (const title of block.media_titles || []) {
-      lines.push(`視聴: 「${mask(title)}」`);
+      lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} 「${mask(title)}」`);
     }
   }
   // Constituents as a chronological mini-timeline (HH:MM App
@@ -613,22 +619,20 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     const label = mask(entry.app);
     const candidate = (entry.detour_candidate ? '（detour候補）' : '') +
         (entry.parallel ? '（並行）' : '');
-    const time = entry.start_ms != null ?
-      `${formatTimeJst(entry.start_ms)} ` : '';
+    const time = `${formatTimeJst(entry.start_ms ?? block.start_ms)} `;
     lines.push(`${time}${label} ${formatDurationJa(entry.active_ms)}` +
         candidate);
   }
   for (const ann of (block.annotations || []).slice(1)) {
-    lines.push(`話したこと: ${ann.title}`);
+    lines.push(`${formatTimeJst(ann.start_ms ?? block.start_ms)}–${formatTimeJst(ann.end_ms ?? block.end_ms)} ${mask(ann.title)}`);
   }
   for (const rel of block.related || []) {
     const proj = rel.project ? ` / ${rel.project}` : '';
-    lines.push(`関連: ${rel.device} ${mask(rel.app)}${proj}`);
+    lines.push(`${formatTimeJst(rel.start_ms ?? block.start_ms)}–${formatTimeJst(rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
   }
-  lines.push(markerFor(device, date));
-  // Separated human section: user memo lives below this header
-  // and is preserved across rewrites (see syncBlocksToCalendar).
-  lines.push('---', 'メモ', block.memo || '');
+  // Time-first lines, then meta, then memo (2026-12-19, Takuma).
+  lines.push('--', 'meta:', markerFor(device, date), '--', 'memo:',
+      block.memo || '');
   // Title = dominant app name + highest-importance detail.
   const app = mask(block.app || '不明');
   // Persona emphasis: decrease is the most visible thing on

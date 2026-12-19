@@ -436,12 +436,12 @@ test('long gap before block is labelled by reason', () => {
       block(120, 30, 'Slack', {
         gap_before_ms: 120 * MIN, gap_before_kind: 'screen_off',
       }));
-  assert.match(off.description, /空白: 09:00–11:00 画面OFF（2時間）/);
+  assert.match(off.description, /^09:00–11:00 画面OFF（2時間）$/m);
   const short = eventBodyForBlock('android', DATE,
       block(120, 30, 'Slack', {
         gap_before_ms: 10 * MIN, gap_before_kind: 'unknown',
       }));
-  assert.doesNotMatch(short.description, /空白:/);
+  assert.doesNotMatch(short.description, /画面OFF/);
   const unknown = eventBodyForBlock('android', DATE,
       block(120, 30, 'Slack', {
         gap_before_ms: 60 * MIN, gap_before_kind: 'unknown',
@@ -493,7 +493,7 @@ test('user memo survives rewrite and repeated sync', async () => {
   await syncBlocksToCalendar(
       ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
   let [event] = [...mock.events.values()];
-  assert.match(event.description, /---\nメモ\n$/);
+  assert.match(event.description, /--\nmeta:\nactivity-log:win-home:2026-12-17\n--\nmemo:\n$/);
   // User writes a memo in Google Calendar.
   event.description = event.description + '会議メモ: 次回までに資料';
   // Same blocks again: kept, memo untouched, no writes.
@@ -509,7 +509,7 @@ test('user memo survives rewrite and repeated sync', async () => {
   assert.equal(third.inserted.length, 1);
   [event] = [...mock.events.values()];
   assert.match(event.description, /（25分）Slack/);
-  assert.match(event.description, /---\nメモ\n会議メモ: 次回までに資料$/);
+  assert.match(event.description, /--\nmemo:\n会議メモ: 次回までに資料$/);
   // And once more: stable, kept.
   const fourth = await syncBlocksToCalendar(
       ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
@@ -526,8 +526,8 @@ test('eventBodyForBlock: annotation in machine section, memo kept', () => {
   }));
   assert.match(body.description, /Muse — 活動記録の表示を相談/);
   assert.ok(body.description.indexOf('活動記録の表示を相談') <
-      body.description.indexOf('---\nメモ'));
-  assert.match(body.description, /---\nメモ\n自分のメモ$/);
+      body.description.indexOf('--\nmemo:'));
+  assert.match(body.description, /--\nmemo:\n自分のメモ$/);
 });
 
 test('displayTimes singleLine: smartphone spans never overlap', () => {
@@ -548,7 +548,7 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           overlap_ms: 5 * MIN, in_title: true}],
       }));
   assert.equal(parallel.summary, '09:00–09:10（10分）Muse');
-  assert.ok(parallel.description.includes('視聴（並行）:'));
+  assert.match(parallel.description, /^09:01–09:06 Edge「Some Video」（並行）$/m);
   assert.ok(parallel.description.includes('Some Video'));
   const shortClip = eventBodyForBlock('android', DATE,
       block(0, 20, 'Muse', {
@@ -568,7 +568,7 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           counts: {Muse: 3, Calendar: 2}},
       }));
   assert.equal(trip.summary, '09:00–09:04（4分）Muse ⇄ Calendar');
-  assert.ok(trip.description.includes('往復: Muse ⇄ Calendar'));
+  assert.match(trip.description, /^09:00–09:04 Muse ⇄ Calendar/m);
   assert.ok(trip.description.includes('4回切替'));
 });
 
@@ -583,4 +583,28 @@ test('one-line format: browser where/what/purpose, no excess title', () => {
   assert.equal(body.summary,
       '09:00–09:03（3分）GitHub / activity-logging — 拡張機能の場所確認');
   assert.doesNotMatch(body.description, /browser-extension at main|触ったファイル/);
+});
+
+
+test('time-first description with meta and memo sections', () => {
+  const body = eventBodyForBlock('mac-home', DATE, block(0, 6, 'Claude Code', {
+    project: 'activity-logging',
+    context: {cwd: '/Users/u/activity-logging', prompts: ['dry-run']},
+    gap_before_ms: 19 * MIN, gap_before_kind: 'afk',
+    connected_gaps: [
+      {start_ms: T0 + 0 * MIN, end_ms: T0 + 2 * MIN, kind: 'afk'},
+      {start_ms: T0 + 4 * MIN, end_ms: T0 + 6 * MIN, kind: 'afk'},
+    ],
+  }));
+  // gap_before is suppressed for non-android midnight-adjacent only;
+  // here it renders time-first without a label.
+  assert.match(body.description,
+      /^09:00–09:06（6分）Claude Code \/ activity-logging — dry-run$/m);
+  assert.doesNotMatch(body.description, /空白:|接続:/);
+  assert.match(body.description,
+      /\n--\nmeta:\nactivity-log:mac-home:2026-12-17\n--\nmemo:\n$/);
+  const machine = body.description.split('\n--\nmeta:')[0];
+  for (const line of machine.split('\n')) {
+    assert.match(line, /^\d{2}:\d{2}/, line);
+  }
 });
