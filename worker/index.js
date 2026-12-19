@@ -817,10 +817,10 @@ async function handleGetRecords(request, env, url) {
   let limit = Number(url.searchParams.get('limit')) || 1000;
   limit = Math.min(Math.max(1, Math.floor(limit)), MAX_RECORDS_PER_QUERY);
   const {results} = await env.DB.prepare(
-      `SELECT * FROM records
-       WHERE device = ? AND start_ms < ? AND end_ms > ?
+      `SELECT * FROM records INDEXED BY idx_records_device_end
+       WHERE device = ? AND end_ms > ? AND start_ms < ?
        ORDER BY start_ms ASC LIMIT ?`)
-      .bind(device, toMs, fromMs, limit).all();
+      .bind(device, fromMs, toMs, limit).all();
   return jsonResponse({
     device,
     from_ms: fromMs,
@@ -840,10 +840,10 @@ async function handleGetRecords(request, env, url) {
  */
 async function fetchRecords(env, device, startMs, endMs) {
   const {results} = await env.DB.prepare(
-      `SELECT * FROM records
-       WHERE device = ? AND start_ms < ? AND end_ms > ?
+      `SELECT * FROM records INDEXED BY idx_records_device_end
+       WHERE device = ? AND end_ms > ? AND start_ms < ?
        ORDER BY start_ms ASC`)
-      .bind(device, endMs, startMs).all();
+      .bind(device, startMs, endMs).all();
   return results;
 }
 
@@ -1027,19 +1027,13 @@ function defaultPersona() {
  * @param {!Object} env
  * @param {string} device
  * @param {string} date
- * @param {?Object=} personaOverride Persona config to use instead of
- *     the device's effective one (afternoon focus forces enabled).
  * @return {!Promise<{blocks: !Array<!Object>, coverage: !Object,
  *     records: !Array<!Object>}>}
  */
-async function computeDay(env, device, date, personaOverride = null) {
+async function computeDay(env, device, date) {
   const {startMs, endMs} = jstDayWindow(date);
   const records = await fetchRecords(env, device, startMs, endMs);
   const nowMs = Date.now();
-  // Persona mode (opt-in): the device's stored lists win over the
-  // PERSONA_CONFIG env fallback (see effectivePersona).
-  const persona = personaOverride ||
-      (await effectivePersona(env, device)).persona;
   const {blocks, coverage} = makeBlocks(records, {
     deviceType: deviceTypeFor(device),
     windowStartMs: startMs,
@@ -1051,7 +1045,7 @@ async function computeDay(env, device, date, personaOverride = null) {
           .map((s) => s.trim()).filter(Boolean),
     } : {}),
   });
-  return {blocks, coverage, records, persona};
+  return {blocks, coverage, records};
 }
 
 
@@ -1060,10 +1054,9 @@ async function computeDay(env, device, date, personaOverride = null) {
  * persona increase + observed lists (with an empty increase list,
  * just the observed apps), and the total is their active time from
  * 12:00 JST today until now, computed server-side from today's
- * blocks so the app only displays it. A block straddling noon
+ * stored blocks so the app only displays it. A block straddling noon
  * contributes its active time in proportion to the part after noon.
- * Persona is forced enabled for this computation, so the focus total
- * stays meaningful even while persona mode itself is off.
+ * Stored blocks only: no day recomputation (D1 rows_read budget).
  * @param {!Object} env
  * @param {string} device
  * @param {!Object} persona Effective persona config.
@@ -1084,7 +1077,12 @@ export async function afternoonFocus(env, device, persona, nowMs) {
     by_app: [],
   };
   if (apps.length === 0 || nowMs <= windowStartMs) return focus;
-  const {blocks} = await computeDay(env, device, date);
+  // Persona display was reverted 2026-12-19; never recompute the day
+  // (a full records scan) just for this. Aggregate stored blocks only.
+  const {results: stored} = await env.DB.prepare(
+      'SELECT block FROM blocks WHERE device = ? AND date = ?')
+      .bind(device, date).all();
+  const blocks = stored.map((row) => JSON.parse(row.block));
   const byApp = new Map();
   for (const block of blocks) {
     const names = [block.app, ...(block.apps || [])].filter(Boolean);
@@ -1209,8 +1207,8 @@ async function handlePutPersona(request, env, url) {
 
 /**
  * GET /blocks?device&date (read token): stored blocks when the cron
- * has computed them, otherwise computed on demand from records.
- * Coverage is always computed fresh from the day's records.
+ * has computed them (coverage from the stored report, no rescan),
+ * otherwise computed on demand from records.
  * @param {!Request} request
  * @param {!Object} env
  * @param {!URL} url
@@ -1230,18 +1228,32 @@ async function handleGetBlocks(request, env, url) {
       'SELECT block, calendar_event_id, written FROM blocks ' +
       'WHERE device = ? AND date = ? ORDER BY block_key ASC')
       .bind(device, date).all();
-  const computed = await computeDay(env, device, date);
   if (stored.length > 0) {
+    // Stored blocks: coverage comes from the stored daily report, so
+    // serving them never rescans the day's records (rows_read).
+    let coverage = null;
+    const reportRow = await env.DB.prepare(
+        'SELECT report FROM daily_reports WHERE date = ?')
+        .bind(date).first();
+    if (reportRow) {
+      try {
+        coverage = JSON.parse(reportRow.report)
+            .devices?.[device]?.coverage ?? null;
+      } catch { coverage = null; }
+    }
+    if (coverage === null) {
+      coverage = (await computeDay(env, device, date)).coverage;
+    }
     const blocks = stored.map((row) => ({
       ...JSON.parse(row.block),
       calendar_event_id: row.calendar_event_id,
       written: Boolean(row.written),
     })).sort((a, b) => a.start_ms - b.start_ms);
     return jsonResponse({
-      device, date, source: 'stored', blocks,
-      coverage: computed.coverage,
+      device, date, source: 'stored', blocks, coverage,
     });
   }
+  const computed = await computeDay(env, device, date);
   return jsonResponse({
     device, date, source: 'computed', blocks: computed.blocks,
     coverage: computed.coverage,

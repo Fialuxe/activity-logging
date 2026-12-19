@@ -624,6 +624,8 @@ test('afternoon focus: observed time from 12:00 JST to now, ' +
   assert.equal(ing.status, 200, JSON.stringify(ing.json));
   const persona = {enabled: true, observed: ['Slack', 'LINE'],
     increase: [], decrease: ['勉強より、パパ活。']};
+  // Stored blocks only (no day recomputation): store via nightly run.
+  await runNightly(env, at('15:00'), {date: '2026-12-17'});
   const focus = await afternoonFocus(
       env, 'android', persona, at('15:00'));
   assert.equal(focus.date, '2026-12-17');
@@ -690,4 +692,66 @@ test('D1 write budget: unchanged re-ingest, heartbeat and re-run ' +
   await runNightly(env, nowMs + MIN, {});
   assert.equal(writes, 0,
       'converged nightly re-run must cost zero D1 writes');
+});
+
+test('D1 rows_read: overlap query uses end index, same set incl. ' +
+    'window-spanning record; stored blocks served without rescan',
+async () => {
+  const env = makeEnv();
+  const at = (d, hhmm) => Date.parse(`${d}T${hhmm}:00+09:00`);
+  const rec = (key, start, end, app) => ({
+    device: 'android', source: 'screentime-bridge', kind: 'foreground',
+    start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(), app, idempotency_key: key,
+  });
+  const ing = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android', records: [
+      rec('old', at('2026-12-01', '09:00'), at('2026-12-01', '09:10'),
+          'OldApp'),
+      // Spans the whole target day: must still match the overlap.
+      rec('span', at('2026-12-16', '23:00'), at('2026-12-18', '01:00'),
+          'SpanApp'),
+      rec('in', at('2026-12-17', '10:00'), at('2026-12-17', '10:30'),
+          'Slack'),
+      rec('after', at('2026-12-19', '09:00'), at('2026-12-19', '09:10'),
+          'LaterApp'),
+    ]},
+  });
+  assert.equal(ing.status, 200, JSON.stringify(ing.json));
+  const {json} = await callJson(env,
+      '/records?device=android&from=2026-12-17&to=2026-12-18',
+      {token: READ_TOKEN});
+  assert.deepEqual(json.records.map((r) => r.app),
+      ['SpanApp', 'Slack']);
+  // The overlap query plan uses the end index, not a history scan.
+  const plan = env.DB._db.prepare(
+      `EXPLAIN QUERY PLAN SELECT * FROM records
+       INDEXED BY idx_records_device_end
+       WHERE device = ? AND end_ms > ? AND start_ms < ?
+       ORDER BY start_ms ASC`)
+      .all('android', at('2026-12-17', '00:00'),
+          at('2026-12-18', '00:00'))
+      .map((r) => r.detail).join(' ');
+  assert.match(plan, /idx_records_device_end/);
+  // Stored blocks + stored coverage: no records/persona rescan.
+  await runNightly(env, at('2026-12-18', '03:00'),
+      {date: '2026-12-17'});
+  const seen = [];
+  const inner = env.DB;
+  const wrap = (stmt) => ({
+    sql: stmt.sql, params: stmt.params,
+    bind: (...args) => wrap(stmt.bind(...args)),
+    run: () => stmt.run(),
+    all: () => { seen.push(stmt.sql); return stmt.all(); },
+    first: () => { seen.push(stmt.sql); return stmt.first(); },
+  });
+  env.DB = {prepare: (sql) => wrap(inner.prepare(sql)),
+    batch: (stmts) => inner.batch(stmts)};
+  const blocks = await callJson(env,
+      '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
+  assert.equal(blocks.json.source, 'stored');
+  assert.ok(blocks.json.coverage);
+  assert.ok(!seen.some((sql) => /FROM records|persona_configs/
+      .test(sql)), seen.join('\n'));
 });

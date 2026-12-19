@@ -29,6 +29,14 @@ CREATE TABLE IF NOT EXISTS records (
 );
 CREATE INDEX IF NOT EXISTS idx_records_device_start
   ON records (device, start_ms);
+-- Overlap queries (device = ? AND end_ms > ? AND start_ms < ?) must
+-- scan only records ending after the window starts, not the device's
+-- whole history (D1 rows_read budget, 2026-12-19).
+CREATE INDEX IF NOT EXISTS idx_records_device_end
+  ON records (device, end_ms, start_ms);
+-- Retention pruning by start_ms alone.
+CREATE INDEX IF NOT EXISTS idx_records_start
+  ON records (start_ms);
 
 -- Dead-man switch state (section 14-2): one row per known device.
 CREATE TABLE IF NOT EXISTS devices (
