@@ -156,8 +156,8 @@ test('enabled sync inserts blocks with marker + active time, and ' +
   assert.ok(decodeURIComponent(listCall.url).includes(
       'activityLogMarker=activity-log:win-home:2026-12-17'));
   const [unityEvent] = [...mock.events.values()];
-  assert.equal(unityEvent.summary, 'Unity');
-  assert.match(unityEvent.description, /実利用 55分/);
+  assert.equal(unityEvent.summary, '09:00–10:00（60分）Unity');
+  assert.match(unityEvent.description, /09:00–10:00（60分）Unity/);
   assert.match(unityEvent.description, /09:20 amazon\.co\.jp 1分/);
   assert.match(unityEvent.description,
       /activity-log:win-home:2026-12-17/);
@@ -214,8 +214,7 @@ test('eventBodyForBlock: description carries active, detour notes, ' +
   const body = eventBodyForBlock('win-home', DATE, block(0, 30, 'Chrome', {
     active_ms: 90_000, span_ms: 30 * MIN, detour_candidate: true,
   }));
-  assert.match(body.description, /実利用 1\.5分/);
-  assert.match(body.description, /detour候補/);
+  assert.match(body.description, /09:00–09:30（30分）Chrome/);
   assert.equal(formatDurationJa(45_000), '45秒');
   assert.equal(formatDurationJa(60_000), '1分');
   assert.equal(formatDurationJa(62 * MIN), '62分');
@@ -265,7 +264,7 @@ test('eventBodyForBlock: video title in description, not summary', () => {
         end_ms: T0 + 10 * MIN},
     ],
   }));
-  assert.equal(body.summary, 'Edge');
+  assert.equal(body.summary, '09:00–09:30（30分）Edge');
   assert.ok(body.description.indexOf('Some Video') <
       body.description.indexOf('Second'));
   assert.ok(!body.description.includes('Secret window title'));
@@ -337,15 +336,15 @@ test('title importance: weak Claude/media/message outranks detail', () => {
     detours: [{app: 'Claude Code', title: 'ship it',
       active_ms: 1 * MIN, detour_candidate: false}],
   }));
-  assert.equal(edge.summary, 'Edge: ship it');
+  assert.equal(edge.summary, '09:00–10:00（60分）Edge / ship it');
   const pay = eventBodyForBlock('android', DATE, block(0, 60, 'Chrome', {
     domain: 'example.com',
     detours: [{app: 'PayPay', active_ms: 30_000,
       detour_candidate: false}],
   }));
-  assert.equal(pay.summary, 'Chrome: PayPay');
+  assert.equal(pay.summary, '09:00–10:00（60分）example.com / Secret window title');
   const plain = eventBodyForBlock('android', DATE, block(0, 60, 'Edge'));
-  assert.equal(plain.summary, 'Edge');
+  assert.equal(plain.summary, '09:00–10:00（60分）Edge');
   assert.equal(plain.colorId, '7');
   assert.notEqual(eventBodyForBlock('android', DATE,
       block(0, 60, 'Muse')).colorId, '1');
@@ -382,12 +381,9 @@ test('eventBodyForBlock: Claude directory after ~/ on title surface',
         },
       }));
   assert.equal(body.summary,
-      'Claude Code: activity-logging');
-  assert.match(body.description, /作業ディレクトリ: \/Users\/u\/activity-logging/);
-  assert.match(body.description, /- テストも足して/);
-  assert.match(body.description, /触ったファイル: blocks\.js, calendar\.js/);
-  assert.doesNotMatch(body.description, /ツール:|コマンド:|node --test/);
-  assert.match(body.description, /実利用 45分/);
+      '09:00–09:45（45分）Claude Code / activity-logging — 表示を直して');
+  assert.doesNotMatch(body.description,
+      /作業ディレクトリ|触ったファイル|ツール:|コマンド:|node --test/);
 });
 
 test('Claude title: directory alone when prompt trivial/absent', () => {
@@ -396,22 +392,22 @@ test('Claude title: directory alone when prompt trivial/absent', () => {
         title: null, titles: ['/exit'],
         context: {cwd: '~/work/app', prompts: [], files: []},
       }));
-  assert.equal(trivial.summary, 'Claude Code: work/app');
+  assert.equal(trivial.summary, '09:00–09:45（45分）Claude Code / app');
   const home = eventBodyForBlock('mac-home', DATE,
       block(0, 45, 'Claude Code', {
         title: null, titles: [],
         context: {cwd: '/Users/u', prompts: [], files: []},
       }));
-  assert.equal(home.summary, 'Claude Code: ~');
+  assert.equal(home.summary, '09:00–09:45（45分）Claude Code / ~');
   const noCwd = eventBodyForBlock('mac-home', DATE,
       block(0, 45, 'Claude Code', {titles: ['表示を直して']}));
-  assert.equal(noCwd.summary, 'Claude Code: 表示を直して');
+  assert.equal(noCwd.summary, '09:00–09:45（45分）Claude Code — 表示を直して');
   const legacy = eventBodyForBlock('mac-home', DATE,
       block(0, 45, 'Claude Code', {
         titles: ['表示を直して'], project: 'activity-logging',
       }));
   assert.equal(legacy.summary,
-      'Claude Code: activity-logging');
+      '09:00–09:45（45分）Claude Code / activity-logging — 表示を直して');
 });
 
 test('adult-game titles display as ゲーム in title and timeline', () => {
@@ -425,14 +421,14 @@ test('adult-game titles display as ゲーム in title and timeline', () => {
             active_ms: 10 * MIN},
         ],
       }));
-  assert.equal(body.summary, 'ゲーム');
+  assert.equal(body.summary, '09:00–10:00（60分）ゲーム');
   assert.doesNotMatch(body.description, /パパ活/);
   assert.match(body.description, /ゲーム 50分/);
   // Configurable list replaces defaults.
   const custom = eventBodyForBlock('android', DATE,
       block(0, 60, 'SecretGame', {title: null, titles: []}),
       {gameKeywords: ['SecretGame']});
-  assert.equal(custom.summary, 'ゲーム');
+  assert.equal(custom.summary, '09:00–10:00（60分）ゲーム');
 });
 
 test('long gap before block is labelled by reason', () => {
@@ -488,7 +484,7 @@ test('description constituents are a chronological mini-timeline',
         '09:10 Amazon Alexa 1分',
         '09:11 Muse 19分',
       ]);
-      assert.equal(body.summary, 'Muse');
+      assert.equal(body.summary, '09:00–09:30（30分）Muse');
     });
 
 test('user memo survives rewrite and repeated sync', async () => {
@@ -507,12 +503,12 @@ test('user memo survives rewrite and repeated sync', async () => {
   assert.equal(again.inserted.length, 0);
   assert.equal(again.deleted.length, 0);
   // Block changes (active time): rewrite carries the memo over.
-  const changed = [block(0, 30, 'Slack', {active_ms: 25 * MIN})];
+  const changed = [block(0, 25, 'Slack', {active_ms: 25 * MIN})];
   const third = await syncBlocksToCalendar(
       ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
   assert.equal(third.inserted.length, 1);
   [event] = [...mock.events.values()];
-  assert.match(event.description, /実利用 25分/);
+  assert.match(event.description, /（25分）Slack/);
   assert.match(event.description, /---\nメモ\n会議メモ: 次回までに資料$/);
   // And once more: stable, kept.
   const fourth = await syncBlocksToCalendar(
@@ -528,8 +524,8 @@ test('eventBodyForBlock: annotation in machine section, memo kept', () => {
       start_ms: T0, end_ms: T0 + 30 * MIN}],
     memo: '自分のメモ',
   }));
-  assert.match(body.description, /話したこと: 活動記録の表示を相談/);
-  assert.ok(body.description.indexOf('話したこと') <
+  assert.match(body.description, /Muse — 活動記録の表示を相談/);
+  assert.ok(body.description.indexOf('活動記録の表示を相談') <
       body.description.indexOf('---\nメモ'));
   assert.match(body.description, /---\nメモ\n自分のメモ$/);
 });
@@ -551,7 +547,7 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           start_ms: T0 + MIN, end_ms: T0 + 6 * MIN,
           overlap_ms: 5 * MIN, in_title: true}],
       }));
-  assert.equal(parallel.summary, 'Muse');
+  assert.equal(parallel.summary, '09:00–09:10（10分）Muse');
   assert.ok(parallel.description.includes('視聴（並行）:'));
   assert.ok(parallel.description.includes('Some Video'));
   const shortClip = eventBodyForBlock('android', DATE,
@@ -563,7 +559,7 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           media_title: 'Clip', start_ms: T0 + MIN,
           end_ms: T0 + MIN + 12_000, active_ms: 12_000}],
       }));
-  assert.equal(shortClip.summary, 'Muse');
+  assert.equal(shortClip.summary, '09:00–09:20（20分）Muse');
   const trip = eventBodyForBlock('android', DATE,
       block(0, 4, 'Muse ⇄ Calendar', {
         apps: ['Muse', 'Calendar'],
@@ -571,7 +567,20 @@ test('eventBodyForBlock: parallel media marked 並行, round-trip ' +
           apps: ['Muse', 'Calendar'], switches: 4,
           counts: {Muse: 3, Calendar: 2}},
       }));
-  assert.equal(trip.summary, 'Muse ⇄ Calendar');
+  assert.equal(trip.summary, '09:00–09:04（4分）Muse ⇄ Calendar');
   assert.ok(trip.description.includes('往復: Muse ⇄ Calendar'));
   assert.ok(trip.description.includes('4回切替'));
+});
+
+test('one-line format: browser where/what/purpose, no excess title', () => {
+  const body = eventBodyForBlock('mac-home', DATE, block(0, 3, 'Browser', {
+    domain: 'github.com',
+    title: 'activity-logging/browser-extension at main · Fialuxe/activity-logging',
+    titles: ['activity-logging/browser-extension at main · Fialuxe/activity-logging'],
+    context: {cwd: '/Users/u/activity-logging',
+      prompts: ['拡張機能の場所確認'], files: ['x.js']},
+  }));
+  assert.equal(body.summary,
+      '09:00–09:03（3分）GitHub / activity-logging — 拡張機能の場所確認');
+  assert.doesNotMatch(body.description, /browser-extension at main|触ったファイル/);
 });

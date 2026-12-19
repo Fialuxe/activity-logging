@@ -448,10 +448,96 @@ const GAP_LABELS = {
   unknown: '記録なし',
 };
 
+
+/** One-line format (2026-12-19, Takuma): いつ・どこ・何・
+ * どのくらい・なぜ. `14:36–14:39（3分）GitHub /
+ * activity-logging — 拡張機能の場所確認`. Purpose comes only
+ * from existing context (annotation / prompt head); never
+ * invented, omitted when unknown. */
+const DOMAIN_LABELS = {
+  'github.com': 'GitHub', 'youtube.com': 'YouTube',
+  'www.youtube.com': 'YouTube', 'google.com': 'Google',
+  'www.google.com': 'Google', 'calendar.google.com': 'Google Calendar',
+  'mail.google.com': 'Gmail', 'docs.google.com': 'Google Docs',
+  'drive.google.com': 'Google Drive', 'instagram.com': 'Instagram',
+  'www.instagram.com': 'Instagram', 'x.com': 'X', 'twitter.com': 'X',
+  'amazon.co.jp': 'Amazon', 'www.amazon.co.jp': 'Amazon',
+};
+function cleanText(text, max = 40) {
+  if (!text || typeof text !== 'string') return null;
+  let t = text.replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  if (t.length > max) t = t.slice(0, max - 1).trimEnd() + '…';
+  return t;
+}
+function purposeForBlock(block, allowContext = true) {
+  const ann = (block.annotations || []).map((a) => a.title)
+      .find((t) => t && !isTrivialTitle(t));
+  if (ann) return cleanText(ann, 44);
+  const prompts = allowContext ? [
+    ...((block.context && block.context.prompts) || []),
+    ...(block.app === 'Claude Code' ? (block.titles || []) : []),
+  ] : [];
+  for (const prompt of prompts) {
+    const t = (prompt || '').trim();
+    if (!t || isTrivialTitle(t)) continue;
+    // Tool output / commands are not purpose.
+    if (/^(fatal:|error:|warning:|\$ |git |npm |node |curl )/.test(t)) continue;
+    if (/^[0-9a-f]{7,}\.\.[0-9a-f]{7,}/.test(t)) continue;
+    return cleanText(t.replace(/^はい[、,]\s*/, ''), 44);
+  }
+  return null;
+}
+function browserWhat(block) {
+  const title = cleanText(block.title ||
+      (block.titles || []).find((t) => t), 60);
+  if (!title) return null;
+  if ((block.domain || '').includes('github.com')) {
+    const m = title.match(/^([\w.-]+)(?:\/[^\s]+)?(?:\s+at\s+\S+)?\s*[·|]/) ||
+        title.match(/([\w.-]+)\/([\w.-]+)/);
+    if (m) return m[2] && title.includes('/') && !title.includes('·') ?
+      m[2] : m[1];
+  }
+  return cleanText(title.split(/\s*[|｜·]\s*/)[0]
+      .replace(/\s+-\s+[^-]{2,30}$/, ''), 40);
+}
+export function blockLineForBlock(block, mask = (x) => x) {
+  const app = mask(block.app || '不明');
+  let where = app;
+  let what = null;
+  if (block.app === 'Claude Code') {
+    const dir = directoryLabel(block.context && block.context.cwd) ||
+        block.project || null;
+    what = dir ? dir.split('/').filter(Boolean).pop() || dir : null;
+  } else if (block.domain) {
+    where = DOMAIN_LABELS[block.domain] || block.domain;
+    what = browserWhat(block);
+    if (what && (what === where || what === block.domain)) what = null;
+  } else {
+    const detail = titleDetailForBlock(block);
+    if (detail && detail !== app && !block.media_titles?.length) {
+      what = cleanText(detail, 40);
+    }
+  }
+  const cwdBase = block.context && block.context.cwd ?
+      block.context.cwd.split('/').filter(Boolean).pop() : null;
+  let purpose = purposeForBlock(block,
+      block.app === 'Claude Code' || (what && cwdBase === what));
+  if (purpose && (purpose === what || purpose === where)) purpose = null;
+  const start = formatTimeJst(block.start_ms);
+  const end = formatTimeJst(block.end_ms);
+  const spanMs = Math.max(0, block.end_ms - block.start_ms);
+  const duration = spanMs < 60_000 ? formatDurationJa(spanMs) :
+      `${Math.max(1, Math.round(spanMs / 60_000))}分`;
+  const place = what ? `${mask(where)} / ${mask(what)}` : mask(where);
+  return `${start}–${end}（${duration}）${place}` +
+      (purpose ? ` — ${mask(purpose)}` : '');
+}
+
 export function eventBodyForBlock(device, date, block, options = {}) {
   const gameKeywords = options.gameKeywords;
   const mask = (name) => maskGameTitle(name, gameKeywords);
-  const lines = [`実利用 ${formatDurationJa(block.active_ms)}`];
+  const lines = [blockLineForBlock(block, mask)];
   // Long blank before this block, labelled by reason so a bug
   // (記録なし) reads differently from intentional non-use
   // (画面OFF / ホーム / 短い利用のみ). Short gaps stay silent
@@ -473,8 +559,6 @@ export function eventBodyForBlock(device, date, block, options = {}) {
         `${GAP_LABELS[block.gap_before_kind] || '記録なし'}` +
         `（${duration}）`);
   }
-  if (block.project) lines.push(`プロジェクト: ${block.project}`);
-  if (block.genre) lines.push(`ジャンル: ${block.genre}`);
   if (block.action_exception) {
     lines.push(`操作: ${block.action_count}回（短いやり取り）`);
   }
@@ -507,23 +591,6 @@ export function eventBodyForBlock(device, date, block, options = {}) {
       lines.push(`視聴: 「${mask(title)}」`);
     }
   }
-  const ctx = block.context;
-  if (ctx) {
-    if (ctx.cwd) lines.push(`作業ディレクトリ: ${ctx.cwd}`);
-    if ((ctx.prompts || []).length) {
-      lines.push('プロンプト:');
-      for (const head of ctx.prompts) lines.push(`- ${head}`);
-      if (ctx.prompt_count > ctx.prompts.length) {
-        lines.push(`- …他${ctx.prompt_count - ctx.prompts.length}件`);
-      }
-    }
-    if ((ctx.files || []).length) {
-      lines.push(`触ったファイル: ${ctx.files.join(', ')}`);
-    }
-  }
-  if (block.span_ms > block.active_ms + 60_000) {
-    lines.push(`区間 ${formatDurationJa(block.span_ms)}`);
-  }
   // Constituents as a chronological mini-timeline (HH:MM App
   // duration), main stretches interleaved with folded detours,
   // instead of an aggregated app list (2026-12-18). Legacy
@@ -540,9 +607,10 @@ export function eventBodyForBlock(device, date, block, options = {}) {
           active_ms: d.active_ms,
           detour_candidate: Boolean(d.detour_candidate),
         }));
-  for (const entry of timeline) {
-    const label = entry.title ?
-        `${mask(entry.app)}「${mask(entry.title)}」` : mask(entry.app);
+  const shownTimeline = (block.timeline && block.timeline.length > 1) ||
+      !(block.timeline && block.timeline.length) ? timeline : [];
+  for (const entry of shownTimeline) {
+    const label = mask(entry.app);
     const candidate = (entry.detour_candidate ? '（detour候補）' : '') +
         (entry.parallel ? '（並行）' : '');
     const time = entry.start_ms != null ?
@@ -550,25 +618,19 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     lines.push(`${time}${label} ${formatDurationJa(entry.active_ms)}` +
         candidate);
   }
-  for (const ann of block.annotations || []) {
+  for (const ann of (block.annotations || []).slice(1)) {
     lines.push(`話したこと: ${ann.title}`);
   }
   for (const rel of block.related || []) {
-    const t = rel.title ? `「${mask(rel.title)}」` : '';
-    const proj = rel.project ? ` (${rel.project})` : '';
-    lines.push(`関連: ${rel.device} ${mask(rel.app)}${t}${proj}`);
+    const proj = rel.project ? ` / ${rel.project}` : '';
+    lines.push(`関連: ${rel.device} ${mask(rel.app)}${proj}`);
   }
-  if (block.detour_candidate) lines.push('detour候補');
   lines.push(markerFor(device, date));
   // Separated human section: user memo lives below this header
   // and is preserved across rewrites (see syncBlocksToCalendar).
   lines.push('---', 'メモ', block.memo || '');
   // Title = dominant app name + highest-importance detail.
   const app = mask(block.app || '不明');
-  let detail = titleDetailForBlock(block);
-  if (detail && mask(detail) !== detail) {
-    detail = app === 'ゲーム' ? null : 'ゲーム';
-  }
   // Persona emphasis: decrease is the most visible thing on
   // the calendar (tomato + prefix), increase is basil, generic
   // smartphone use recedes (graphite).
@@ -587,8 +649,7 @@ export function eventBodyForBlock(device, date, block, options = {}) {
       'Other': '8'}[block.cluster] || null;
   const prefix = '';
   return {
-    summary: prefix +
-      (detail && detail !== app ? `${app}: ${detail}` : app),
+    summary: prefix + lines[0],
     colorId: clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
