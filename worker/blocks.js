@@ -2292,9 +2292,12 @@ export function makeBlocks(records, options = {}) {
   // block with what was discussed (one line, daily batch).
   const annotations = deduped.filter(
       (r) => r.source === 'muse-annotation' && r.title);
+  const audioSegments = deduped.filter(
+      (r) => r.source === 'audio' || r.kind === 'audio');
   const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
   const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app &&
-      r.source !== 'muse-annotation' &&
+      r.source !== 'muse-annotation' && r.source !== 'audio' &&
+      r.kind !== 'audio' &&
       // Foreground-service background intervals are evidence, not
       // activity: an always-on service (e.g. BuzzKill) would
       // otherwise become one giant block absorbing the day.
@@ -2362,6 +2365,36 @@ export function makeBlocks(records, options = {}) {
       });
     }
   }
+  // Audio layer: attach to overlapping activity block; create an
+  // own scene block only when no activity covers it (train etc).
+  for (const audio of audioSegments) {
+    const item = {
+      title: audio.title, scene: (audio.meta && audio.meta.scene) || audio.app,
+      labels: (audio.meta && audio.meta.labels) || [],
+      transcript: (audio.meta && audio.meta.transcript) || '',
+      evidence: (audio.meta && audio.meta.evidence) || [],
+      start_ms: audio.start_ms, end_ms: audio.end_ms,
+    };
+    let best = null; let bestOverlap = 0;
+    for (const block of blocks) {
+      const overlap = Math.min(block.end_ms, audio.end_ms) -
+          Math.max(block.start_ms, audio.start_ms);
+      if (overlap > bestOverlap) { bestOverlap = overlap; best = block; }
+    }
+    if (best && bestOverlap >= Math.min(3 * 60_000,
+        (audio.end_ms - audio.start_ms) / 2)) {
+      (best.audio_segments = best.audio_segments || []).push(item);
+    } else if (audio.end_ms - audio.start_ms >= 3 * 60_000) {
+      blocks.push({
+        app: item.scene || '音声', title: audio.title,
+        start_ms: audio.start_ms, end_ms: audio.end_ms,
+        span_ms: audio.end_ms - audio.start_ms,
+        active_ms: audio.end_ms - audio.start_ms,
+        audio_segments: [item], cluster: 'Other',
+      });
+    }
+  }
+  blocks.sort((a, b) => a.start_ms - b.start_ms);
   for (const block of blocks) {
     if (block.annotations) {
       block.annotations.sort((a, b) => a.start_ms - b.start_ms);

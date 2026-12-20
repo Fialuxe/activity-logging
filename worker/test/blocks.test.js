@@ -1060,3 +1060,19 @@ test('idle ScreenTime Bridge foreground forms no block', () => {
   ], {deviceType: 'phone'}).blocks;
   assert.deepEqual(used.map((b) => b.app), ['ScreenTime Bridge']);
 });
+
+
+test('audio segment attaches to activity, own block when alone', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 30, 'Slack'),
+    {start_ms: T0 + 5 * MIN, end_ms: T0 + 20 * MIN, app: '会話',
+      title: '相談', kind: 'audio', passive: true, source: 'audio',
+      meta: {scene: '会話', transcript: '相談', labels: []}},
+    {start_ms: T0 + 60 * MIN, end_ms: T0 + 95 * MIN, app: '電車',
+      title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
+      meta: {scene: '電車', transcript: '次は調布', labels: []}},
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 120 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Slack', '電車']);
+  assert.equal(blocks[0].audio_segments[0].scene, '会話');
+});

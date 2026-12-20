@@ -626,6 +626,14 @@ export function eventBodyForBlock(device, date, block, options = {}) {
   for (const ann of (block.annotations || []).slice(1)) {
     lines.push(`${formatTimeJst(ann.start_ms ?? block.start_ms)}–${formatTimeJst(ann.end_ms ?? block.end_ms)} ${mask(ann.title)}`);
   }
+  for (const audio of block.audio_segments || []) {
+    const labels = (audio.labels || []).map((l) =>
+      `${l.label} ${l.percent}%`).join(' · ');
+    lines.push(`${formatTimeJst(audio.start_ms)}–` +
+        `${formatTimeJst(audio.end_ms)} ${mask(audio.scene || '音声')}` +
+        (labels ? `（${labels}）` : '') +
+        (audio.transcript ? ` — ${mask(cleanText(audio.transcript, 80))}` : ''));
+  }
   for (const rel of block.related || []) {
     const proj = rel.project ? ` / ${rel.project}` : '';
     lines.push(`${formatTimeJst(rel.start_ms ?? block.start_ms)}–${formatTimeJst(rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
