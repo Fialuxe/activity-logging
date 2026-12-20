@@ -328,8 +328,8 @@ test('nightly cron without calendar config: stores blocks + report, ' +
   await callJson(env, '/heartbeat', {
     method: 'POST', token: WIN_TOKEN, body: {device: 'win-home'},
   });
-  // 2026-12-18 03:10 JST.
-  const nowMs = Date.parse('2026-12-18T03:10:00+09:00');
+  // 2026-12-18 00:15 JST, just after the target day closes.
+  const nowMs = Date.parse('2026-12-18T00:15:00+09:00');
   const report = await worker.scheduled({scheduledTime: nowMs}, env, {});
   assert.equal(report.date, '2026-12-17');
   assert.equal(report.devices['win-home'].block_count, 2);
@@ -346,10 +346,16 @@ test('nightly cron without calendar config: stores blocks + report, ' +
   const latest = (await callJson(env, '/report/latest',
       {token: READ_TOKEN})).json;
   assert.equal(latest.report.date, '2026-12-17');
-  // Outside the 03:00 JST hour the scheduled handler does nothing.
+  // Outside 00:15-01:00 JST the scheduled handler does nothing.
   const noon = Date.parse('2026-12-18T12:00:00+09:00');
   assert.equal(await worker.scheduled({scheduledTime: noon}, env, {}),
       null);
+  const midnight = Date.parse('2026-12-18T00:00:00+09:00');
+  assert.equal(await worker.scheduled({scheduledTime: midnight}, env, {}),
+      null);
+  const lastRun = Date.parse('2026-12-18T01:00:00+09:00');
+  assert.equal((await worker.scheduled({scheduledTime: lastRun}, env, {}))
+      .date, '2026-12-17');
 });
 
 /**
@@ -406,7 +412,7 @@ test('nightly cron with calendar: 40-insert split across runs, ' +
     record(i * 10, 5, 'App' + i));
   await ingest(env, records);
   const mock = makeGoogleMock();
-  const nowMs = Date.parse('2026-12-18T03:10:00+09:00');
+  const nowMs = Date.parse('2026-12-18T00:15:00+09:00');
   const first = await runNightly(env, nowMs, {fetchFn: mock.fetchFn});
   assert.equal(first.devices['win-home'].block_count, 90);
   assert.equal(first.devices['win-home'].calendar.inserted, 40);

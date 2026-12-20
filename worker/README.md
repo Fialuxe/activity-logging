@@ -46,7 +46,7 @@ keyword (default list in `calendar.js`, e.g. パパ活） display as
 ゲーム in the title and description timeline; override the list
 with env `GAME_TITLE_KEYWORDS` (JSON array or comma-separated).
 
-Cron: every 5 minutes 03:00–03:55 JST. Computes yesterday's blocks per
+Cron: every 15 minutes 00:15–01:00 JST. Computes yesterday's blocks per
 device, stores them, writes calendars when configured (max 40 inserts
 per run — free-tier subrequest limit; later runs in the hour finish
 the rest idempotently), and stores the daily report. With no Google

@@ -33,7 +33,7 @@
  *                         instead of writing events itself). Scoped to
  *                         the caller's device so no broad read token
  *                         ever ships in an app (section 9).
- * Cron (wrangler.toml): every 5min during 03:00-03:55 JST; computes
+ * Cron (wrangler.toml): every 15min during 00:15-01:00 JST; computes
  * yesterday's blocks per device, stores them, writes the calendar
  * when configured (max 40 inserts per run, section 6), and stores
  * the coverage + silent-device report.
@@ -1276,7 +1276,7 @@ async function handleLatestReport(request, env) {
 /**
  * POST /run — manual trigger of the nightly job (blocking + diff
  * calendar write), so the pipeline can be verified on demand
- * instead of waiting for the 03:00 JST cron. Read-token auth.
+ * instead of waiting for the 00:15 JST cron. Read-token auth.
  * One day per invocation (Workers free-tier 50-subrequest limit:
  * two days of calendar inserts in one call exceed it). Without
  * parameters it runs yesterday (JST); ?date=YYYY-MM-DD runs that
@@ -1414,7 +1414,7 @@ async function recordCalendarSync(env, device, date, sync) {
  * Nightly job: compute yesterday's (JST) blocks per device, store
  * them, write calendars when configured within the shared insert
  * budget, and store the coverage + silent-device report. Exported
- * for tests; the scheduled handler gates it to the 03:00 JST hour.
+ * for tests; the scheduled handler gates it to 00:15-01:00 JST.
  * @param {!Object} env
  * @param {number} nowMs
  * @param {!Object=} options {fetchFn, date} — date overrides the
@@ -1617,8 +1617,8 @@ export default {
   },
 
   /**
-   * Cron entry. wrangler.toml fires every 5 minutes during
-   * 18:00-18:55 UTC = 03:00-03:55 JST; the hour check here is a
+   * Cron entry. wrangler.toml fires every 15 minutes during
+   * 15:15-16:00 UTC = 00:15-01:00 JST; the time check here is a
    * second guard so a misconfigured trigger cannot run it at noon.
    * Split runs converge: blocks are recomputed deterministically and
    * the calendar sync inserts at most 40 per run.
@@ -1630,8 +1630,9 @@ export default {
   async scheduled(event, env, ctx) {
     const nowMs = event && event.scheduledTime ?
         event.scheduledTime : Date.now();
-    const jstHour = new Date(nowMs + JST_OFFSET_MS).getUTCHours();
-    if (jstHour !== 3) return null;
+    const jst = new Date(nowMs + JST_OFFSET_MS);
+    const jstMinutes = jst.getUTCHours() * 60 + jst.getUTCMinutes();
+    if (jstMinutes < 15 || jstMinutes > 60) return null;
     const report = await runNightly(env, nowMs);
     if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.resolve(report));
     return report;
