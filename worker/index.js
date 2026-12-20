@@ -972,44 +972,18 @@ export function sanitizePersonaConfig(raw, base = null) {
 }
 
 /**
- * Persona config from the PERSONA_CONFIG env var, or null when unset
- * or invalid (persona mode then stays off, as before).
- * @param {!Object} env
- * @return {?Object}
- */
-function envPersona(env) {
-  if (!env.PERSONA_CONFIG) return null;
-  return sanitizePersonaConfig(env.PERSONA_CONFIG).persona;
-}
-
-/**
- * The persona config in force for one device: the device's own
- * stored config (PUT /persona, the phone quick-change) when present,
- * otherwise the PERSONA_CONFIG env fallback. A missing table (schema
- * not yet applied) or a corrupt stored row falls back to env rather
- * than breaking block computation for every device.
+ * Persona mode is permanently disabled (2026-12-21): a stale
+ * PERSONA_CONFIG env var still carried enabled:true after the
+ * 2026-12-19 revert, so neither the env var nor a stored device
+ * config can turn it back on. The single smartphone calendar is
+ * the only phone view; appropriate/inappropriate sync empty.
  * @param {!Object} env
  * @param {string} device
  * @return {!Promise<{persona: ?Object, source: string,
  *     updated_at_ms: ?number}>}
  */
 async function effectivePersona(env, device) {
-  try {
-    const row = await env.DB.prepare(
-        'SELECT config, updated_at_ms FROM persona_configs ' +
-        'WHERE device = ?').bind(device).first();
-    if (row) {
-      const {persona} = sanitizePersonaConfig(row.config);
-      if (persona) {
-        return {persona, source: 'device',
-          updated_at_ms: row.updated_at_ms};
-      }
-    }
-  } catch {
-    // Table absent or unreadable: env fallback below.
-  }
-  const fromEnv = envPersona(env);
-  return {persona: fromEnv, source: fromEnv ? 'env' : 'default',
+  return {persona: defaultPersona(), source: 'disabled',
     updated_at_ms: null};
 }
 
@@ -1176,6 +1150,7 @@ async function handlePutPersona(request, env, url) {
   const {persona, error} = sanitizePersonaConfig(
       candidate, current.persona || defaultPersona());
   if (error) return errorResponse(400, error);
+  persona.enabled = false;
   const nowMs = Date.now();
   const configJson = JSON.stringify(persona);
   if (current.source === 'device' &&

@@ -519,22 +519,20 @@ test('muse-annotation ingest: defaults, date+range idempotency, ' +
   assert.equal(json.records[0].title, '直した要約');
 });
 
-test('persona: env fallback, device-token-only auth, PUT overrides ' +
-    'env for blocking', async () => {
+test('persona: permanently disabled despite env/stored config; ' +
+    'device-token-only auth', async () => {
   const env = makeEnv({PERSONA_CONFIG: JSON.stringify({
     enabled: true, observed: ['Slack', 'LINE'], increase: [],
     decrease: ['勉強より、パパ活。'],
   })});
-  // GET falls back to env before any device save.
+  // GET ignores a stale enabled:true PERSONA_CONFIG env var.
   const before = await callJson(env, '/persona?device=android',
       {token: ANDROID_TOKEN});
   assert.equal(before.status, 200, JSON.stringify(before.json));
-  assert.equal(before.json.source, 'env');
-  assert.deepEqual(before.json.persona.observed, ['Slack', 'LINE']);
-  assert.deepEqual(before.json.persona.increase, []);
-  assert.deepEqual(before.json.persona.decrease, ['勉強より、パパ活。']);
-  // Afternoon focus = increase + observed (observed only here).
-  assert.deepEqual(before.json.afternoon_focus.apps, ['Slack', 'LINE']);
+  assert.equal(before.json.source, 'disabled');
+  assert.equal(before.json.persona.enabled, false);
+  assert.deepEqual(before.json.persona.observed, []);
+  assert.deepEqual(before.json.afternoon_focus.apps, []);
   // Read token, another device's token, no token: all rejected.
   for (const token of [READ_TOKEN, WIN_TOKEN, undefined]) {
     assert.equal((await callJson(env, '/persona?device=android',
@@ -552,14 +550,12 @@ test('persona: env fallback, device-token-only auth, PUT overrides ' +
       increase: [], decrease: ['勉強より、パパ活。']},
   });
   assert.equal(put.status, 200, JSON.stringify(put.json));
-  assert.equal(put.json.source, 'device');
-  assert.ok(put.json.updated_at_ms > 0);
+  assert.equal(put.json.persona.enabled, false);
   const after = await callJson(env, '/persona?device=android',
       {token: ANDROID_TOKEN});
-  assert.equal(after.json.source, 'device');
-  assert.deepEqual(after.json.persona.observed,
-      ['Slack', 'LINE', 'Bumble']);
-  // Blocking uses the stored lists, not env: Bumble is observed now.
+  assert.equal(after.json.source, 'disabled');
+  assert.equal(after.json.persona.enabled, false);
+  // Blocking never tags persona.
   const base = Date.parse('2026-12-17T09:00:00+09:00');
   const phoneRec = (startMin, app) => ({
     device: 'android', source: 'screentime-bridge', kind: 'foreground',
