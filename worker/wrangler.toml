@@ -20,14 +20,14 @@ binding = "DB"
 database_name = "activity-logging"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
-# Cron triggers are UTC. 15:15-16:00 UTC = 00:15-01:00 JST next day:
-# just after the target day closes, with 15 minutes for late device
-# ingest before the first run and later runs catching arrivals until
-# 01:00. Every 15 minutes so calendar writes split at max 40 inserts
-# per run (Workers free-tier subrequest limit, DESIGN.md section 6);
-# the handler also checks the JST time itself before running.
+# Cron triggers are UTC. Twice daily Asia/Tokyo: 00:00-00:45 JST
+# (15:00-15:45 UTC) finalizes yesterday, and 12:00-12:45 JST
+# (03:00-03:45 UTC) reflects the current morning. Split runs every
+# 15 minutes keep calendar writes at max 40 inserts per run (Workers
+# free-tier subrequest limit, DESIGN.md section 6) and catch late
+# device ingest; the handler also checks the JST time itself.
 [triggers]
-crons = ["15,30,45 15 * * *", "0 16 * * *"]
+crons = ["0,15,30,45 15 * * *", "0,15,30,45 3 * * *"]
 
 [vars]
 # Non-secret configuration only. Secrets go through `wrangler secret put`.

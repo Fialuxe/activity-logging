@@ -84,6 +84,9 @@ export const DEFAULT_OPTIONS = {
   shortCommMinMs: 10_000,
   shortCommActionMin: 5,
   shortCommDensityPerMin: 6,
+  // Calendar-presence absence blocks (source 'calendar-presence')
+  // shorter than this are detection noise, not a real leave.
+  calendarPresenceMinMs: 3 * 60_000,
   // 'pc' | 'phone'. Phone disables AFK trim (screen-off ends sessions).
   deviceType: 'pc',
 };
@@ -2189,6 +2192,243 @@ function applyRawEvents(normalized, windowEndMs) {
 }
 
 /**
+ * Calendar presence (source 'calendar-presence'): the phone
+ * watches the places of scheduled calendar events and sends only
+ * probable leave/return point records — kind 'event', app
+ * '予定場所', title 'たぶん出た' / 'たぶん戻った', and meta
+ * {event_type: 'calendar_leave' | 'calendar_return',
+ * calendar_event_ref, event_title, confidence, scheduled_start,
+ * scheduled_end}. No coordinates ever arrive, and only those
+ * whitelisted meta fields are read here, so nothing else in meta
+ * can reach a block or the calendar. Leave/return pair per
+ * calendar_event_ref into one absence block ('<event_title> ·
+ * 離席', app '予定場所'); the records themselves never enter the
+ * generic activity pipeline, so they cannot form fragments.
+ */
+
+/** Duplicate leave/return detections within this window collapse. */
+const CALENDAR_PRESENCE_DUP_MS = 10 * 60_000;
+
+/**
+ * Parses a meta time: epoch ms number, numeric string, or ISO.
+ * @param {*} value
+ * @return {?number}
+ */
+function parseMetaTimeMs(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    return Number(value.trim());
+  }
+  return parseTimeMs(value);
+}
+
+/**
+ * Normalizes a confidence value: a finite number in 0..100, or a
+ * short label string; anything else is unknown (null).
+ * @param {*} value
+ * @return {?(number|string)}
+ */
+function confidenceValue(value) {
+  if (typeof value === 'number' && Number.isFinite(value) &&
+      value >= 0 && value <= 100) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim().slice(0, 32);
+  }
+  return null;
+}
+
+/**
+ * Extracts one calendar-presence point event from a normalized
+ * record, or null when it is not a leave/return.
+ * @param {!Object} r Normalized record.
+ * @return {?Object}
+ */
+function calendarPresenceEvent(r) {
+  const meta = r.meta || {};
+  const type = meta.event_type;
+  if (type !== 'calendar_leave' && type !== 'calendar_return') {
+    return null;
+  }
+  const ref = meta.calendar_event_ref;
+  const eventTitle = typeof meta.event_title === 'string' &&
+      meta.event_title.trim() ? meta.event_title.trim() : null;
+  return {
+    type,
+    at_ms: r.start_ms,
+    calendar_event_ref: (typeof ref === 'string' && ref.trim()) ?
+        ref.trim() :
+        (typeof ref === 'number' && Number.isFinite(ref) ?
+            String(ref) : null),
+    event_title: eventTitle,
+    confidence: confidenceValue(meta.confidence),
+    scheduled_start_ms: parseMetaTimeMs(
+        meta.scheduled_start ?? meta.scheduled_start_ms),
+    scheduled_end_ms: parseMetaTimeMs(
+        meta.scheduled_end ?? meta.scheduled_end_ms),
+  };
+}
+
+/**
+ * Builds one absence block from a leave and its return (or null
+ * return for an unpaired leave closed at endMs).
+ * @param {!Object} leave
+ * @param {?Object} ret
+ * @param {number} endMs Block end (return time, or the unpaired
+ *     leave's scheduled_end / window end).
+ * @param {string} endSource 'return' | 'scheduled_end' | 'window_end'.
+ * @return {!Object} Block in toBlock shape plus calendar_presence.
+ */
+function calendarAbsenceBlock(leave, ret, endMs, endSource) {
+  const eventTitle = leave.event_title ||
+      (ret && ret.event_title) || null;
+  const title = eventTitle ? `${eventTitle} · 離席` : '予定場所 · 離席';
+  const numericConfidences = [leave.confidence,
+    ret && ret.confidence]
+      .filter((c) => typeof c === 'number');
+  return {
+    app: '予定場所',
+    apps: null,
+    title,
+    titles: [title],
+    media_titles: [],
+    media_plays: [],
+    domain: null,
+    project: null,
+    start_ms: leave.at_ms,
+    end_ms: endMs,
+    start: new Date(leave.at_ms).toISOString(),
+    end: new Date(endMs).toISOString(),
+    span_ms: endMs - leave.at_ms,
+    active_ms: endMs - leave.at_ms,
+    passive: true,
+    detour_ms: 0,
+    detours: [],
+    timeline: [],
+    context: null,
+    gap_before_ms: null,
+    gap_before_kind: null,
+    session_index: 0,
+    sphere_index: 0,
+    is_session_start: false,
+    is_sphere_start: false,
+    detour_candidate: false,
+    persona: null,
+    pattern: null,
+    connected_gaps: [],
+    parallel_media: [],
+    action_count: 0,
+    action_exception: false,
+    cluster: 'Other',
+    genre: null,
+    calendar_presence: {
+      calendar_event_ref: leave.calendar_event_ref ||
+          (ret && ret.calendar_event_ref) || null,
+      event_title: eventTitle,
+      paired: Boolean(ret),
+      leave_ms: leave.at_ms,
+      return_ms: ret ? ret.at_ms : null,
+      leave_confidence: leave.confidence,
+      return_confidence: ret ? ret.confidence : null,
+      confidence: numericConfidences.length ?
+          Math.min(...numericConfidences) :
+          (leave.confidence ?? (ret && ret.confidence) ?? null),
+      scheduled_start_ms: leave.scheduled_start_ms ??
+          (ret && ret.scheduled_start_ms) ?? null,
+      scheduled_end_ms: leave.scheduled_end_ms ??
+          (ret && ret.scheduled_end_ms) ?? null,
+      end_source: endSource,
+    },
+  };
+}
+
+/**
+ * Pairs calendar-presence leave/return events per
+ * calendar_event_ref into absence blocks. An unpaired leave
+ * extends to its scheduled_end when known (and after the leave),
+ * else to the window end. Absences shorter than
+ * calendarPresenceMinMs are noise and dropped. An unpaired
+ * return forms no block; it is returned for point annotation of
+ * an overlapping block.
+ * @param {!Array<!Object>} records Normalized calendar-presence
+ *     records.
+ * @param {number} windowEndMs
+ * @param {!Object} opts
+ * @return {{blocks: !Array<!Object>, unpairedReturns: !Array<!Object>}}
+ */
+function calendarPresenceBlocks(records, windowEndMs, opts) {
+  const minMs = opts.calendarPresenceMinMs ?? 3 * 60_000;
+  const groups = new Map();
+  for (const r of records) {
+    const ev = calendarPresenceEvent(r);
+    if (!ev) continue;
+    // Contract pairs per calendar_event_ref; without one, fall
+    // back to event identity so a missing ref still pairs
+    // instead of fragmenting.
+    const key = ev.calendar_event_ref ??
+        `title:${ev.event_title || ''}|${ev.scheduled_start_ms ?? ''}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(ev);
+  }
+  const blocks = [];
+  const unpairedReturns = [];
+  const pushBlock = (leave, ret, endMs, endSource) => {
+    if (endMs - leave.at_ms >= minMs) {
+      blocks.push(calendarAbsenceBlock(leave, ret, endMs, endSource));
+    }
+  };
+  const closeUnpairedLeave = (leave) => {
+    if (leave.scheduled_end_ms !== null &&
+        leave.scheduled_end_ms > leave.at_ms) {
+      pushBlock(leave, null, leave.scheduled_end_ms, 'scheduled_end');
+    } else {
+      pushBlock(leave, null, windowEndMs, 'window_end');
+    }
+  };
+  for (const events of groups.values()) {
+    events.sort((a, b) => a.at_ms - b.at_ms ||
+        (a.type === b.type ? 0 :
+            a.type === 'calendar_leave' ? -1 : 1));
+    let pendingLeave = null;
+    let lastReturnMs = null;
+    for (const ev of events) {
+      if (ev.type === 'calendar_leave') {
+        if (pendingLeave &&
+            ev.at_ms - pendingLeave.at_ms <=
+                CALENDAR_PRESENCE_DUP_MS) {
+          // Duplicate detection of the same leave: keep the
+          // earliest time, fill in anything it lacked.
+          pendingLeave.confidence ??= ev.confidence;
+          pendingLeave.event_title ??= ev.event_title;
+          pendingLeave.scheduled_start_ms ??= ev.scheduled_start_ms;
+          pendingLeave.scheduled_end_ms ??= ev.scheduled_end_ms;
+          continue;
+        }
+        if (pendingLeave) closeUnpairedLeave(pendingLeave);
+        pendingLeave = ev;
+      } else if (pendingLeave && ev.at_ms > pendingLeave.at_ms) {
+        pushBlock(pendingLeave, ev, ev.at_ms, 'return');
+        pendingLeave = null;
+        lastReturnMs = ev.at_ms;
+      } else if (pendingLeave) {
+        // Return at/before the pending leave: stale, ignore.
+        continue;
+      } else if (lastReturnMs !== null &&
+          ev.at_ms - lastReturnMs <= CALENDAR_PRESENCE_DUP_MS) {
+        continue; // Duplicate detection of the same return.
+      } else {
+        unpairedReturns.push(ev);
+        lastReturnMs = ev.at_ms;
+      }
+    }
+    if (pendingLeave) closeUnpairedLeave(pendingLeave);
+  }
+  blocks.sort((a, b) => a.start_ms - b.start_ms);
+  unpairedReturns.sort((a, b) => a.at_ms - b.at_ms);
+  return {blocks, unpairedReturns};
+}
+
+/**
  * Main entry: records -> {blocks, coverage}.
  * @param {!Array<!Object>} records Raw records for ONE device.
  * @param {!Object=} options Overrides for DEFAULT_OPTIONS, plus:
@@ -2210,8 +2450,12 @@ export function makeBlocks(records, options = {}) {
   const seen = new Set();
   const deduped = [];
   for (const r of normalized) {
-    const key = [r.kind, r.app, r.title, r.domain, r.start_ms, r.end_ms]
-        .join('|');
+    // event_type / calendar_event_ref distinguish point events
+    // that share time, app and title (two calendar places left
+    // in the same minute are two leaves, not a duplicate).
+    const key = [r.kind, r.app, r.title, r.domain, r.start_ms, r.end_ms,
+      (r.meta && r.meta.event_type) || '',
+      (r.meta && r.meta.calendar_event_ref) || ''].join('|');
     if (!seen.has(key)) {
       seen.add(key);
       deduped.push(r);
@@ -2223,6 +2467,12 @@ export function makeBlocks(records, options = {}) {
   const rawWindowEnd = options.windowEndMs ??
       (nowMs ?? (deduped.length ?
         Math.max(...deduped.map((r) => r.end_ms)) : 0));
+  const homeEventsEarly = deduped.filter(
+      (r) => r.source === 'home-presence');
+  // Same for calendar presence: kind 'event' records are consumed
+  // by applyRawEvents/sessionizeEvents, so capture them first.
+  const calendarEventsEarly = deduped.filter(
+      (r) => r.source === 'calendar-presence');
   const sessionized = [...applyRawEvents(deduped, rawWindowEnd)];
   deduped.length = 0;
   deduped.push(...sessionized.sort((a, b) =>
@@ -2294,9 +2544,17 @@ export function makeBlocks(records, options = {}) {
       (r) => r.source === 'muse-annotation' && r.title);
   const audioSegments = deduped.filter(
       (r) => r.source === 'audio' || r.kind === 'audio');
+  // Home presence (DayLog 3.6): only leave/return timestamps ever
+  // arrive — the home coordinates stay on the phone. Pair them
+  // into away intervals; an unpaired leave stays open to the
+  // window end, an unpaired return opens at the window start.
+  const homeEvents = homeEventsEarly
+      .sort((a, b) => a.start_ms - b.start_ms);
   const gapMarkers = deduped.filter((r) => GAP_KINDS.has(r.kind));
   const activity = deduped.filter((r) => !GAP_KINDS.has(r.kind) && r.app &&
       r.source !== 'muse-annotation' && r.source !== 'audio' &&
+      r.source !== 'home-presence' &&
+      r.source !== 'calendar-presence' &&
       r.kind !== 'audio' &&
       // Foreground-service background intervals are evidence, not
       // activity: an always-on service (e.g. BuzzKill) would
@@ -2392,6 +2650,84 @@ export function makeBlocks(records, options = {}) {
         active_ms: audio.end_ms - audio.start_ms,
         audio_segments: [item], cluster: 'Other',
       });
+    }
+  }
+  // Away intervals as their own blocks (外出中), with the exact
+  // leave/return times in the description. Short hops under
+  // 10 minutes are noise (geofence flutter / nearby errand edge)
+  // unless both endpoints are known.
+  {
+    const windowStart = options.windowStartMs ??
+        (deduped.length ? deduped[0].start_ms : 0);
+    const windowEnd = options.windowEndMs ??
+        (deduped.length ? Math.max(...deduped.map((r) => r.end_ms)) : windowStart);
+    let leaveMs = null;
+    const away = [];
+    for (const ev of homeEvents) {
+      const type = ev.meta && ev.meta.event_type;
+      if (type === 'home_leave' && leaveMs === null) {
+        leaveMs = ev.start_ms;
+      } else if (type === 'home_return') {
+        away.push({start_ms: leaveMs ?? windowStart, end_ms: ev.start_ms,
+          leave_ms: leaveMs, return_ms: ev.start_ms});
+        leaveMs = null;
+      }
+    }
+    if (leaveMs !== null) {
+      away.push({start_ms: leaveMs, end_ms: windowEnd,
+        leave_ms: leaveMs, return_ms: null});
+    }
+    for (const iv of away) {
+      if (iv.end_ms - iv.start_ms < 10 * 60_000 &&
+          !(iv.leave_ms !== null && iv.return_ms !== null)) continue;
+      if (iv.end_ms <= iv.start_ms) continue;
+      blocks.push({
+        app: '外出中', title: '外出中',
+        start_ms: iv.start_ms, end_ms: iv.end_ms,
+        span_ms: iv.end_ms - iv.start_ms,
+        active_ms: iv.end_ms - iv.start_ms,
+        home_events: [
+          ...(iv.leave_ms !== null ?
+            [{type: 'home_leave', at_ms: iv.leave_ms}] : []),
+          ...(iv.return_ms !== null ?
+            [{type: 'home_return', at_ms: iv.return_ms}] : []),
+        ],
+        cluster: 'Other',
+      });
+    }
+  }
+  // Calendar-presence absences as their own blocks (予定場所),
+  // paired per calendar_event_ref; see calendarPresenceBlocks.
+  // An unpaired return annotates the overlapping block as a
+  // point note instead of forming a fragment of its own.
+  if (calendarEventsEarly.length) {
+    const presenceWindowEnd = options.windowEndMs ?? rawWindowEnd;
+    const presence = calendarPresenceBlocks(
+        calendarEventsEarly, presenceWindowEnd, opts);
+    blocks.push(...presence.blocks);
+    for (const ret of presence.unpairedReturns) {
+      const overlapping = blocks.filter((b) =>
+        b.start_ms <= ret.at_ms && ret.at_ms <= b.end_ms);
+      // Prefer a real activity block over another absence/away
+      // block, then the narrowest span (most specific context).
+      overlapping.sort((a, b) =>
+        (a.calendar_presence ? 1 : 0) - (b.calendar_presence ? 1 : 0) ||
+        (a.end_ms - a.start_ms) - (b.end_ms - b.start_ms));
+      const target = overlapping[0];
+      if (!target) continue;
+      (target.calendar_presence_notes =
+          target.calendar_presence_notes || []).push({
+            type: 'calendar_return',
+            at_ms: ret.at_ms,
+            calendar_event_ref: ret.calendar_event_ref,
+            event_title: ret.event_title,
+            confidence: ret.confidence,
+          });
+    }
+    for (const block of blocks) {
+      if (block.calendar_presence_notes) {
+        block.calendar_presence_notes.sort((a, b) => a.at_ms - b.at_ms);
+      }
     }
   }
   blocks.sort((a, b) => a.start_ms - b.start_ms);

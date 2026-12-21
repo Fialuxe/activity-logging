@@ -1076,3 +1076,201 @@ test('audio segment attaches to activity, own block when alone', () => {
   assert.deepEqual(blocks.map((b) => b.app), ['Slack', '電車']);
   assert.equal(blocks[0].audio_segments[0].scene, '会話');
 });
+
+test('home leave/return pair into an away block, no coordinates', () => {
+  const ev = (min, type) => ({start_ms: T0 + min * MIN,
+    end_ms: T0 + min * MIN, app: '外出・帰宅', kind: 'event',
+    source: 'home-presence', meta: {event_type: type}});
+  const {blocks} = makeBlocks([
+    ev(60, 'home_leave'), ev(300, 'home_return'),
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 600 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['外出中']);
+  assert.equal(blocks[0].start_ms, T0 + 60 * MIN);
+  assert.equal(blocks[0].end_ms, T0 + 300 * MIN);
+  assert.deepEqual(blocks[0].home_events.map((e) => e.type),
+      ['home_leave', 'home_return']);
+});
+
+test('unpaired home leave stays open to window end', () => {
+  const {blocks} = makeBlocks([
+    {start_ms: T0 + 60 * MIN, end_ms: T0 + 60 * MIN,
+      app: '外出・帰宅', kind: 'event', source: 'home-presence',
+      meta: {event_type: 'home_leave'}},
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 600 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['外出中']);
+  assert.equal(blocks[0].end_ms, T0 + 600 * MIN);
+});
+
+/**
+ * Calendar-presence point record `min` minutes after T0.
+ * @param {number} min
+ * @param {string} type 'calendar_leave' | 'calendar_return'.
+ * @param {!Object=} meta Extra meta fields.
+ * @param {!Object=} extra Record overrides.
+ * @return {!Object}
+ */
+function cp(min, type, meta = {}, extra = {}) {
+  return {
+    device: 'android', source: 'calendar-presence', kind: 'event',
+    start_ms: T0 + min * MIN, end_ms: T0 + min * MIN,
+    app: '予定場所',
+    title: type === 'calendar_leave' ? 'たぶん出た' : 'たぶん戻った',
+    meta: {event_type: type, ...meta},
+    ...extra,
+  };
+}
+const CP_OPTS = {deviceType: 'phone', windowStartMs: T0,
+  windowEndMs: T0 + 600 * MIN};
+
+test('calendar leave/return pair per ref into absence blocks, ' +
+    'no generic fragments', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 30, 'Slack', {device: 'android',
+      source: 'screentime-bridge'}),
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence: 0.8,
+      scheduled_start: new Date(T0 + 60 * MIN).toISOString(),
+      scheduled_end: new Date(T0 + 150 * MIN).toISOString()}),
+    cp(70, 'calendar_leave', {calendar_event_ref: 'ev-b',
+      event_title: '会議', confidence: 70}),
+    cp(100, 'calendar_return', {calendar_event_ref: 'ev-b',
+      event_title: '会議', confidence: 0.9}),
+    cp(140, 'calendar_return', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence: 0.9}),
+  ], CP_OPTS);
+  assert.deepEqual(blocks.map((b) => b.app),
+      ['Slack', '予定場所', '予定場所']);
+  const [a, b] = blocks.slice(1);
+  assert.equal(a.title, 'IGLS · 離席');
+  assert.equal(a.start_ms, T0 + 60 * MIN);
+  assert.equal(a.end_ms, T0 + 140 * MIN);
+  assert.equal(a.calendar_presence.paired, true);
+  assert.equal(a.calendar_presence.end_source, 'return');
+  assert.equal(a.calendar_presence.confidence, 0.8);
+  assert.equal(a.calendar_presence.leave_confidence, 0.8);
+  assert.equal(a.calendar_presence.return_confidence, 0.9);
+  assert.equal(a.calendar_presence.scheduled_start_ms, T0 + 60 * MIN);
+  assert.equal(a.calendar_presence.scheduled_end_ms, T0 + 150 * MIN);
+  assert.equal(b.title, '会議 · 離席');
+  assert.equal(b.end_ms, T0 + 100 * MIN);
+});
+
+test('unpaired calendar leave extends to scheduled_end, else ' +
+    'window end', () => {
+  const scheduled = makeBlocks([
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence: 0.8,
+      scheduled_start: T0 + 60 * MIN,
+      scheduled_end: T0 + 150 * MIN}),
+  ], CP_OPTS).blocks;
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].end_ms, T0 + 150 * MIN);
+  assert.equal(scheduled[0].calendar_presence.paired, false);
+  assert.equal(scheduled[0].calendar_presence.end_source,
+      'scheduled_end');
+  assert.equal(scheduled[0].calendar_presence.return_ms, null);
+
+  const windowed = makeBlocks([
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS'}),
+  ], CP_OPTS).blocks;
+  assert.equal(windowed[0].end_ms, T0 + 600 * MIN);
+  assert.equal(windowed[0].calendar_presence.end_source, 'window_end');
+
+  // A scheduled_end at/before the leave is stale, not an end.
+  const stale = makeBlocks([
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', scheduled_end: T0 + 30 * MIN}),
+  ], CP_OPTS).blocks;
+  assert.equal(stale[0].end_ms, T0 + 600 * MIN);
+  assert.equal(stale[0].calendar_presence.end_source, 'window_end');
+});
+
+test('calendar absence under 3min is noise; exactly 3min stays', () => {
+  const meta = {calendar_event_ref: 'ev-a', event_title: 'IGLS'};
+  assert.deepEqual(makeBlocks([
+    cp(60, 'calendar_leave', meta), cp(62, 'calendar_return', meta),
+  ], CP_OPTS).blocks, []);
+  const kept = makeBlocks([
+    cp(60, 'calendar_leave', meta), cp(63, 'calendar_return', meta),
+  ], CP_OPTS).blocks;
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].span_ms, 3 * MIN);
+  // Unpaired leave with under 3min to the window end: noise too.
+  assert.deepEqual(makeBlocks([
+    cp(598, 'calendar_leave', meta),
+  ], CP_OPTS).blocks, []);
+});
+
+test('unpaired calendar return annotates the overlapping block, ' +
+    'forms none alone', () => {
+  const {blocks} = makeBlocks([
+    rec(0, 120, 'Slack', {device: 'android',
+      source: 'screentime-bridge'}),
+    cp(60, 'calendar_return', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence: 0.75}),
+  ], CP_OPTS);
+  assert.deepEqual(blocks.map((b) => b.app), ['Slack']);
+  assert.deepEqual(blocks[0].calendar_presence_notes, [{
+    type: 'calendar_return', at_ms: T0 + 60 * MIN,
+    calendar_event_ref: 'ev-a', event_title: 'IGLS',
+    confidence: 0.75,
+  }]);
+  assert.deepEqual(makeBlocks([
+    cp(60, 'calendar_return', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS'}),
+  ], CP_OPTS).blocks, []);
+});
+
+test('duplicate calendar detections collapse; leave-return-leave ' +
+    'is two absences', () => {
+  const meta = {calendar_event_ref: 'ev-a', event_title: 'IGLS'};
+  const {blocks} = makeBlocks([
+    cp(60, 'calendar_leave', meta),
+    cp(63, 'calendar_leave', meta), // duplicate detection
+    cp(120, 'calendar_return', meta),
+    cp(122, 'calendar_return', meta), // duplicate detection
+    cp(180, 'calendar_leave', meta),
+    cp(240, 'calendar_return', meta),
+  ], CP_OPTS);
+  assert.deepEqual(blocks.map((b) => [b.start_ms, b.end_ms]), [
+    [T0 + 60 * MIN, T0 + 120 * MIN],
+    [T0 + 180 * MIN, T0 + 240 * MIN],
+  ]);
+});
+
+test('same-minute leaves for two events both survive dedupe', () => {
+  const {blocks} = makeBlocks([
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS'}),
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-b',
+      event_title: '会議'}),
+    cp(120, 'calendar_return', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS'}),
+    cp(130, 'calendar_return', {calendar_event_ref: 'ev-b',
+      event_title: '会議'}),
+  ], CP_OPTS);
+  assert.deepEqual(blocks.map((b) => b.title),
+      ['IGLS · 離席', '会議 · 離席']);
+});
+
+test('calendar-presence never fragments: wrong kind, unknown ' +
+    'event_type, coordinates in meta', () => {
+  const {blocks} = makeBlocks([
+    // Kind malformed as foreground with a span: still paired
+    // as presence, never a generic 予定場所 activity block.
+    cp(60, 'calendar_leave', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', latitude: 35.681236, longitude: 139.767125},
+    {kind: 'foreground', end_ms: T0 + 65 * MIN}),
+    cp(120, 'calendar_return', {calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', lat: 35.681236, lng: 139.767125}),
+    cp(180, 'calendar_arrive', {calendar_event_ref: 'ev-b',
+      event_title: '会議'}),
+  ], CP_OPTS);
+  assert.deepEqual(blocks.map((b) => b.title), ['IGLS · 離席']);
+  assert.ok(!JSON.stringify(blocks).includes('35.681236') &&
+      !JSON.stringify(blocks).includes('139.767125'),
+      'coordinates must not reach blocks');
+});

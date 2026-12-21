@@ -176,8 +176,14 @@ export function blockKey(device, date, block) {
   // never match the event read back, and every re-run would delete
   // and re-insert the whole day (duplicates when the mutation cap
   // defers the deletes).
+  // Calendar-presence absences from different scheduled events
+  // can share a start second and the app 予定場所; the event ref
+  // keeps their keys (and calendar events) distinct.
+  const presenceRef = block.calendar_presence &&
+      block.calendar_presence.calendar_event_ref;
   return `${device}:${date}:${Math.floor(block.start_ms / 1000)}:` +
-      `${maskGameTitle(block.app || '')}`;
+      `${maskGameTitle(block.app || '')}` +
+      (presenceRef ? `:${presenceRef}` : '');
 }
 
 /**
@@ -300,7 +306,7 @@ const APP_COLORS = [
   [/unity|code|visual studio|android studio/i, '9'],
   [/amazon|メルカリ|mercari|paypay|bank|証券/i, '5'],
   [/zoom|meet/i, '2'],
-  [/calendar|clock|alexa/i, '2'],
+  [/calendar|clock|alexa|予定場所/i, '2'],
 ];
 const COLOR_PALETTE = ['2', '3', '4', '5', '6', '7', '9', '10', '11'];
 
@@ -511,7 +517,11 @@ export function blockLineForBlock(block, mask = (x) => x) {
   const app = mask(block.app || '不明');
   let where = app;
   let what = null;
-  if (block.app === 'Claude Code') {
+  if (block.calendar_presence) {
+    // Absence from a scheduled event's place: the title carries
+    // it ('<event_title> · 離席'), app stays 予定場所.
+    where = block.title || app;
+  } else if (block.app === 'Claude Code') {
     const dir = directoryLabel(block.context && block.context.cwd) ||
         block.project || null;
     what = dir ? dir.split('/').filter(Boolean).pop() || dir : null;
@@ -540,10 +550,56 @@ export function blockLineForBlock(block, mask = (x) => x) {
       (purpose ? ` — ${mask(purpose)}` : '');
 }
 
+/**
+ * Formats a calendar-presence confidence: 0..1 or 0..100 numbers
+ * as a percent, label strings as-is, unknown as null.
+ * @param {?(number|string)} confidence
+ * @return {?string} e.g. '80%'.
+ */
+export function formatConfidence(confidence) {
+  if (typeof confidence === 'number' && Number.isFinite(confidence)) {
+    const percent = confidence <= 1 ? confidence * 100 : confidence;
+    return `${Math.round(percent)}%`;
+  }
+  if (typeof confidence === 'string' && confidence.trim()) {
+    return confidence.trim();
+  }
+  return null;
+}
+
 export function eventBodyForBlock(device, date, block, options = {}) {
   const gameKeywords = options.gameKeywords;
   const mask = (name) => maskGameTitle(name, gameKeywords);
   const lines = [blockLineForBlock(block, mask)];
+  // Calendar-presence absence: time-first probable leave/return
+  // with confidence, plus the scheduled window when known. An
+  // unpaired leave says what its end actually is (scheduled end
+  // or the record window), never a fabricated return.
+  const presence = block.calendar_presence;
+  if (presence) {
+    const confidenceSuffix = (confidence) => {
+      const formatted = formatConfidence(confidence);
+      return formatted ? `（確度 ${formatted}）` : '';
+    };
+    if (presence.scheduled_start_ms != null &&
+        presence.scheduled_end_ms != null) {
+      lines.push(`${formatTimeJst(presence.scheduled_start_ms)}–` +
+          `${formatTimeJst(presence.scheduled_end_ms)} 予定`);
+    }
+    if (presence.leave_ms != null) {
+      lines.push(`${formatTimeJst(presence.leave_ms)} たぶん出た` +
+          confidenceSuffix(presence.leave_confidence));
+    }
+    if (presence.return_ms != null) {
+      lines.push(`${formatTimeJst(presence.return_ms)} たぶん戻った` +
+          confidenceSuffix(presence.return_confidence));
+    } else {
+      lines.push(`${formatTimeJst(block.end_ms)} ` +
+          (presence.end_source === 'scheduled_end' ?
+              '予定終了まで離席として記録（戻り未検出）' :
+              '記録範囲の終わりまで離席として記録（戻り未検出）'));
+    }
+  }
   // Long blank before this block, labelled by reason so a bug
   // (記録なし) reads differently from intentional non-use
   // (画面OFF / ホーム / 短い利用のみ). Short gaps stay silent
@@ -634,6 +690,20 @@ export function eventBodyForBlock(device, date, block, options = {}) {
         (labels ? `（${labels}）` : '') +
         (audio.transcript ? ` — ${mask(cleanText(audio.transcript, 80))}` : ''));
   }
+  for (const he of block.home_events || []) {
+    lines.push(`${formatTimeJst(he.at_ms)} ` +
+        (he.type === 'home_leave' ? '家を出た' : '家に帰った'));
+  }
+  // Unpaired calendar-presence return: point annotation on the
+  // block it fell inside (no absence block of its own).
+  for (const note of block.calendar_presence_notes || []) {
+    const parts = [];
+    if (note.event_title) parts.push(mask(note.event_title));
+    const confidence = formatConfidence(note.confidence);
+    if (confidence) parts.push(`確度 ${confidence}`);
+    lines.push(`${formatTimeJst(note.at_ms)} たぶん戻った` +
+        (parts.length ? `（${parts.join('、')}）` : ''));
+  }
   for (const rel of block.related || []) {
     const proj = rel.project ? ` / ${rel.project}` : '';
     lines.push(`${formatTimeJst(rel.start_ms ?? block.start_ms)}–${formatTimeJst(rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
@@ -662,7 +732,10 @@ export function eventBodyForBlock(device, date, block, options = {}) {
   const prefix = '';
   return {
     summary: prefix + lines[0],
-    colorId: clusterColor || colorIdForApp(block.app),
+    // Calendar-presence absences read as calendar (sage), not
+    // the graphite Other cluster.
+    colorId: block.calendar_presence ? '2' :
+        clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(block.display_start_ms ??

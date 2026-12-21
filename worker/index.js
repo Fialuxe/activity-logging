@@ -18,12 +18,6 @@
  *   GET  /records         read token (?device&from&to&limit)
  *   GET  /blocks          read token (?device&date)
  *   GET  /report/latest   read token
- *   GET  /persona         device write token (?device=...); that
- *                         device's persona lists (observed / increase /
- *                         decrease) plus today's afternoon focus total
- *   PUT  /persona         device write token (?device=...); replaces
- *                         that device's persona lists (quick change
- *                         from the phone app, no redeploy)
  *   GET  /status          device write token (?device=...); own
  *                         device's last ingest/heartbeat, recent
  *                         coverage, silent-device names, and calendar
@@ -33,10 +27,13 @@
  *                         instead of writing events itself). Scoped to
  *                         the caller's device so no broad read token
  *                         ever ships in an app (section 9).
- * Cron (wrangler.toml): every 15min during 00:15-01:00 JST; computes
- * yesterday's blocks per device, stores them, writes the calendar
- * when configured (max 40 inserts per run, section 6), and stores
- * the coverage + silent-device report.
+ * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
+ * split runs every 15 minutes through :45. The 00:00 window finalizes
+ * yesterday; the 12:00 window reflects the current morning. Each run
+ * computes blocks per device, stores them, writes the calendar when
+ * configured (max 40 inserts per run, section 6), and stores the
+ * coverage + silent-device report. Re-runs are idempotent, so the
+ * noon reflection is rewritten in place as the day completes.
  *
  * Secrets (wrangler secret put, never in code):
  *   DEVICE_TOKENS  JSON map device -> write token, e.g.
@@ -286,8 +283,22 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
       return {record: null, error: field + ' must be a string'};
     }
   }
-  const meta = (raw.meta && typeof raw.meta === 'object' &&
+  let meta = (raw.meta && typeof raw.meta === 'object' &&
       !Array.isArray(raw.meta)) ? {...raw.meta} : {};
+  // Calendar presence contract: only probable leave/return
+  // against a scheduled event, no coordinates. Whitelist meta
+  // at ingest so a buggy collector cannot store place data the
+  // contract says never leaves the phone.
+  const isCalendarPresence = raw.source === 'calendar-presence';
+  if (isCalendarPresence) {
+    const allowed = {};
+    for (const field of ['event_type', 'calendar_event_ref',
+      'event_title', 'confidence', 'scheduled_start',
+      'scheduled_end']) {
+      if (meta[field] !== undefined) allowed[field] = meta[field];
+    }
+    meta = allowed;
+  }
   // Privacy: domain only by default (section 9). A full URL may arrive
   // as meta.url, record.url, or stuffed into domain; keep it only when
   // the record explicitly allows it.
@@ -308,6 +319,12 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
   const idempotencyKey = raw.idempotency_key || (isAnnotation ?
       [device, jstDateString(startMs), startMs, endMs,
         'muse-annotation'].join(':') :
+      isCalendarPresence ?
+      // Two scheduled places left in the same minute share
+      // start/app/title; the event ref keeps both records.
+      [device, startMs, endMs, 'calendar-presence',
+        meta.calendar_event_ref || '', meta.event_type || '']
+          .join(':') :
       [device, startMs, endMs, raw.app || '', raw.title || '', domain || '']
           .join(':'));
   return {
@@ -315,16 +332,18 @@ function normalizeIncoming(raw, device, batchClockOffsetMs, receivedAtMs) {
     record: {
       device,
       source: raw.source ?? null,
-      kind: raw.kind ?? (isAnnotation ? 'annotation' : 'foreground'),
+      kind: raw.kind ?? (isAnnotation ? 'annotation' :
+          isCalendarPresence ? 'event' : 'foreground'),
       start_ms: startMs,
       end_ms: endMs,
-      app: raw.app ?? (isAnnotation ? 'Muse' : null),
+      app: raw.app ?? (isAnnotation ? 'Muse' :
+          isCalendarPresence ? '予定場所' : null),
       title: raw.title ?? null,
       domain,
       project: raw.project ?? null,
       input_active: raw.input_active === undefined ||
           raw.input_active === null ? null : (raw.input_active ? 1 : 0),
-      passive: (raw.passive || isAnnotation) ? 1 : 0,
+      passive: (raw.passive || isAnnotation || isCalendarPresence) ? 1 : 0,
       schema_version: schemaVersion,
       clock_offset_ms: clockOffsetMs,
       idempotency_key: idempotencyKey,
@@ -1251,7 +1270,7 @@ async function handleLatestReport(request, env) {
 /**
  * POST /run — manual trigger of the nightly job (blocking + diff
  * calendar write), so the pipeline can be verified on demand
- * instead of waiting for the 00:15 JST cron. Read-token auth.
+ * instead of waiting for the 00:00 / 12:00 JST cron. Read-token auth.
  * One day per invocation (Workers free-tier 50-subrequest limit:
  * two days of calendar inserts in one call exceed it). Without
  * parameters it runs yesterday (JST); ?date=YYYY-MM-DD runs that
@@ -1386,10 +1405,11 @@ async function recordCalendarSync(env, device, date, sync) {
 }
 
 /**
- * Nightly job: compute yesterday's (JST) blocks per device, store
- * them, write calendars when configured within the shared insert
- * budget, and store the coverage + silent-device report. Exported
- * for tests; the scheduled handler gates it to 00:15-01:00 JST.
+ * Calendar reflection job: compute one JST day's blocks per device,
+ * store them, write calendars when configured within the shared
+ * insert budget, and store the coverage + silent-device report.
+ * Exported for tests; the scheduled handler gates it to the
+ * 00:00-00:45 (yesterday) and 12:00-12:45 (today) JST windows.
  * @param {!Object} env
  * @param {number} nowMs
  * @param {!Object=} options {fetchFn, date} — date overrides the
@@ -1453,7 +1473,7 @@ export async function runNightly(env, nowMs, options = {}) {
             await recordCalendarSync(env, row.device, date, sync);
             calendar.calendar_id = sync.calendar_id;
           }
-          calendar.views[view || 'main'] = {
+          if (!view) calendar.views.main = {
             calendar_id: sync.calendar_id,
             block_count: viewBlocks.length,
             inserted: sync.inserted.length,
@@ -1569,12 +1589,6 @@ export default {
       if (request.method === 'GET' && url.pathname === '/blocks') {
         return await handleGetBlocks(request, env, url);
       }
-      if (request.method === 'GET' && url.pathname === '/persona') {
-        return await handleGetPersona(request, env, url);
-      }
-      if (request.method === 'PUT' && url.pathname === '/persona') {
-        return await handlePutPersona(request, env, url);
-      }
       if (request.method === 'GET' && url.pathname === '/status') {
         return await handleStatus(request, env, url);
       }
@@ -1592,11 +1606,15 @@ export default {
   },
 
   /**
-   * Cron entry. wrangler.toml fires every 15 minutes during
-   * 15:15-16:00 UTC = 00:15-01:00 JST; the time check here is a
-   * second guard so a misconfigured trigger cannot run it at noon.
+   * Cron entry. wrangler.toml fires at 00:00/00:15/00:30/00:45 and
+   * 12:00/12:15/12:30/12:45 JST (15:00-15:45 and 03:00-03:45 UTC).
+   * The midnight window finalizes yesterday; the noon window
+   * reflects the current morning. The time check here is a second
+   * guard so a misconfigured trigger cannot run it at other times.
    * Split runs converge: blocks are recomputed deterministically and
-   * the calendar sync inserts at most 40 per run.
+   * the calendar sync inserts at most 40 per run, so late ingest and
+   * blocks beyond one run's budget are caught by the next split run
+   * and the noon blocks are rewritten in place at midnight.
    * @param {!Object} event Scheduled event (scheduledTime epoch ms).
    * @param {!Object} env
    * @param {!Object} ctx Execution context.
@@ -1607,8 +1625,15 @@ export default {
         event.scheduledTime : Date.now();
     const jst = new Date(nowMs + JST_OFFSET_MS);
     const jstMinutes = jst.getUTCHours() * 60 + jst.getUTCMinutes();
-    if (jstMinutes < 15 || jstMinutes > 60) return null;
-    const report = await runNightly(env, nowMs);
+    let date;
+    if (jstMinutes <= 45) {
+      date = jstDateString(nowMs - 24 * 3600_000);
+    } else if (jstMinutes >= 12 * 60 && jstMinutes <= 12 * 60 + 45) {
+      date = jstDateString(nowMs);
+    } else {
+      return null;
+    }
+    const report = await runNightly(env, nowMs, {date});
     if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.resolve(report));
     return report;
   },

@@ -328,8 +328,8 @@ test('nightly cron without calendar config: stores blocks + report, ' +
   await callJson(env, '/heartbeat', {
     method: 'POST', token: WIN_TOKEN, body: {device: 'win-home'},
   });
-  // 2026-12-18 00:15 JST, just after the target day closes.
-  const nowMs = Date.parse('2026-12-18T00:15:00+09:00');
+  // 2026-12-18 00:00 JST, as soon as the target day closes.
+  const nowMs = Date.parse('2026-12-18T00:00:00+09:00');
   const report = await worker.scheduled({scheduledTime: nowMs}, env, {});
   assert.equal(report.date, '2026-12-17');
   assert.equal(report.devices['win-home'].block_count, 2);
@@ -346,16 +346,22 @@ test('nightly cron without calendar config: stores blocks + report, ' +
   const latest = (await callJson(env, '/report/latest',
       {token: READ_TOKEN})).json;
   assert.equal(latest.report.date, '2026-12-17');
-  // Outside 00:15-01:00 JST the scheduled handler does nothing.
+  // The noon window reflects the current day (morning so far);
+  // outside 00:00-00:45 / 12:00-12:45 JST the handler does nothing.
   const noon = Date.parse('2026-12-18T12:00:00+09:00');
-  assert.equal(await worker.scheduled({scheduledTime: noon}, env, {}),
-      null);
-  const midnight = Date.parse('2026-12-18T00:00:00+09:00');
-  assert.equal(await worker.scheduled({scheduledTime: midnight}, env, {}),
-      null);
-  const lastRun = Date.parse('2026-12-18T01:00:00+09:00');
-  assert.equal((await worker.scheduled({scheduledTime: lastRun}, env, {}))
-      .date, '2026-12-17');
+  assert.equal((await worker.scheduled({scheduledTime: noon}, env, {}))
+      .date, '2026-12-18');
+  const noonLast = Date.parse('2026-12-18T12:45:00+09:00');
+  assert.equal((await worker.scheduled({scheduledTime: noonLast}, env, {}))
+      .date, '2026-12-18');
+  const midnightLast = Date.parse('2026-12-18T00:45:00+09:00');
+  assert.equal((await worker.scheduled(
+      {scheduledTime: midnightLast}, env, {})).date, '2026-12-17');
+  for (const outside of ['2026-12-18T01:00:00+09:00',
+    '2026-12-18T11:59:00+09:00', '2026-12-18T13:00:00+09:00']) {
+    assert.equal(await worker.scheduled(
+        {scheduledTime: Date.parse(outside)}, env, {}), null);
+  }
 });
 
 /**
@@ -519,43 +525,18 @@ test('muse-annotation ingest: defaults, date+range idempotency, ' +
   assert.equal(json.records[0].title, '直した要約');
 });
 
-test('persona: permanently disabled despite env/stored config; ' +
-    'device-token-only auth', async () => {
+test('persona surface removed: /persona 404, blocking untagged',
+    async () => {
   const env = makeEnv({PERSONA_CONFIG: JSON.stringify({
-    enabled: true, observed: ['Slack', 'LINE'], increase: [],
-    decrease: ['勉強より、パパ活。'],
+    enabled: true, observed: ['Slack'], increase: [], decrease: [],
   })});
-  // GET ignores a stale enabled:true PERSONA_CONFIG env var.
-  const before = await callJson(env, '/persona?device=android',
-      {token: ANDROID_TOKEN});
-  assert.equal(before.status, 200, JSON.stringify(before.json));
-  assert.equal(before.json.source, 'disabled');
-  assert.equal(before.json.persona.enabled, false);
-  assert.deepEqual(before.json.persona.observed, []);
-  assert.deepEqual(before.json.afternoon_focus.apps, []);
-  // Read token, another device's token, no token: all rejected.
-  for (const token of [READ_TOKEN, WIN_TOKEN, undefined]) {
-    assert.equal((await callJson(env, '/persona?device=android',
-        {token})).status, 401);
-    assert.equal((await callJson(env, '/persona?device=android', {
-      method: 'PUT', token, body: {observed: ['Slack']},
-    })).status, 401);
+  for (const method of ['GET', 'PUT']) {
+    const res = await callJson(env, '/persona?device=android',
+        {method, token: ANDROID_TOKEN,
+          body: method === 'PUT' ? {enabled: true} : undefined});
+    assert.equal(res.status, 404);
+    assert.ok(!JSON.stringify(res.json).includes('appropriate'));
   }
-  assert.equal((await callJson(env, '/persona',
-      {token: ANDROID_TOKEN})).status, 400);
-  // Quick change: Bumble becomes observed, game stays decrease.
-  const put = await callJson(env, '/persona?device=android', {
-    method: 'PUT', token: ANDROID_TOKEN,
-    body: {enabled: true, observed: ['Slack', 'LINE', 'Bumble'],
-      increase: [], decrease: ['勉強より、パパ活。']},
-  });
-  assert.equal(put.status, 200, JSON.stringify(put.json));
-  assert.equal(put.json.persona.enabled, false);
-  const after = await callJson(env, '/persona?device=android',
-      {token: ANDROID_TOKEN});
-  assert.equal(after.json.source, 'disabled');
-  assert.equal(after.json.persona.enabled, false);
-  // Blocking never tags persona.
   const base = Date.parse('2026-12-17T09:00:00+09:00');
   const phoneRec = (startMin, app) => ({
     device: 'android', source: 'screentime-bridge', kind: 'foreground',
@@ -573,35 +554,6 @@ test('persona: permanently disabled despite env/stored config; ' +
       '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
   assert.deepEqual(blocks.json.blocks.map((b) => [b.app, b.persona]),
       [['Bumble', null], ['Muse', null]]);
-});
-
-test('persona validation: cross-list duplicate, bad shapes rejected; ' +
-    'names trimmed and de-duplicated', async () => {
-  const env = makeEnv();
-  const put = (body) => callJson(env, '/persona?device=android',
-      {method: 'PUT', token: ANDROID_TOKEN, body});
-  assert.equal((await put({observed: ['Slack'],
-    decrease: ['slack']})).status, 400);
-  assert.equal((await put({observed: 'Slack'})).status, 400);
-  assert.equal((await put({observed: [42]})).status, 400);
-  assert.equal((await put({observed: ['  ']})).status, 400);
-  assert.equal((await put({enabled: 'yes'})).status, 400);
-  assert.equal((await put({genericGapMs: -1})).status, 400);
-  assert.equal((await put(
-      {observed: Array.from({length: 51}, (_, i) => 'App' + i)}))
-      .status, 400);
-  const ok = await put({enabled: true,
-    observed: [' Slack ', 'Slack', 'LINE'], increase: [],
-    decrease: ['勉強より、パパ活。']});
-  assert.equal(ok.status, 200, JSON.stringify(ok.json));
-  assert.deepEqual(ok.json.persona.observed, ['Slack', 'LINE']);
-  // Sanitizer alone: env JSON string in, normalized config out.
-  const {persona, error} = sanitizePersonaConfig(
-      '{"enabled":true,"observed":["Slack"]}');
-  assert.equal(error, null);
-  assert.equal(persona.genericLabel, 'スマホ利用');
-  assert.deepEqual(persona.appropriate, []);
-  assert.deepEqual(persona.thresholds, {videoMin: 60, gameMin: 20, genericMin: 120});
 });
 
 test('afternoon focus: observed time from 12:00 JST to now, ' +
@@ -756,4 +708,45 @@ async () => {
   assert.ok(blocks.json.coverage);
   assert.ok(!seen.some((sql) => /FROM records|persona_configs/
       .test(sql)), seen.join('\n'));
+});
+
+test('calendar-presence ingest: meta whitelisted (no coordinates), ' +
+    'same-minute events kept, absence block computed', async () => {
+  const env = makeEnv();
+  const base = Date.parse('2026-12-17T09:00:00+09:00');
+  const at = (min) => new Date(base + min * MIN).toISOString();
+  const cp = (min, type, ref, eventTitle) => ({
+    device: 'android', source: 'calendar-presence', kind: 'event',
+    start: at(min), end: at(min), app: '予定場所',
+    title: type === 'calendar_leave' ? 'たぶん出た' : 'たぶん戻った',
+    meta: {event_type: type, calendar_event_ref: ref,
+      event_title: eventTitle, confidence: 0.8,
+      scheduled_start: at(60), scheduled_end: at(150),
+      latitude: 35.681236, longitude: 139.767125},
+  });
+  const {status, json} = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android', records: [
+      cp(65, 'calendar_leave', 'ev-a', 'IGLS'),
+      cp(65, 'calendar_leave', 'ev-b', '会議'),
+      cp(140, 'calendar_return', 'ev-a', 'IGLS'),
+      cp(100, 'calendar_return', 'ev-b', '会議'),
+    ]},
+  });
+  assert.equal(status, 200, JSON.stringify(json));
+  assert.equal(json.inserted, 4);
+  const records = await callJson(env,
+      '/records?device=android&from=2026-12-17&to=2026-12-18',
+      {token: READ_TOKEN});
+  assert.equal(records.json.count, 4);
+  for (const r of records.json.records) {
+    assert.deepEqual(Object.keys(r.meta).sort(),
+        ['calendar_event_ref', 'confidence', 'event_title',
+          'event_type', 'scheduled_end', 'scheduled_start']);
+  }
+  const blocks = await callJson(env,
+      '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
+  assert.deepEqual(blocks.json.blocks.map((b) => b.title),
+      ['IGLS · 離席', '会議 · 離席']);
+  assert.ok(blocks.json.blocks.every((b) => b.app === '予定場所'));
 });

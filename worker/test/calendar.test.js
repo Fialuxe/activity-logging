@@ -13,8 +13,10 @@ import {test} from 'node:test';
 
 import {
   calendarConfig, resolveCalendarId, syncBlocksToCalendar,
-  eventBodyForBlock, formatDurationJa, MAX_INSERTS_PER_RUN,
+  eventBodyForBlock, formatDurationJa, formatConfidence, blockKey,
+  MAX_INSERTS_PER_RUN,
 } from '../calendar.js';
+import {makeBlocks} from '../blocks.js';
 
 const MIN = 60_000;
 const T0 = Date.parse('2026-12-17T09:00:00+09:00');
@@ -607,4 +609,78 @@ test('time-first description with meta and memo sections', () => {
   for (const line of machine.split('\n')) {
     assert.match(line, /^\d{2}:\d{2}/, line);
   }
+});
+
+test('calendar-presence absence: title, time-first leave/return ' +
+    'lines with confidence', () => {
+  const cp = (min, type, confidence) => ({
+    device: 'android', source: 'calendar-presence', kind: 'event',
+    start_ms: T0 + min * MIN, end_ms: T0 + min * MIN,
+    app: '予定場所',
+    title: type === 'calendar_leave' ? 'たぶん出た' : 'たぶん戻った',
+    meta: {event_type: type, calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence,
+      scheduled_start: T0 + 60 * MIN, scheduled_end: T0 + 150 * MIN},
+  });
+  const {blocks} = makeBlocks([
+    cp(65, 'calendar_leave', 0.8), cp(140, 'calendar_return', 0.9),
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 600 * MIN});
+  assert.equal(blocks.length, 1);
+  const body = eventBodyForBlock('android', DATE, blocks[0]);
+  assert.equal(body.summary, '10:05–11:20（75分）IGLS · 離席');
+  assert.equal(body.colorId, '2');
+  assert.match(body.description, /^10:00–11:30 予定$/m);
+  assert.match(body.description, /^10:05 たぶん出た（確度 80%）$/m);
+  assert.match(body.description, /^11:20 たぶん戻った（確度 90%）$/m);
+  // Every machine line stays time-first.
+  const machine = body.description.split('\n--\nmeta:')[0];
+  for (const line of machine.split('\n')) {
+    assert.match(line, /^\d{2}:\d{2}/, line);
+  }
+});
+
+test('unpaired calendar leave description names its end, ' +
+    'invents no return', () => {
+  const {blocks} = makeBlocks([{
+    device: 'android', source: 'calendar-presence', kind: 'event',
+    start_ms: T0 + 65 * MIN, end_ms: T0 + 65 * MIN,
+    app: '予定場所', title: 'たぶん出た',
+    meta: {event_type: 'calendar_leave', calendar_event_ref: 'ev-a',
+      event_title: 'IGLS', confidence: 80,
+      scheduled_start: T0 + 60 * MIN, scheduled_end: T0 + 150 * MIN},
+  }], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 600 * MIN});
+  const body = eventBodyForBlock('android', DATE, blocks[0]);
+  assert.match(body.description, /^10:05 たぶん出た（確度 80%）$/m);
+  assert.match(body.description,
+      /^11:30 予定終了まで離席として記録（戻り未検出）$/m);
+  assert.doesNotMatch(body.description, /たぶん戻った/);
+});
+
+test('unpaired calendar return renders as a point annotation', () => {
+  const body = eventBodyForBlock('android', DATE,
+      block(0, 120, 'Slack', {
+        calendar_presence_notes: [{
+          type: 'calendar_return', at_ms: T0 + 60 * MIN,
+          calendar_event_ref: 'ev-a', event_title: 'IGLS',
+          confidence: 0.75,
+        }],
+      }));
+  assert.match(body.description,
+      /^10:00 たぶん戻った（IGLS、確度 75%）$/m);
+});
+
+test('formatConfidence and presence block keys', () => {
+  assert.equal(formatConfidence(0.8), '80%');
+  assert.equal(formatConfidence(80), '80%');
+  assert.equal(formatConfidence(1), '100%');
+  assert.equal(formatConfidence('high'), 'high');
+  assert.equal(formatConfidence(null), null);
+  const absence = (ref) => block(60, 60, '予定場所', {
+    title: 'IGLS · 離席',
+    calendar_presence: {calendar_event_ref: ref},
+  });
+  assert.notEqual(blockKey('android', DATE, absence('ev-a')),
+      blockKey('android', DATE, absence('ev-b')));
 });
