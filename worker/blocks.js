@@ -2630,6 +2630,11 @@ export function makeBlocks(records, options = {}) {
       title: audio.title, scene: (audio.meta && audio.meta.scene) || audio.app,
       labels: (audio.meta && audio.meta.labels) || [],
       transcript: (audio.meta && audio.meta.transcript) || '',
+      // v3.8 DayLog: timestamped lines/events (offsets in seconds
+      // from segment start). Absent on older records.
+      transcript_lines: (audio.meta && audio.meta.transcript_lines) || [],
+      label_events: (audio.meta && audio.meta.label_events) || [],
+      speech_seconds: (audio.meta && audio.meta.speech_seconds) || 0,
       evidence: (audio.meta && audio.meta.evidence) || [],
       start_ms: audio.start_ms, end_ms: audio.end_ms,
     };

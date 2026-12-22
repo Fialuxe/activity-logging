@@ -1075,6 +1075,26 @@ test('audio segment attaches to activity, own block when alone', () => {
     windowEndMs: T0 + 120 * MIN});
   assert.deepEqual(blocks.map((b) => b.app), ['Slack', '電車']);
   assert.equal(blocks[0].audio_segments[0].scene, '会話');
+  // Old records without v3.8 fields get empty sequences.
+  assert.deepEqual(blocks[0].audio_segments[0].label_events, []);
+  assert.deepEqual(blocks[0].audio_segments[0].transcript_lines, []);
+});
+
+test('audio v3.8 label events and transcript lines pass through', () => {
+  const {blocks} = makeBlocks([
+    {start_ms: T0, end_ms: T0 + 35 * MIN, app: '電車',
+      title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
+      meta: {scene: '電車', transcript: '次は調布', labels: [],
+        speech_seconds: 12.5,
+        label_events: [{start_offset_sec: 60, end_offset_sec: 300,
+          label: 'Train', score: 0.9}],
+        transcript_lines: [{offset_sec: 65, text: '次は調布'}]}},
+  ], {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 120 * MIN});
+  const audio = blocks[0].audio_segments[0];
+  assert.equal(audio.label_events[0].label, 'Train');
+  assert.equal(audio.transcript_lines[0].text, '次は調布');
+  assert.equal(audio.speech_seconds, 12.5);
 });
 
 test('home leave/return pair into an away block, no coordinates', () => {

@@ -683,12 +683,26 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     lines.push(`${formatTimeJst(ann.start_ms ?? block.start_ms)}–${formatTimeJst(ann.end_ms ?? block.end_ms)} ${mask(ann.title)}`);
   }
   for (const audio of block.audio_segments || []) {
-    const labels = (audio.labels || []).map((l) =>
+    const at = (offsetSec) =>
+      formatTimeJst(audio.start_ms + Math.round((offsetSec || 0) * 1000));
+    // Timestamped CED label sequence when present (DayLog v3.8);
+    // older records fall back to averaged label percents.
+    const labelSeq = (audio.label_events || []).slice(0, 12).map((e) =>
+      `${at(e.start_offset_sec)} ${e.label}`).join(' · ');
+    const labels = labelSeq || (audio.labels || []).map((l) =>
       `${l.label} ${l.percent}%`).join(' · ');
     lines.push(`${formatTimeJst(audio.start_ms)}–` +
         `${formatTimeJst(audio.end_ms)} ${mask(audio.scene || '音声')}` +
-        (labels ? `（${labels}）` : '') +
-        (audio.transcript ? ` — ${mask(cleanText(audio.transcript, 80))}` : ''));
+        (labels ? `（${labels}）` : ''));
+    const transcriptLines = (audio.transcript_lines || []).slice(0, 12);
+    if (transcriptLines.length) {
+      for (const line of transcriptLines) {
+        lines.push(`${at(line.offset_sec)} ${mask(cleanText(line.text, 120))}`);
+      }
+    } else if (audio.transcript) {
+      lines.push(`${formatTimeJst(audio.start_ms)} ` +
+          mask(cleanText(audio.transcript, 80)));
+    }
   }
   for (const he of block.home_events || []) {
     lines.push(`${formatTimeJst(he.at_ms)} ` +
