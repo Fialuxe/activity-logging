@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import worker, {afternoonFocus, runNightly,
+import worker, {afternoonFocus, deviceTypeFor, runNightly,
   sanitizePersonaConfig} from '../index.js';
 import {makeD1Stub} from './d1-stub.js';
 
@@ -570,6 +570,52 @@ test('persona surface removed: /persona 404, blocking untagged',
       '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
   assert.deepEqual(blocks.json.blocks.map((b) => [b.app, b.persona]),
       [['Bumble', null], ['Muse', null]]);
+});
+
+test('deviceTypeFor: phone detection independent of persona disable',
+    async () => {
+  assert.equal(deviceTypeFor('android'), 'phone');
+  assert.equal(deviceTypeFor('pixel-9a'), 'phone');
+  assert.equal(deviceTypeFor('iphone'), 'phone');
+  assert.equal(deviceTypeFor('mac-home'), 'pc');
+  assert.equal(deviceTypeFor('win-home'), 'pc');
+  // End to end: with a stale enabled PERSONA_CONFIG present, the
+  // android device still gets phone treatment — a 1-minute
+  // non-exempt foreground block falls under the >=3min phone
+  // threshold, while the same block on a PC device is kept.
+  const env = makeEnv({PERSONA_CONFIG: JSON.stringify({
+    enabled: true, observed: ['Slack'], increase: [], decrease: [],
+  })});
+  const base = Date.parse('2026-12-17T09:00:00+09:00');
+  const rec = (device, startMin, durMin, app) => ({
+    device, source: 'test', kind: 'foreground',
+    start: new Date(base + startMin * MIN).toISOString(),
+    end: new Date(base + (startMin + durMin) * MIN).toISOString(),
+    app, idempotency_key: `${device}:${startMin}:${app}`,
+  });
+  let res = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android', records: [
+      rec('android', 0, 1, 'Settings'),
+      rec('android', 10, 10, 'Edge'),
+    ]},
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  res = await callJson(env, '/ingest', {
+    method: 'POST', token: WIN_TOKEN,
+    body: {device: 'win-home', records: [
+      rec('win-home', 0, 1, 'Settings'),
+      rec('win-home', 10, 10, 'Edge'),
+    ]},
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.json));
+  const phone = await callJson(env,
+      '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
+  assert.deepEqual(phone.json.blocks.map((b) => b.app), ['Edge']);
+  const pc = await callJson(env,
+      '/blocks?device=win-home&date=2026-12-17', {token: READ_TOKEN});
+  assert.deepEqual(pc.json.blocks.map((b) => b.app),
+      ['Settings', 'Edge']);
 });
 
 test('afternoon focus: observed time from 12:00 JST to now, ' +

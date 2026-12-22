@@ -893,11 +893,14 @@ async function fetchRecords(env, device, startMs, endMs) {
 
 /**
  * Device type for the block algorithm: phone sessions end at
- * screen-off (no AFK trim); everything else is PC.
+ * screen-off (no AFK trim); everything else is PC. Independent
+ * of persona mode: disabling persona (2026-12-21) must not change
+ * phone detection, or smartphone blocks silently get PC treatment
+ * (AFK trim, no single-line, no >=3min phone threshold).
  * @param {string} device
- * @return {string}
+ * @return {string} 'phone' or 'pc'
  */
-function deviceTypeFor(device) {
+export function deviceTypeFor(device) {
   return /android|phone|pixel|iphone/i.test(device) ? 'phone' : 'pc';
 }
 
