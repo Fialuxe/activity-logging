@@ -710,9 +710,12 @@ test('short real Claude interval still blocks; titled blip does not',
       const short = makeBlocks([session(base, 30 * SEC, 'quick fix')]);
       assert.equal(short.blocks.length, 1);
       assert.equal(short.blocks[0].span_ms, 30 * SEC);
-      // A <=5s titled span is noise, title notwithstanding.
+      // A <30s titled span is a fragment, title notwithstanding.
       assert.deepEqual(
           makeBlocks([session(base, 3 * SEC, 'quick fix')]).blocks,
+          []);
+      assert.deepEqual(
+          makeBlocks([session(base, 20 * SEC, 'quick fix')]).blocks,
           []);
     });
 

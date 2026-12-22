@@ -47,6 +47,10 @@ export const DEFAULT_OPTIONS = {
   floodMs: 5_000,
   afkMs: 5 * 60_000,
   noiseMs: 5_000,
+  // A Claude Code segment needs at least this span to stand as a
+  // block (2026-12-20 live data: isolated 7-25s empty-title Stop
+  // intervals were fragments, not work; a real 30s+ run stays).
+  claudeMinBlockMs: 30_000,
   mergeGapMs: 10 * 60_000,
   detourMaxMs: 2 * 60_000,
   sessionGapMs: 15 * 60_000,
@@ -2472,7 +2476,7 @@ function calendarPresenceBlocks(records, windowEndMs, opts) {
  * interval that begins at the same prompt); a point with no such
  * interval is dropped, so a lone prompt never becomes a block.
  * Real work still appears through its Stop/session interval
- * (kept when longer than noiseMs; see the noise filter).
+ * (kept at >= claudeMinBlockMs; see the noise filter).
  * @param {!Array<!Object>} activity Normalized activity records.
  * @return {!Array<!Object>} Activity without Claude point records.
  */
@@ -2680,16 +2684,17 @@ export function makeBlocks(records, options = {}) {
   segments = segments.filter((seg) => {
     // Media-title detail may be shorter; everything else needs
     // >= 10s of active time. A Claude segment needs a real
-    // interval (> noiseMs): a title alone no longer rescues a
-    // zero/short span into a standalone block (prompt/session
-    // points already annotated their interval above, and a lone
-    // prompt with no Stop interval is not calendar activity).
+    // interval (>= claudeMinBlockMs): a title alone no longer
+    // rescues a zero/short span into a standalone block
+    // (prompt/session points already annotated their interval
+    // above, and a lone prompt with no Stop interval is not
+    // calendar activity).
     if ((seg.media_titles || []).length) {
       return seg.end_ms - seg.start_ms > opts.noiseMs ||
           (seg.titles || []).length > 0;
     }
     if (seg.app === 'Claude Code') {
-      return seg.end_ms - seg.start_ms > opts.noiseMs;
+      return seg.end_ms - seg.start_ms >= opts.claudeMinBlockMs;
     }
     return activeMs(seg) >= opts.minForegroundMs;
   });
