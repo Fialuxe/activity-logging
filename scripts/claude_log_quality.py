@@ -14,7 +14,11 @@ import urllib.request
 
 ENDPOINT = os.environ.get(
     "ACTIVITY_ENDPOINT", "https://activity.example.workers.dev")
-TRIVIAL = re.compile(r"^(/|!|ok$|はい|ありがとう)", re.I)
+TRIVIAL = re.compile(
+    r"^(/|!|ok$|continue\.?$|はい|ありがとう|"
+    r"\[(subagent|request interrupted|system|task notification|"
+    r"image)|your (claude\.ai )?(usage )?limit (has reset|"
+    r"will reset|resets)\b)", re.I)
 
 
 def main() -> int:

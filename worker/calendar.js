@@ -522,9 +522,18 @@ export function blockLineForBlock(block, mask = (x) => x) {
     // it ('<event_title> · 離席'), app stays 予定場所.
     where = block.title || app;
   } else if (block.app === 'Claude Code') {
+    // Empty/injected titles still show the project: directory
+    // basename first, project field as fallback. A generic
+    // subdirectory basename (cwd wandered into src/docs/hw
+    // mid-session, 2026-12-20) must not mask a real project name.
     const dir = directoryLabel(block.context && block.context.cwd) ||
         block.project || null;
     what = dir ? dir.split('/').filter(Boolean).pop() || dir : null;
+    if (block.project && what && what !== block.project &&
+        /^(src|docs?|hw|test|tests|lib|app|bin|build|dist|node_modules)$/i
+            .test(what)) {
+      what = block.project;
+    }
   } else if (block.domain) {
     where = DOMAIN_LABELS[block.domain] || block.domain;
     what = browserWhat(block);

@@ -30,7 +30,8 @@ daily-report-grade records; slash commands, shell escapes, bare
 paths/URLs, and short acknowledgements are skipped, so a segment is
 titled by its first real request. Full prompt and response content
 are never copied into a record. The config's capture_prompt_head /
-exclude_patterns settings apply exactly as in the hook, so re-running
+exclude_patterns / exclude_projects settings apply exactly as in
+the hook (excluded projects produce no records), so re-running
 the harvest backfills titles onto records sent before title capture
 existed and replaces old trivial titles (the Worker fills a null
 title on re-ingest and lets a substantive title replace a trivial
@@ -255,6 +256,9 @@ def session_records(
     records = []
     for session_id, session in sessions.items():
         project = hook.project_name(session.get("cwd"))
+        if hook.is_excluded_project(
+                config or {}, project, session.get("cwd")):
+            continue
         segments = segment_timestamps(session["timestamps"], gap)
         for index, segment in enumerate(segments):
             start, end = segment[0], segment[-1]
@@ -340,6 +344,12 @@ def history_records(
         session_id = entry.get("sessionId") or entry.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             session_id = "unknown"
+        if hook.is_excluded_project(
+                config or {},
+                hook.project_name(entry.get("project")),
+                entry.get("project")
+                if isinstance(entry.get("project"), str) else None):
+            continue
         record = hook.make_record(
             device, "prompt", moment, moment,
             hook.project_name(entry.get("project")),

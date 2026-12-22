@@ -10,7 +10,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {makeBlocks, computeCoverage, phoneCalendarViews} from '../blocks.js';
+import {
+  makeBlocks, computeCoverage, phoneCalendarViews, isTrivialTitle,
+} from '../blocks.js';
 
 const MIN = 60_000;
 const SEC = 1000;
@@ -620,6 +622,99 @@ test('trivial Claude titles never reach block titles (POOGI)', () => {
   assert.ok(!titles.includes('!build.sh'));
   assert.ok(titles.includes('implement quality loop'));
 });
+
+test('injected Claude titles are trivial; real prompts are kept', () => {
+  for (const title of [
+    '[Subagent hand-back] the subagent finished',
+    '[Request interrupted by user]',
+    '[Image #1]',
+    'Your claude.ai usage limit has reset. You can now continue.',
+    'continue', 'Continue.',
+  ]) {
+    assert.equal(isTrivialTitle(title), true, title);
+  }
+  for (const title of [
+    '[bug] ログインを直して',
+    'usage limit の表示を直して',
+    'ブロック表示を直して',
+  ]) {
+    assert.equal(isTrivialTitle(title), false, title);
+  }
+  // Stored injected titles/context prompts never reach a block.
+  const base = Date.parse('2026-12-20T12:00:00+09:00');
+  const {blocks} = makeBlocks([{
+    device: 'mac-home', source: 'claude-hook', kind: 'session',
+    start_ms: base, end_ms: base + 30 * MIN, app: 'Claude Code',
+    title: '[Subagent hand-back] done', project: 'proj',
+    input_active: false, passive: true,
+    meta: {context: {
+      cwd: '/Users/u/proj',
+      prompts: ['[Subagent hand-back] done',
+        'Your claude.ai usage limit has reset', '本当の依頼'],
+      files: [],
+    }},
+  }]);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(blocks[0].titles, []);
+  assert.deepEqual(blocks[0].context.prompts, ['本当の依頼']);
+});
+
+test('Claude point records annotate intervals, never stand alone',
+    () => {
+      const base = Date.parse('2026-12-22T12:00:00+09:00');
+      const point = (startMin, extra = {}) => ({
+        device: 'mac-home', source: 'claude-hook', kind: 'prompt',
+        start_ms: base + startMin * MIN,
+        end_ms: base + startMin * MIN, app: 'Claude Code',
+        project: 'proj', input_active: true, passive: false,
+        meta: {}, ...extra,
+      });
+      // Lone prompt + session points: no 0-minute blocks.
+      assert.deepEqual(makeBlocks([
+        point(0, {title: 'lonely prompt'}),
+        point(5, {kind: 'session', input_active: false}),
+        point(10, {kind: 'session', input_active: false}),
+      ]).blocks, []);
+      // Prompt point annotates its Stop interval (title/context),
+      // session points inside it add nothing and extend nothing.
+      const {blocks} = makeBlocks([
+        point(0, {
+          title: 'fix the thing',
+          meta: {context: {cwd: '/Users/u/proj',
+            prompts: ['fix the thing'], files: []}},
+        }),
+        {
+          device: 'mac-home', source: 'claude-hook', kind: 'session',
+          start_ms: base, end_ms: base + 7 * MIN, app: 'Claude Code',
+          title: null, project: 'proj',
+          input_active: false, passive: true, meta: {},
+        },
+        point(7, {kind: 'session', input_active: false}),
+      ]);
+      assert.equal(blocks.length, 1);
+      assert.equal(blocks[0].span_ms, 7 * MIN);
+      assert.ok(blocks[0].titles.includes('fix the thing'));
+      assert.equal(blocks[0].context.cwd, '/Users/u/proj');
+    });
+
+test('short real Claude interval still blocks; titled blip does not',
+    () => {
+      const base = Date.parse('2026-12-22T15:00:00+09:00');
+      const session = (startMs, durMs, title) => ({
+        device: 'mac-home', source: 'claude-hook', kind: 'session',
+        start_ms: startMs, end_ms: startMs + durMs,
+        app: 'Claude Code', title, project: 'proj',
+        input_active: false, passive: true, meta: {},
+      });
+      // 30s of real Claude work (isolated) is its own block.
+      const short = makeBlocks([session(base, 30 * SEC, 'quick fix')]);
+      assert.equal(short.blocks.length, 1);
+      assert.equal(short.blocks[0].span_ms, 30 * SEC);
+      // A <=5s titled span is noise, title notwithstanding.
+      assert.deepEqual(
+          makeBlocks([session(base, 3 * SEC, 'quick fix')]).blocks,
+          []);
+    });
 
 test('short search series merges into one joined-title block', () => {
   const base = Date.parse('2026-12-18T12:00:00+09:00');

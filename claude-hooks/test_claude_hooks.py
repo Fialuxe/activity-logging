@@ -27,6 +27,7 @@ CONFIG = {
     "sync": True,
     "capture_prompt_head": True,
     "exclude_patterns": [],
+    "exclude_projects": [],
 }
 NOW = datetime.datetime(2026, 12, 18, 9, 0, 0,
                         tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
@@ -100,10 +101,11 @@ class BuildRecordTest(unittest.TestCase):
         self.assertEqual(hook.parse_iso(record["end"]), later)
         self.assertEqual(record["title"], "implement title capture")
         self.assertNotIn("secret", json.dumps(record))
-        # State consumed: a second Stop is a point event.
+        # Pending prompt consumed: a second Stop emits nothing
+        # (no point record -> no standalone 0-minute block).
         again = self.build(
             {"hook_event_name": "Stop", "session_id": "s1"}, now=later)
-        self.assertEqual(again["start"], again["end"])
+        self.assertIsNone(again)
 
     def test_concurrent_sessions_pair_independently(self):
         self.build({"hook_event_name": "UserPromptSubmit",
@@ -123,27 +125,31 @@ class BuildRecordTest(unittest.TestCase):
         self.assertEqual(stop_a["project"], "alpha")
         self.assertEqual(hook.parse_iso(stop_a["start"]), NOW)
 
-    def test_session_start_end_points_and_state_cleanup(self):
+    def test_session_start_end_emit_no_record_but_manage_state(self):
+        # Session points formed standalone 0-minute blocks; start
+        # only seeds first-seen identity, end only drops state.
         start = self.build({"hook_event_name": "SessionStart",
                             "session_id": "s1", "cwd": "/p/x",
                             "source": "startup"})
-        self.assertEqual(start["kind"], "session")
-        self.assertEqual(start["start"], start["end"])
-        self.assertEqual(start["meta"]["source"], "startup")
+        self.assertIsNone(start)
+        self.assertEqual(
+            hook.read_state(self.state_path)["s1"]["project"], "x")
         self.build({"hook_event_name": "UserPromptSubmit",
                     "session_id": "s1", "cwd": "/p/x"})
         end = self.build({"hook_event_name": "SessionEnd",
                           "session_id": "s1", "cwd": "/p/x"},
                          now=NOW + datetime.timedelta(minutes=5))
-        self.assertEqual(end["start"], end["end"])
+        self.assertIsNone(end)
         self.assertEqual(hook.read_state(self.state_path), {})
 
     def test_unknown_event_and_missing_fields(self):
         self.assertIsNone(self.build({"hook_event_name": "PreToolUse"}))
         self.assertIsNone(self.build({}))
-        record = self.build({"hook_event_name": "Stop"})
-        self.assertEqual(record["meta"]["session_id"], "unknown")
-        self.assertNotIn("project", record)
+        # Stop with no remembered prompt emits no record at all.
+        self.assertIsNone(self.build({"hook_event_name": "Stop"}))
+        self.assertIsNone(self.build(
+            {"hook_event_name": "Stop", "session_id": "never-seen",
+             "cwd": "/p/x"}))
 
 
 class PromptHeadTest(unittest.TestCase):
@@ -180,6 +186,123 @@ class PromptHeadTest(unittest.TestCase):
         self.assertEqual(
             hook.prompt_head("/Users/u/config.json を読んで直して", CONFIG),
             "/Users/u/config.json を読んで直して")
+
+
+class SessionRetentionTest(unittest.TestCase):
+    """2026-12-20 regressions: title/project overwritten per prompt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "state.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, payload, now=NOW, config=CONFIG):
+        return hook.build_record_for_event(
+            config, payload, now, self.state_path)
+
+    def test_trivial_followup_keeps_title_and_first_project(self):
+        self.build({"hook_event_name": "SessionStart",
+                    "session_id": "s1", "cwd": "/p/proj"})
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1", "cwd": "/p/proj",
+                    "prompt": "ブロック表示を直して"})
+        stop1 = self.build(
+            {"hook_event_name": "Stop", "session_id": "s1",
+             "cwd": "/p/proj/src"},
+            now=NOW + datetime.timedelta(minutes=5))
+        self.assertEqual(stop1["title"], "ブロック表示を直して")
+        self.assertEqual(stop1["project"], "proj")
+        # Trailing trivial/image prompt in a subdirectory must not
+        # erase the title or fragment the project.
+        point = self.build(
+            {"hook_event_name": "UserPromptSubmit",
+             "session_id": "s1", "cwd": "/p/proj/src",
+             "prompt": "continue"},
+            now=NOW + datetime.timedelta(minutes=6))
+        self.assertNotIn("title", point)
+        self.assertEqual(point["project"], "proj")
+        stop2 = self.build(
+            {"hook_event_name": "Stop", "session_id": "s1",
+             "cwd": "/p/proj/docs"},
+            now=NOW + datetime.timedelta(minutes=9))
+        self.assertEqual(stop2["title"], "ブロック表示を直して")
+        self.assertEqual(stop2["project"], "proj")
+        self.assertEqual(
+            stop2["meta"]["context"]["cwd"], "/p/proj")
+        self.assertEqual(
+            stop2["meta"]["context"]["prompts"],
+            ["ブロック表示を直して"])
+
+    def test_new_substantive_prompt_replaces_retained_title(self):
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1", "cwd": "/p/proj",
+                    "prompt": "first task"})
+        self.build({"hook_event_name": "Stop", "session_id": "s1"},
+                   now=NOW + datetime.timedelta(minutes=2))
+        self.build({"hook_event_name": "UserPromptSubmit",
+                    "session_id": "s1", "cwd": "/p/proj/hw",
+                    "prompt": "second task"},
+                   now=NOW + datetime.timedelta(minutes=3))
+        stop = self.build({"hook_event_name": "Stop",
+                           "session_id": "s1", "cwd": "/p/proj/hw"},
+                          now=NOW + datetime.timedelta(minutes=8))
+        self.assertEqual(stop["title"], "second task")
+        self.assertEqual(stop["project"], "proj")
+
+    def test_exclude_projects_records_nothing(self):
+        config = dict(CONFIG, exclude_projects=["Judge-Batch"])
+        self.assertIsNone(self.build(
+            {"hook_event_name": "SessionStart", "session_id": "j1",
+             "cwd": "/work/judge-batch"}, config=config))
+        self.assertIsNone(self.build(
+            {"hook_event_name": "UserPromptSubmit",
+             "session_id": "j1", "cwd": "/work/judge-batch",
+             "prompt": "score this answer"}, config=config))
+        self.assertIsNone(self.build(
+            {"hook_event_name": "Stop", "session_id": "j1",
+             "cwd": "/work/judge-batch"},
+            now=NOW + datetime.timedelta(minutes=1), config=config))
+        # Other projects in the same config still record.
+        record = self.build(
+            {"hook_event_name": "UserPromptSubmit",
+             "session_id": "s1", "cwd": "/work/real-project",
+             "prompt": "fix the bug"}, config=config)
+        self.assertEqual(record["project"], "real-project")
+        # Default config excludes nothing.
+        self.assertFalse(hook.is_excluded_project(
+            CONFIG, "judge-batch", "/work/judge-batch"))
+
+
+class InjectedTitleTest(unittest.TestCase):
+    def test_injected_prompts_get_no_title(self):
+        for text in (
+                "[Subagent hand-back] the subagent finished\n"
+                "result body that must not title the session",
+                "[Request interrupted by user]",
+                "[Image #1]",
+                "Your claude.ai usage limit has reset. "
+                "You can now continue.",
+                "continue", "Continue."):
+            self.assertIsNone(hook.prompt_head(text, CONFIG), text)
+
+    def test_real_prompts_kept(self):
+        self.assertEqual(
+            hook.prompt_head("[bug] ログインを直して", CONFIG),
+            "[bug] ログインを直して")
+        self.assertEqual(
+            hook.prompt_head("[Image #1]\nこの画像の表示を直して",
+                             CONFIG),
+            "この画像の表示を直して")
+        self.assertEqual(
+            hook.prompt_head(
+                "[Request interrupted by user]\n代わりにテストを書いて",
+                CONFIG),
+            "代わりにテストを書いて")
+        self.assertEqual(
+            hook.prompt_head("usage limit の表示を直して", CONFIG),
+            "usage limit の表示を直して")
 
 
 class QueueFlushTest(unittest.TestCase):
@@ -243,6 +366,8 @@ class ConfigTest(unittest.TestCase):
                 config = hook.load_config()
         self.assertEqual(config["endpoint"], hook.DEFAULT_ENDPOINT)
         self.assertEqual(config["device"], "mac-home")
+        # exclude_projects defaults to empty (record everything).
+        self.assertEqual(config["exclude_projects"], [])
 
 
 def write_jsonl(path, entries):
@@ -332,6 +457,20 @@ class HarvestTest(unittest.TestCase):
         s3 = [r for r in records if r["start"].startswith("2026-12-13")]
         self.assertEqual(len(s3), 1)
         self.assertEqual(s3[0]["title"], "ビルドエラーを直して")
+
+    def test_exclude_projects_skips_harvest_and_history(self):
+        config = dict(CONFIG, exclude_projects=["EXAMPLE-project"])
+        sessions = harvest.scan_transcripts(self.root, config)
+        records = harvest.session_records(
+            "win-home", sessions, 30, None, config)
+        self.assertEqual([r["project"] for r in records], ["other"])
+        history = Path(self.tmp.name) / "history.jsonl"
+        write_jsonl(history, [
+            {"display": "prompt", "timestamp": 1765357200000,
+             "project": "/home/u/example-project", "sessionId": "s9"},
+        ])
+        self.assertEqual(harvest.history_records(
+            "win-home", history, None, config), [])
 
     def test_since_filters_old_segments(self):
         sessions = harvest.scan_transcripts(self.root)

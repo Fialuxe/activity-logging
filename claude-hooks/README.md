@@ -15,22 +15,34 @@ Two pieces, both Python 3 standard library only (Windows and Mac):
 
 | Event | Record |
 |---|---|
-| `UserPromptSubmit` | `kind: "prompt"` point event, `input_active: true`, `title` = prompt head |
-| `Stop` | `kind: "session"`, `passive: true`, interval from the matching prompt to now (Claude-running time), inheriting its `title`. No matching prompt → point event |
-| `SessionStart` / `SessionEnd` | `kind: "session"` point events |
+| `UserPromptSubmit` | `kind: "prompt"` point event, `input_active: true`, `title` = this prompt's head |
+| `Stop` | `kind: "session"`, `passive: true`, interval from the matching prompt to now (Claude-running time), titled by the session's last substantive prompt. No matching prompt → no record |
+| `SessionStart` / `SessionEnd` | no record; they seed/drop per-session state only |
 
 All records: `source: "claude-hook"`, `app: "Claude Code"`,
-`project` = basename of the session cwd, `meta: {event, session_id}`.
+`project` = basename of the session's **first-seen** cwd (a cwd that
+wanders into `src/`/`docs/` mid-session does not fragment the
+session), `meta: {event, session_id}`. Session points are not
+recorded because they formed standalone 0-minute calendar blocks;
+the prompt point plus the Stop interval carry the work, and the
+Worker likewise only annotates intervals with Claude point records
+instead of blocking them alone.
 
 **Privacy:** the only prompt text recorded is its first substantive
 line, truncated to 60 characters, as the record `title` — slash
-commands, shell escapes (`!...`), bare paths/URLs, and short
-acknowledgements are skipped, so the calendar
-label reads "Claude Code: <title>". The full prompt and the response
+commands, shell escapes (`!...`), bare paths/URLs, short
+acknowledgements (`ok`, `continue`), and injected system notices
+(`[Subagent hand-back]...`, usage-limit reset notices, compaction
+summaries) are skipped, so the calendar label reads
+"Claude Code / <project>". The full prompt and the response
 text are never recorded. Config `"capture_prompt_head": false` turns
 title capture off entirely; `"exclude_patterns": ["password"]`
 suppresses heads containing any listed substring (case-insensitive).
-The same settings govern the harvester.
+`"exclude_projects": ["judge-batch"]` records nothing at all for a
+session whose project name or cwd contains any listed substring
+(case-insensitive) — for automated/batch Claude runs that would
+flood the calendar. It defaults to empty: nothing is excluded
+unless you list it. The same settings govern the harvester.
 
 Reliability: the hook appends its record to
 `~/.activity-log/claude-hook-queue.jsonl` first, then starts a detached
@@ -95,7 +107,9 @@ Config search order: `$ACTIVITY_LOG_CLAUDE_CONFIG`,
 the script. Set `endpoint` to your own Worker's `/ingest` URL (the
 built-in default is only a placeholder). Optional config fields:
 `timeout_seconds` (default 5), `sync` (flush inline instead of
-detaching; for debugging).
+detaching; for debugging), `capture_prompt_head`, `exclude_patterns`,
+`exclude_projects` (see "What gets recorded" above; all default to
+recording everything).
 
 ## cleanupPeriodDays
 
@@ -167,8 +181,10 @@ queue flush failure/retry, and harvest parsing on fixture JSONL.
   `~/.claude/settings.json` (user settings, not a project file) and
   that `py -3 --version` / `python3 --version` works in a fresh shell.
   Claude Code's `/hooks` command lists registered hooks.
-- **Stop intervals missing, only point events:** the prompt state file
-  `~/.activity-log/claude-hook-state.json` was deleted or the prompt
-  happened before install. It self-heals from the next prompt.
+- **Stop intervals missing, only prompt points:** the prompt state
+  file `~/.activity-log/claude-hook-state.json` was deleted or the
+  prompt happened before install (a Stop with no remembered prompt
+  emits nothing). It self-heals from the next prompt. Also check
+  `exclude_projects` does not match the session.
 - **Duplicate-looking spans after harvest:** expected overlap between
   `log-harvest` spans and `claude-hook` records; see above.

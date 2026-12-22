@@ -412,6 +412,35 @@ test('Claude title: directory alone when prompt trivial/absent', () => {
       '09:00–09:45（45分）Claude Code / activity-logging — 表示を直して');
 });
 
+test('Claude empty/injected title still shows project, not src', () => {
+  // Automated flood shape (2026-12-22): many tiny sessions merged
+  // into one long block with no substantive title. The summary
+  // must still name the project.
+  const empty = eventBodyForBlock('mac-home', DATE,
+      block(0, 201, 'Claude Code', {
+        title: null, titles: [], project: 'automated-judge',
+        context: {cwd: '/Users/u/automated-judge',
+          prompts: [], files: []},
+      }));
+  assert.equal(empty.summary,
+      '09:00–12:21（201分）Claude Code / automated-judge');
+  // Injected heads are not purpose; a generic subdirectory cwd
+  // does not mask the project name.
+  const injected = eventBodyForBlock('mac-home', DATE,
+      block(0, 45, 'Claude Code', {
+        title: '[Subagent hand-back] done',
+        titles: ['[Subagent hand-back] done'],
+        project: 'activity-logging',
+        context: {cwd: '/Users/u/activity-logging/src',
+          prompts: ['[Subagent hand-back] done',
+            'Your claude.ai usage limit has reset'],
+          files: []},
+      }));
+  assert.equal(injected.summary,
+      '09:00–09:45（45分）Claude Code / activity-logging');
+  assert.doesNotMatch(injected.summary, /hand-back|usage limit/);
+});
+
 test('adult-game titles display as ゲーム in title and timeline', () => {
   const body = eventBodyForBlock('android', DATE,
       block(0, 60, '勉強より、パパ活。', {

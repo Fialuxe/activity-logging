@@ -214,6 +214,22 @@ test('re-ingest replaces a trivial title, never a substantive one',
       assert.equal(json.records[0].title, 'fix the build');
     });
 
+test('re-ingest replaces an injected title with a substantive one',
+    async () => {
+      const env = makeEnv();
+      const base = {...record(0, 30, 'Claude Code'),
+        idempotency_key: 'mac-home:claude-hook:s3:injected'};
+      await ingest(env,
+          [{...base, title: '[Subagent hand-back] finished'}]);
+      const res = await ingest(env,
+          [{...base, title: 'ブロック表示を直して'}]);
+      assert.equal(res.inserted, 1);
+      const {json} = await callJson(env,
+          '/records?device=win-home&from=2026-12-17&to=2026-12-18',
+          {token: READ_TOKEN});
+      assert.equal(json.records[0].title, 'ブロック表示を直して');
+    });
+
 test('ingest rejects invalid records individually, keeps valid ones',
     async () => {
       const env = makeEnv();
