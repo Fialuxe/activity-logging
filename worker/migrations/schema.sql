@@ -27,16 +27,15 @@ CREATE TABLE IF NOT EXISTS records (
   meta TEXT,                      -- JSON, source-specific extras
   received_at_ms INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_records_device_start
-  ON records (device, start_ms);
 -- Overlap queries (device = ? AND end_ms > ? AND start_ms < ?) must
 -- scan only records ending after the window starts, not the device's
 -- whole history (D1 rows_read budget, 2026-12-19).
 CREATE INDEX IF NOT EXISTS idx_records_device_end
   ON records (device, end_ms, start_ms);
--- Retention pruning by start_ms alone.
-CREATE INDEX IF NOT EXISTS idx_records_start
-  ON records (start_ms);
+-- Retention pruning scans only raw events. A partial index keeps
+-- foreground/tab/session rows (the bulk kept indefinitely) out of it.
+CREATE INDEX IF NOT EXISTS idx_records_event_start
+  ON records (start_ms) WHERE kind = 'event';
 
 -- Dead-man switch state (section 14-2): one row per known device.
 CREATE TABLE IF NOT EXISTS devices (
@@ -60,8 +59,8 @@ CREATE TABLE IF NOT EXISTS blocks (
   updated_at_ms INTEGER,
   UNIQUE (device, date, block_key)
 );
-CREATE INDEX IF NOT EXISTS idx_blocks_device_date
-  ON blocks (device, date);
+-- No separate (device, date) index: the UNIQUE (device, date,
+-- block_key) index already serves that prefix.
 
 -- Nightly report: per-device coverage (14-1) and silent devices
 -- (14-2), one row per date, overwritten by later cron split runs.

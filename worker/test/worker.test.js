@@ -676,7 +676,8 @@ test('D1 write budget: unchanged re-ingest, heartbeat and re-run ' +
     prepare: (sql) => wrap(inner.prepare(sql)),
     batch: async (stmts) => {
       const out = [];
-      for (const s of stmts) out.push(await s.run());
+      for (const s of stmts) out.push(/^\s*SELECT/i.test(s.sql) ?
+          await s.all() : await s.run());
       return out;
     },
   };
@@ -811,4 +812,50 @@ test('calendar-presence ingest: meta whitelisted (no coordinates), ' +
   assert.deepEqual(blocks.json.blocks.map((b) => b.title),
       ['IGLS · 離席', '会議 · 離席']);
   assert.ok(blocks.json.blocks.every((b) => b.app === '予定場所'));
+});
+
+test('DB/output optimization: lean indexes, converged run skips ' +
+    'calendar list, list asks only diff fields', async () => {
+  const env = makeEnv({
+    GOOGLE_CLIENT_ID: 'client-id-for-tests',
+    GOOGLE_CLIENT_SECRET: 'secret-for-tests',
+    GOOGLE_REFRESH_TOKEN: 'refresh-for-tests',
+    CALENDAR_IDS: JSON.stringify({pc: 'pc-cal', smartphone: 'phone-cal',
+      appropriate: 'appropriate-cal', inappropriate: 'inappropriate-cal'}),
+  });
+  const indexes = env.DB._db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='index'").all()
+      .map((r) => r.name);
+  assert.ok(!indexes.includes('idx_records_device_start'));
+  assert.ok(!indexes.includes('idx_blocks_device_date'));
+  assert.ok(!indexes.includes('idx_records_start'));
+  assert.ok(indexes.includes('idx_records_event_start'));
+  assert.ok(indexes.includes('idx_records_device_end'));
+  await ingest(env, [record(0, 30, 'Slack')]);
+  const mock = makeGoogleMock();
+  let listCalls = 0;
+  const listUrls = [];
+  const fetchFn = async (url, init) => {
+    if ((!init || !init.method || init.method === 'GET') &&
+        String(url).includes('/events?')) {
+      listCalls++;
+      listUrls.push(String(url));
+    }
+    return mock.fetchFn(url, init);
+  };
+  const nowMs = Date.parse('2026-12-18T00:15:00+09:00');
+  const first = await runNightly(env, nowMs, {fetchFn});
+  assert.equal(first.devices['win-home'].calendar.inserted, 1);
+  assert.ok(listCalls > 0);
+  assert.ok(listUrls.every((u) =>
+    decodeURIComponent(u).includes('fields=items(id,summary')));
+  // No appropriate/inappropriate empty-view lists for the phone.
+  assert.ok(!listUrls.some((u) =>
+    u.includes('appropriate-cal') || u.includes('inappropriate-cal')));
+  listCalls = 0;
+  const second = await runNightly(env, nowMs + MIN, {fetchFn});
+  assert.equal(second.devices['win-home'].calendar.kept, 1);
+  assert.equal(second.devices['win-home'].calendar.inserted, 0);
+  assert.equal(listCalls, 0,
+      'converged split run must not list the calendar');
 });

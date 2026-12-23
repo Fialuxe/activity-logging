@@ -834,6 +834,9 @@ async function listMarkerEvents(calendarId, device, date, accessToken,
       maxResults: '250',
       privateExtendedProperty:
           'activityLogMarker=' + markerFor(device, date),
+      // Only fields the diff reads; descriptions are the bulk.
+      fields: 'items(id,summary,description,colorId,start,end,' +
+          'extendedProperties),nextPageToken',
     });
     if (pageToken) params.set('pageToken', pageToken);
     const response = await fetchFn(

@@ -54,7 +54,8 @@
 
 import {makeBlocks, linkRelatedBlocks, phoneCalendarViews} from './blocks.js';
 import {
-  calendarConfig, getAccessToken, syncBlocksToCalendar, blockKey,
+  calendarConfig, getAccessToken, resolveCalendarId,
+  syncBlocksToCalendar, blockKey,
   MAX_INSERTS_PER_RUN,
 } from './calendar.js';
 
@@ -568,15 +569,23 @@ async function handleIngest(request, env) {
     const storedMetas = new Map();
     const storedEnds = new Map();
     const keys = accepted.map((r) => r.idempotency_key);
+    // Stored meta is only needed when an incoming record can merge
+    // meta.context; most collectors never send it, so do not haul
+    // every stored meta blob back on each whole-day re-send.
+    const needsMeta = accepted.some((r) => r.meta.includes('"context"'));
+    const lookupStatements = [];
     for (let i = 0; i < keys.length; i += 100) {
       const chunk = keys.slice(i, i + 100);
-      const {results} = await env.DB.prepare(
-          `SELECT idempotency_key, title, meta, end_ms FROM records
+      lookupStatements.push(env.DB.prepare(
+          `SELECT idempotency_key, title, ${needsMeta ? 'meta, ' : ''}` +
+          `end_ms FROM records
            WHERE idempotency_key IN (${chunk.map(() => '?').join(',')})`)
-          .bind(...chunk).all();
+          .bind(...chunk));
+    }
+    for (const {results} of await env.DB.batch(lookupStatements)) {
       for (const row of results) {
         storedTitles.set(row.idempotency_key, row.title);
-        storedMetas.set(row.idempotency_key, row.meta);
+        if (needsMeta) storedMetas.set(row.idempotency_key, row.meta);
         storedEnds.set(row.idempotency_key, row.end_ms);
       }
     }
@@ -883,10 +892,14 @@ async function handleGetRecords(request, env, url) {
  * @return {!Promise<!Array<!Object>>}
  */
 async function fetchRecords(env, device, startMs, endMs) {
+  // Only columns blocks.js reads; no ORDER BY (makeBlocks sorts),
+  // so D1 needs no temp B-tree for the day's thousands of rows.
   const {results} = await env.DB.prepare(
-      `SELECT * FROM records INDEXED BY idx_records_device_end
-       WHERE device = ? AND end_ms > ? AND start_ms < ?
-       ORDER BY start_ms ASC`)
+      `SELECT device, source, kind, start_ms, end_ms, app, title,
+              domain, project, input_active, passive, meta,
+              received_at_ms
+       FROM records INDEXED BY idx_records_device_end
+       WHERE device = ? AND end_ms > ? AND start_ms < ?`)
       .bind(device, startMs, endMs).all();
   return results;
 }
@@ -1248,7 +1261,7 @@ async function handleGetBlocks(request, env, url) {
   }
   const {results: stored} = await env.DB.prepare(
       'SELECT block, calendar_event_id, written FROM blocks ' +
-      'WHERE device = ? AND date = ? ORDER BY block_key ASC')
+      'WHERE device = ? AND date = ?')
       .bind(device, date).all();
   if (stored.length > 0) {
     // Stored blocks: coverage comes from the stored daily report, so
@@ -1365,7 +1378,8 @@ async function handleRun(request, env, url) {
  * @param {string} date
  * @param {!Array<!Object>} blocks
  * @param {number} nowMs
- * @return {!Promise<void>}
+ * @return {!Promise<!Object>} {unchangedAll, allWritten, existingByKey}
+ *     so a converged day can skip the calendar list entirely.
  */
 async function storeBlocks(env, device, date, blocks, nowMs) {
   const {results: existing} = await env.DB.prepare(
@@ -1403,6 +1417,14 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
     }
   }
   if (statements.length > 0) await env.DB.batch(statements);
+  return {
+    unchangedAll: statements.length === 0,
+    allWritten: blocks.length > 0 && blocks.every((block) => {
+      const prev = existingByKey.get(blockKey(device, date, block));
+      return prev && prev.written && prev.calendar_event_id;
+    }),
+    existingByKey,
+  };
 }
 
 /**
@@ -1413,11 +1435,12 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
  * @param {!Object} sync Result of syncBlocksToCalendar.
  * @return {!Promise<void>}
  */
-async function recordCalendarSync(env, device, date, sync) {
-  const {results: existing} = await env.DB.prepare(
+async function recordCalendarSync(env, device, date, sync,
+    existingByKey = null) {
+  const byKey = existingByKey || new Map((await env.DB.prepare(
       'SELECT block_key, calendar_event_id, written FROM blocks ' +
-      'WHERE device = ? AND date = ?').bind(device, date).all();
-  const byKey = new Map(existing.map((r) => [r.block_key, r]));
+      'WHERE device = ? AND date = ?').bind(device, date).all())
+      .results.map((r) => [r.block_key, r]));
   const statements = [];
   for (const {block_key, event_id} of [...sync.inserted, ...sync.kept]) {
     const prev = byKey.get(block_key);
@@ -1468,7 +1491,7 @@ export async function runNightly(env, nowMs, options = {}) {
       .map(([d, c]) => [d, c.blocks])));
   for (const row of devices) {
     const {blocks, coverage} = computedByDevice[row.device];
-    await storeBlocks(env, row.device, date, blocks, nowMs);
+    const stored = await storeBlocks(env, row.device, date, blocks, nowMs);
     let calendar = {enabled: false, reason: config.reason};
     if (config.enabled && accessToken) {
       try {
@@ -1480,15 +1503,30 @@ export async function runNightly(env, nowMs, options = {}) {
         // Reverted 2026-12-19: single smartphone timeline + PC.
         // Appropriate/inappropriate views sync empty once, which
         // deletes only system-marked events there (calendars kept).
-        const views = deviceTypeFor(row.device) === 'phone' ?
-          [[null, blocks], ['appropriate', []],
-            ['inappropriate', []]] :
-          [[null, blocks]];
+        // Persona views were emptied and hidden 2026-12-21; syncing
+        // them empty every run only bought two calendar lists.
+        const views = [[null, blocks]];
         calendar = {enabled: true, reason: null, views: {},
           inserted: 0, kept: 0, deleted: 0,
           remaining_inserts: 0, remaining_deletes: 0};
         for (const [view, viewBlocks] of views) {
-          const sync = await syncBlocksToCalendar(
+          // Converged split run: blocks unchanged and every block
+          // already written, so listing the calendar can only
+          // re-confirm kept events. Skip the list; any block change
+          // (or unwritten block) takes the full sync path again.
+          const sync = (stored.unchangedAll &&
+              (stored.allWritten ||
+               (blocks.length === 0 &&
+                computedByDevice[row.device].records.length === 0))) ? {
+            enabled: true, reason: null,
+            calendar_id: resolveCalendarId(env, row.device, view), inserted: [],
+            kept: blocks.map((block) => ({
+              block_key: blockKey(row.device, date, block),
+              event_id: stored.existingByKey.get(
+                  blockKey(row.device, date, block)).calendar_event_id,
+            })),
+            deleted: [], remaining_inserts: 0, remaining_deletes: 0,
+          } : await syncBlocksToCalendar(
               env, row.device, date, viewBlocks, {
                 fetchFn: options.fetchFn,
                 accessToken,
@@ -1498,7 +1536,8 @@ export async function runNightly(env, nowMs, options = {}) {
               });
           insertBudget -= sync.inserted.length;
           if (!view) {
-            await recordCalendarSync(env, row.device, date, sync);
+            await recordCalendarSync(env, row.device, date, sync,
+                stored.existingByKey);
             calendar.calendar_id = sync.calendar_id;
           }
           if (!view) calendar.views.main = {

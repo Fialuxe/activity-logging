@@ -69,7 +69,8 @@ export function makeD1Stub() {
     async batch(statements) {
       const results = [];
       for (const stmt of statements) {
-        results.push(await stmt.run());
+        results.push(/^\s*SELECT/i.test(stmt.sql) ?
+            await stmt.all() : await stmt.run());
       }
       return results;
     },
