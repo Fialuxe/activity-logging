@@ -62,7 +62,7 @@ export const DEFAULT_OPTIONS = {
   // stretches fold/merge as before. 5min matches the AFK/absorb
   // threshold already used in this pipeline.
   edgeIndependentMs: 5 * 60_000,
-  // Foreground shorter than this is not something Takuma did;
+  // Foreground shorter than this is not something the owner did;
   // it is not recorded as a block at all (2026-12-18).
   minForegroundMs: 10_000,
   // A sequence of short (< 3min each) search/browser stretches
@@ -1723,7 +1723,7 @@ function timelineFor(seg) {
 
 
 /**
- * Four display clusters (2026-12-19, Takuma): Internet Browsing,
+ * Four display clusters (2026-12-19, the owner): Internet Browsing,
  * Social・Work, Personal (LINE/Bumble...), Economy. Cluster is a
  * colour/attribute only — blocks stay per-item (per app), titles
  * stay app names. Simulation on 2026-12-17/18 vs 15-minute
@@ -1973,7 +1973,7 @@ export function computeCoverage(
 }
 
 /**
- * Raw-event sessionization (2026-12-18, Takuma approved raw-leaning
+ * Raw-event sessionization (2026-12-18, the owner approved raw-leaning
  * architecture: send near-raw signals, decide server-side).
  * Collectors may send kind='event' point records with
  * meta.event_type instead of pre-judged intervals; the server pairs

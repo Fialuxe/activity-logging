@@ -329,7 +329,7 @@ const IMPORTANT_DETOUR =
 /**
  * Working-directory label for the Claude Code title surface:
  * the path after "~/", so "/Users/<name>/work/app" and
- * "~/work/app" both show as "work/app" (2026-12-19, Takuma:
+ * "~/work/app" both show as "work/app" (2026-12-19, the owner:
  * ディレクトリを表面に、~/ 以降). The home directory itself
  * shows as "~". A path outside home is shown as-is.
  * @param {?string} cwd
@@ -456,7 +456,7 @@ const GAP_LABELS = {
 };
 
 
-/** One-line format (2026-12-19, Takuma): いつ・どこ・何・
+/** One-line format (2026-12-19, the owner): いつ・どこ・何・
  * どのくらい・なぜ. `14:36–14:39（3分）GitHub /
  * activity-logging — 拡張機能の場所確認`. Purpose comes only
  * from existing context (annotation / prompt head); never
@@ -791,14 +791,14 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     const proj = rel.project ? ` / ${rel.project}` : '';
     lines.push(`${formatRangeJst(rel.start_ms ?? block.start_ms, rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
   }
-  // Time-first lines, then meta, then memo (2026-12-19, Takuma).
+  // Time-first lines, then meta, then memo (2026-12-19, the owner).
   lines.push('--', 'meta:', markerFor(device, date), '--', 'memo:',
       block.memo || '');
   // Title = dominant app name + highest-importance detail.
   const app = mask(block.app || '不明');
   // Cluster colour (2026-12-19): judgement is an attribute,
   // not duplicated calendar events.
-  // Muse override (2026-12-19, Takuma): Muse's genre is
+  // Muse override (2026-12-19, the owner): Muse's genre is
   // mixed, so it is not the Productivity/Social・Work colour.
   // It keeps its own distinct purple (grape, as before),
   // overriding cluster colour — including round-trips such

@@ -568,7 +568,7 @@ Claude Code records carry meta.context (cwd, substantive prompt heads capped 12,
 
 ## Raw-leaning architecture (2026-12-18)
 
-Takuma approved: send near-raw signals, decide server-side, while
+The owner approved: send near-raw signals, decide server-side, while
 judgement is still moving. ScreenTime Bridge v2.1 sends
 kind="event" point records (activity resumed/paused/stopped,
 screen interactive/non-interactive, keyguard shown/hidden, user
@@ -593,7 +593,7 @@ and reports are kept.
 
 ## 4-calendar paradigm (2026-12-19)
 
-Takuma: balance between aimless and purposeful smartphone use,
+The owner: balance between aimless and purposeful smartphone use,
 without fine detail. At most four calendars: スマホ利用 (long
 generic bars, detail timeline in description), 適切な利用
 (appropriate highlighted), 不適切な利用 (inappropriate marked),
@@ -609,13 +609,13 @@ interaction count does not imply purpose (games interact
 constantly), so it is not a classification input. Appropriate
 defaults: calendar/scheduling, messaging <=60min, docs/idea
 inventory, input/learning (productivity genre). Bumble is not
-decrease and Muse is not appropriate-by-list in Takuma's
+decrease and Muse is not appropriate-by-list in the owner's
 preset; lists are the owner's, changeable quickly from the
 phone because they change quickly.
 
 ## Revert to per-item + cluster colour (2026-12-19)
 
-Takuma: persona/4-calendar duplication reverted. Competitors keep
+The owner: persona/4-calendar duplication reverted. Competitors keep
 one timeline; judgement is colour/score, intervention separate.
 Phone blocks are per-item (per app), active >=3min (media-title
 exempt), single smartphone timeline + PC. Four clusters are a

@@ -1151,7 +1151,7 @@ test('audio segment attaches to activity, own block when alone', () => {
       meta: {scene: '会話', transcript: '相談', labels: []}},
     {start_ms: T0 + 60 * MIN, end_ms: T0 + 95 * MIN, app: '電車',
       title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
-      meta: {scene: '電車', transcript: '次は調布', labels: []}},
+      meta: {scene: '電車', transcript: '次は青葉町', labels: []}},
   ], {deviceType: 'phone', windowStartMs: T0,
     windowEndMs: T0 + 120 * MIN});
   assert.deepEqual(blocks.map((b) => b.app), ['Slack', '電車']);
@@ -1165,16 +1165,16 @@ test('audio v3.8 label events and transcript lines pass through', () => {
   const {blocks} = makeBlocks([
     {start_ms: T0, end_ms: T0 + 35 * MIN, app: '電車',
       title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
-      meta: {scene: '電車', transcript: '次は調布', labels: [],
+      meta: {scene: '電車', transcript: '次は青葉町', labels: [],
         speech_seconds: 12.5,
         label_events: [{start_offset_sec: 60, end_offset_sec: 300,
           label: 'Train', score: 0.9}],
-        transcript_lines: [{offset_sec: 65, text: '次は調布'}]}},
+        transcript_lines: [{offset_sec: 65, text: '次は青葉町'}]}},
   ], {deviceType: 'phone', windowStartMs: T0,
     windowEndMs: T0 + 120 * MIN});
   const audio = blocks[0].audio_segments[0];
   assert.equal(audio.label_events[0].label, 'Train');
-  assert.equal(audio.transcript_lines[0].text, '次は調布');
+  assert.equal(audio.transcript_lines[0].text, '次は青葉町');
   assert.equal(audio.speech_seconds, 12.5);
 });
 
