@@ -18,6 +18,7 @@
  *   GET  /records         read token (?device&from&to&limit)
  *   GET  /blocks          read token (?device&date)
  *   GET  /report/latest   read token
+ *   POST /run             read token (?date); recompute one day now
  *   GET  /status          device write token (?device=...); own
  *                         device's last ingest/heartbeat, recent
  *                         coverage, silent-device names, and calendar
@@ -29,9 +30,10 @@
  *                         ever ships in an app (section 9).
  * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
  * split runs every 15 minutes through :45. The 00:00 window finalizes
- * yesterday; the 12:00 window reflects the current morning. Each run
+ * yesterday; the 12:00 window reflects the current morning, and its
+ * last two runs go to a recent day with late records, if any. Each run
  * computes blocks per device, stores them, writes the calendar when
- * configured (max 40 inserts per run, section 6), and stores the
+ * configured (all devices share one write budget), and stores the
  * coverage + silent-device report. Re-runs are idempotent, so the
  * noon reflection is rewritten in place as the day completes.
  *
@@ -42,7 +44,7 @@
  *                  "android" (ScreenTime Bridge compatibility)
  *   READ_TOKEN     read-only token for Mu
  *   EXCLUDE_PATTERNS  optional JSON array of substrings; records whose
- *                  title or domain contains one are dropped (section 9)
+ *                  title or domain contains one keep only their time span
  *   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REFRESH_TOKEN /
  *   CALENDAR_IDS / DEVICE_GROUPS — optional calendar writer config
  *                  (see calendar.js and README.md). Absent = disabled.
@@ -52,11 +54,11 @@
  * write.
  */
 
-import {makeBlocks, linkRelatedBlocks, phoneCalendarViews} from './blocks.js';
+import {isTrivialTitle, linkRelatedBlocks, makeBlocks} from './blocks.js';
 import {
   calendarConfig, getAccessToken, resolveCalendarId,
   syncBlocksToCalendar, blockKey,
-  MAX_INSERTS_PER_RUN,
+  MAX_INSERTS_PER_RUN, MAX_MUTATIONS_PER_RUN,
 } from './calendar.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -64,6 +66,13 @@ const MAX_RECORDS_PER_INGEST = 2000;
 const MAX_RECORDS_PER_QUERY = 5000;
 const SILENT_THRESHOLD_MS = 26 * 3600_000;
 const JST_OFFSET_MS = 9 * 3600_000;
+const TOUCH_COARSEN_MS = 5 * 60_000;
+/** How far back raw events are read to know the state a day opens in. */
+const STATE_LOOKBACK_MS = 12 * 3600_000;
+/** Days re-checked for records that arrived after their day was written. */
+const CATCH_UP_DAYS = 7;
+/** Workers free tier: external fetches per invocation (section 6). */
+const SUBREQUEST_LIMIT = 50;
 
 /**
  * Returns a JSON response.
@@ -234,19 +243,39 @@ function hostnameOf(value) {
 /**
  * Parses EXCLUDE_PATTERNS (JSON array of substrings, section 9).
  * @param {!Object} env
- * @return {!Array<string>} Lowercased non-empty patterns.
+ * @return {?Array<string>} Lowercased non-empty patterns, or null when
+ *     the setting is present but unreadable. Callers must then refuse
+ *     to store anything: treating a typo as "no exclusions" would save
+ *     exactly the titles the owner asked not to keep.
  */
 function excludePatterns(env) {
   if (!env.EXCLUDE_PATTERNS) return [];
   try {
     const parsed = JSON.parse(env.EXCLUDE_PATTERNS);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return null;
     return parsed
-        .filter((p) => typeof p === 'string' && p.length > 0)
-        .map((p) => p.toLowerCase());
+        .filter((p) => typeof p === 'string' && p.trim().length > 0)
+        .map((p) => p.trim().toLowerCase());
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * Reduces an excluded record to its time span, so coverage can tell
+ * "chose not to keep" from "was not recorded". The key is rebuilt
+ * because collectors put the domain or app name in it.
+ * @param {!Object} record Normalized record.
+ * @return {!Object}
+ */
+function redactExcluded(record) {
+  return {
+    ...record,
+    app: 'excluded', title: null, domain: null, project: null,
+    passive: 0, meta: '{}',
+    idempotency_key: [record.device, record.start_ms,
+      record.source || '', 'excluded'].join(':'),
+  };
 }
 
 /**
@@ -368,57 +397,6 @@ function isExcluded(record, patterns) {
   return patterns.some((p) => title.includes(p) || domain.includes(p));
 }
 
-const TRIVIAL_ACKS = new Set([
-  'ok', 'okay', 'yes', 'no', 'y', 'n', 'thanks', 'thank you',
-  'continue',
-  'はい', 'うん', 'おけ', '了解', 'りょうかい', 'ありがとう',
-  'ありがとうございます', 'お願いします', 'おねがいします',
-  'やって', '続けて', 'つづけて',
-]);
-
-/**
- * Injected/system prompt heads ("[Subagent hand-back]...",
- * usage-limit reset notices, compaction summaries). Bracketed
- * tags match by tag name only, so "[bug] fix the login" stays
- * substantive. Mirrors blocks.js / claude_activity_hook.py.
- */
-const INJECTED_TITLE_RE = new RegExp(
-    '^(?:\\[(?:subagent[^\\]]*|request interrupted[^\\]]*|' +
-    'system[^\\]]*|task notification[^\\]]*|' +
-    'local command[^\\]]*|command[^\\]]*|image[^\\]]*|' +
-    'screenshot[^\\]]*|interrupted[^\\]]*)\\]|' +
-    'your (?:claude\\.ai )?(?:usage )?limit ' +
-    '(?:has reset|will reset|resets)\\b|' +
-    'you(?:\'ve| have) (?:hit|reached) your (?:usage )?limit\\b|' +
-    'this session is being continued from a previous ' +
-    'conversation\\b|' +
-    'caveat: the messages below were generated by the user ' +
-    'while running local commands\\b)', 'i');
-
-/**
- * Whether a title says nothing about the session: slash commands,
- * shell escapes, bare paths/URLs/filenames, short acknowledgements,
- * injected system notices. Mirrors is_trivial_title in
- * claude-hooks/claude_activity_hook.py and blocks.js; keep all
- * three in step. Used only to decide whether a re-ingested
- * substantive title may replace a stored trivial one.
- * @param {?string} title
- * @return {boolean}
- */
-function isTrivialTitle(title) {
-  if (!title) return true;
-  const line = title.trim();
-  if (!line || line.startsWith('<') || line.startsWith('!')) return true;
-  if (INJECTED_TITLE_RE.test(line)) return true;
-  if (/^\/[A-Za-z][\w-]*(\s+\S.*)?$/.test(line)) return true;
-  if (/^(?:\/|~\/|\.\/|\.\.\/|[A-Za-z]:[\\/])\S*$/.test(line)) return true;
-  if (/^https?:\/\/\S+$/.test(line)) return true;
-  if (/^[\w.-]+\.[A-Za-z0-9]{1,8}$/.test(line)) return true;
-  const normalized = line.replace(/^[。.!！?？、,\s　]+|[。.!！?？、,\s　]+$/g, '')
-      .toLowerCase();
-  return TRIVIAL_ACKS.has(normalized) || normalized.length <= 2;
-}
-
 /**
  * Upserts a devices row, updating one timestamp column.
  * @param {!Object} env
@@ -427,8 +405,6 @@ function isTrivialTitle(title) {
  * @param {number} atMs
  * @return {!Promise<void>}
  */
-const TOUCH_COARSEN_MS = 5 * 60_000;
-
 async function touchDevice(env, device, column, atMs) {
   // D1 write budget: heartbeat/ingest timestamps only feed a 26h
   // dead-man switch and a status display, so coarsen to 5 minutes.
@@ -504,8 +480,8 @@ function mergedMetaJson(storedMeta, incomingMeta) {
  * POST /ingest (device write token). Body:
  * {device, sent_at, records: [...]}. Invalid records are rejected
  * individually (counted, with reasons) so one bad record cannot block
- * an agent's retry queue forever; excluded records are dropped and
- * counted; duplicates are ignored by idempotency_key, except that a
+ * an agent's retry queue forever; excluded records keep only their
+ * time span and are counted; duplicates are ignored by idempotency_key, except that a
  * re-sent record replaces the stored end (provisional same-day
  * records, DESIGN.md section 16-2: the phone re-sends today as it
  * grows, and the ongoing session's end must not freeze at the first
@@ -544,23 +520,35 @@ async function handleIngest(request, env) {
   const batchClockOffsetMs = sentAtMs === null ?
       null : receivedAtMs - sentAtMs;
   const patterns = excludePatterns(env);
-  const accepted = [];
+  if (patterns === null) {
+    // 5xx keeps the records in every collector's retry queue.
+    return errorResponse(503,
+        'EXCLUDE_PATTERNS is not a JSON array; nothing was stored');
+  }
+  let accepted = [];
   const errors = [];
   let excluded = 0;
+  let invalid = 0;
   body.records.forEach((raw, index) => {
     const {record, error} = normalizeIncoming(
         raw, body.device, batchClockOffsetMs, receivedAtMs);
     if (error) {
       if (errors.length < 10) errors.push({index, error});
+      invalid++;
       return;
     }
     if (isExcluded(record, patterns)) {
       excluded++;
+      // A point event has no span to keep.
+      if (record.end_ms > record.start_ms) {
+        accepted.push(redactExcluded(record));
+      }
       return;
     }
     accepted.push(record);
   });
   let inserted = 0;
+  let rejected = invalid;
   if (accepted.length > 0) {
     // Title replacement needs the stored title, which SQL cannot
     // judge trivial; look the existing titles up first (chunked to
@@ -568,6 +556,10 @@ async function handleIngest(request, env) {
     const storedTitles = new Map();
     const storedMetas = new Map();
     const storedEnds = new Map();
+    // Keys are unique across devices. A token may only write its own
+    // device's data (section 9), so a key held by another device is
+    // refused instead of updating that device's record.
+    const foreignKeys = new Set();
     const keys = accepted.map((r) => r.idempotency_key);
     // Stored meta is only needed when an incoming record can merge
     // meta.context; most collectors never send it, so do not haul
@@ -577,17 +569,29 @@ async function handleIngest(request, env) {
     for (let i = 0; i < keys.length; i += 100) {
       const chunk = keys.slice(i, i + 100);
       lookupStatements.push(env.DB.prepare(
-          `SELECT idempotency_key, title, ${needsMeta ? 'meta, ' : ''}` +
+          `SELECT device, idempotency_key, title, ${needsMeta ? 'meta, ' : ''}` +
           `end_ms FROM records
            WHERE idempotency_key IN (${chunk.map(() => '?').join(',')})`)
           .bind(...chunk));
     }
     for (const {results} of await env.DB.batch(lookupStatements)) {
       for (const row of results) {
+        if (row.device !== body.device) {
+          foreignKeys.add(row.idempotency_key);
+          continue;
+        }
         storedTitles.set(row.idempotency_key, row.title);
         if (needsMeta) storedMetas.set(row.idempotency_key, row.meta);
         storedEnds.set(row.idempotency_key, row.end_ms);
       }
+    }
+    if (foreignKeys.size > 0) {
+      const own = accepted.filter(
+          (r) => !foreignKeys.has(r.idempotency_key));
+      rejected += accepted.length - own.length;
+      errors.push({error: 'idempotency_key belongs to another device',
+        count: accepted.length - own.length});
+      accepted = own;
     }
     // D1 write budget: collectors re-send the whole day on every
     // sync (thousands of records). Only issue a write statement for
@@ -633,9 +637,10 @@ async function handleIngest(request, env) {
              meta = CASE WHEN ? = 1 THEN excluded.meta
                          ELSE records.meta END,
              received_at_ms = excluded.received_at_ms
-           WHERE excluded.end_ms != records.end_ms
+           WHERE records.device = excluded.device AND (
+              excluded.end_ms != records.end_ms
               OR (records.title IS NULL AND excluded.title IS NOT NULL)
-              OR ? = 1 OR ? = 1`)
+              OR ? = 1 OR ? = 1)`)
           .bind(r.device, r.source, r.kind, r.start_ms, r.end_ms, r.app,
               r.title, r.domain, r.project, r.input_active, r.passive,
               r.schema_version, r.clock_offset_ms, r.idempotency_key,
@@ -654,7 +659,7 @@ async function handleIngest(request, env) {
     inserted,
     duplicates: accepted.length - inserted,
     excluded,
-    rejected: body.records.length - accepted.length - excluded,
+    rejected,
     errors,
     clock_offset_ms: batchClockOffsetMs,
   });
@@ -901,15 +906,23 @@ async function fetchRecords(env, device, startMs, endMs) {
        FROM records INDEXED BY idx_records_device_end
        WHERE device = ? AND end_ms > ? AND start_ms < ?`)
       .bind(device, startMs, endMs).all();
-  return results;
+  // Raw events are points, so the state a day opens in (screen off
+  // since 23:10) is written before midnight. Without it the whole
+  // night reads as unknown.
+  const {results: before} = await env.DB.prepare(
+      `SELECT device, source, kind, start_ms, end_ms, app, title,
+              domain, project, input_active, passive, meta,
+              received_at_ms
+       FROM records INDEXED BY idx_records_device_end
+       WHERE device = ? AND end_ms > ? AND end_ms <= ?
+         AND kind = 'event'`)
+      .bind(device, startMs - STATE_LOOKBACK_MS, startMs).all();
+  return [...before, ...results];
 }
 
 /**
  * Device type for the block algorithm: phone sessions end at
- * screen-off (no AFK trim); everything else is PC. Independent
- * of persona mode: disabling persona (2026-12-21) must not change
- * phone detection, or smartphone blocks silently get PC treatment
- * (AFK trim, no single-line, no >=3min phone threshold).
+ * screen-off (no AFK trim); everything else is PC.
  * @param {string} device
  * @return {string} 'phone' or 'pc'
  */
@@ -917,144 +930,6 @@ export function deviceTypeFor(device) {
   return /android|phone|pixel|iphone/i.test(device) ? 'phone' : 'pc';
 }
 
-
-const PERSONA_LISTS = ['observed', 'appropriate', 'decrease'];
-const PERSONA_MAX_PER_LIST = 50;
-const PERSONA_MAX_NAME_CHARS = 80;
-
-/**
- * Validates and normalizes a persona config (the owner's own lists
- * of apps to observe individually, increase, or decrease; see
- * blocks.js persona mode). Names are trimmed, de-duplicated
- * case-insensitively within a list, and must not appear in two
- * lists at once — the editor moves an app between lists, so a
- * duplicate across lists is a client bug, rejected rather than
- * silently resolved by tag priority.
- * @param {*} raw Candidate config (object, or JSON string from env).
- * @param {!Object=} base Fallback for fields the candidate omits
- *     (genericLabel / genericGapMs / enabled), so a quick change of
- *     the lists alone keeps the rest of the current setting.
- * @return {{persona: ?Object, error: ?string}}
- */
-export function sanitizePersonaConfig(raw, base = null) {
-  let value = raw;
-  if (typeof value === 'string') {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return {persona: null, error: 'persona config is not valid JSON'};
-    }
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {persona: null, error: 'persona config must be an object'};
-  }
-  const fallback = base || {};
-  // Legacy alias: increase (増やす) is now appropriate (適切).
-  if (value.appropriate === undefined && value.increase !== undefined) {
-    value = {...value, appropriate: value.increase};
-  }
-  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
-    return {persona: null, error: 'enabled must be a boolean'};
-  }
-  const genericLabel = value.genericLabel ?? fallback.genericLabel ??
-      'スマホ利用';
-  if (typeof genericLabel !== 'string' || !genericLabel.trim() ||
-      genericLabel.trim().length > 40 ||
-      /[\u0000-\u001f\u007f]/.test(genericLabel)) {
-    return {persona: null, error: 'genericLabel must be 1-40 chars'};
-  }
-  const genericGapMs = value.genericGapMs ?? fallback.genericGapMs ??
-      15 * 60_000;
-  if (!Number.isInteger(genericGapMs) || genericGapMs < 0 ||
-      genericGapMs > 3600_000) {
-    return {persona: null,
-      error: 'genericGapMs must be an integer in 0..3600000'};
-  }
-  const persona = {
-    enabled: value.enabled ?? fallback.enabled ?? true,
-    genericLabel: genericLabel.trim(),
-    genericGapMs,
-  };
-  const seen = new Map(); // lowercased name -> list name
-  for (const listName of PERSONA_LISTS) {
-    const list = value[listName] ?? fallback[listName] ?? [];
-    if (!Array.isArray(list)) {
-      return {persona: null, error: listName + ' must be an array'};
-    }
-    if (list.length > PERSONA_MAX_PER_LIST) {
-      return {persona: null, error: listName + ' has too many apps ' +
-          `(max ${PERSONA_MAX_PER_LIST})`};
-    }
-    const cleaned = [];
-    for (const entry of list) {
-      if (typeof entry !== 'string') {
-        return {persona: null,
-          error: listName + ' entries must be strings'};
-      }
-      const name = entry.trim();
-      if (!name || name.length > PERSONA_MAX_NAME_CHARS ||
-          /[\u0000-\u001f\u007f]/.test(name)) {
-        return {persona: null, error: listName + ' entries must be ' +
-            `1-${PERSONA_MAX_NAME_CHARS} chars without control chars`};
-      }
-      const key = name.toLowerCase();
-      if (seen.has(key) && seen.get(key) !== listName) {
-        return {persona: null, error: `"${name}" is in both ` +
-            `${seen.get(key)} and ${listName}; keep it in one list`};
-      }
-      if (!seen.has(key)) {
-        seen.set(key, listName);
-        cleaned.push(name);
-      }
-    }
-    persona[listName] = cleaned;
-  }
-  // Duration thresholds (minutes) only where duration is the
-  // problem: video >60, game >20, aimless generic stretch >120.
-  const rawThresholds = value.thresholds ?? fallback.thresholds ?? {};
-  if (!rawThresholds || typeof rawThresholds !== 'object' ||
-      Array.isArray(rawThresholds)) {
-    return {persona: null, error: 'thresholds must be an object'};
-  }
-  persona.thresholds = {};
-  for (const [key, def] of [['videoMin', 60], ['gameMin', 20],
-      ['genericMin', 120]]) {
-    const v = rawThresholds[key] ?? def;
-    if (!Number.isInteger(v) || v < 1 || v > 1440) {
-      return {persona: null,
-        error: `thresholds.${key} must be an integer in 1..1440`};
-    }
-    persona.thresholds[key] = v;
-  }
-  // Keep the legacy field readable for older app versions.
-  persona.increase = persona.appropriate;
-  return {persona, error: null};
-}
-
-/**
- * Persona mode is permanently disabled (2026-12-21): a stale
- * PERSONA_CONFIG env var still carried enabled:true after the
- * 2026-12-19 revert, so neither the env var nor a stored device
- * config can turn it back on. The single smartphone calendar is
- * the only phone view; appropriate/inappropriate sync empty.
- * @param {!Object} env
- * @param {string} device
- * @return {!Promise<{persona: ?Object, source: string,
- *     updated_at_ms: ?number}>}
- */
-async function effectivePersona(env, device) {
-  return {persona: defaultPersona(), source: 'disabled',
-    updated_at_ms: null};
-}
-
-/**
- * Persona config shown to the editor when nothing is configured:
- * mode off, empty lists. Saving from the app turns it on.
- * @return {!Object}
- */
-function defaultPersona() {
-  return sanitizePersonaConfig({enabled: false}).persona;
-}
 
 /**
  * Computes blocks + coverage for one device-day from raw records.
@@ -1073,7 +948,6 @@ async function computeDay(env, device, date) {
     windowStartMs: startMs,
     windowEndMs: Math.min(endMs, nowMs),
     nowMs,
-    // Persona reverted 2026-12-19: never passed to blocking.
     ...(env.LAUNCHER_PACKAGES ? {
       launcherPackages: env.LAUNCHER_PACKAGES.split(',')
           .map((s) => s.trim()).filter(Boolean),
@@ -1082,163 +956,6 @@ async function computeDay(env, device, date) {
   return {blocks, coverage, records};
 }
 
-
-/**
- * Today's afternoon focus for one device: the focus apps are the
- * persona increase + observed lists (with an empty increase list,
- * just the observed apps), and the total is their active time from
- * 12:00 JST today until now, computed server-side from today's
- * stored blocks so the app only displays it. A block straddling noon
- * contributes its active time in proportion to the part after noon.
- * Stored blocks only: no day recomputation (D1 rows_read budget).
- * @param {!Object} env
- * @param {string} device
- * @param {!Object} persona Effective persona config.
- * @param {number} nowMs
- * @return {!Promise<!Object>}
- */
-export async function afternoonFocus(env, device, persona, nowMs) {
-  const date = jstDateString(nowMs);
-  const {startMs} = jstDayWindow(date);
-  const windowStartMs = startMs + 12 * 3600_000; // 12:00 JST
-  const apps = [...(persona.appropriate || persona.increase || []), ...(persona.observed || [])];
-  const focus = {
-    date,
-    window_start_ms: windowStartMs,
-    window_end_ms: nowMs,
-    apps,
-    total_ms: 0,
-    by_app: [],
-  };
-  if (apps.length === 0 || nowMs <= windowStartMs) return focus;
-  // Persona display was reverted 2026-12-19; never recompute the day
-  // (a full records scan) just for this. Aggregate stored blocks only.
-  const {results: stored} = await env.DB.prepare(
-      'SELECT block FROM blocks WHERE device = ? AND date = ?')
-      .bind(device, date).all();
-  const blocks = stored.map((row) => JSON.parse(row.block));
-  const byApp = new Map();
-  for (const block of blocks) {
-    const names = [block.app, ...(block.apps || [])].filter(Boolean);
-    if (!apps.some((a) => names.some((n) =>
-      n.toLowerCase().includes(String(a).toLowerCase())))) {
-      continue;
-    }
-    const overlapMs = Math.min(block.end_ms, nowMs) -
-        Math.max(block.start_ms, windowStartMs);
-    if (overlapMs <= 0) continue;
-    const spanMs = block.end_ms - block.start_ms;
-    const activeMs = spanMs > 0 ?
-        Math.round((block.active_ms || 0) * overlapMs / spanMs) :
-        (block.active_ms || 0);
-    if (activeMs <= 0) continue;
-    focus.total_ms += activeMs;
-    byApp.set(block.app, (byApp.get(block.app) || 0) + activeMs);
-  }
-  focus.by_app = [...byApp.entries()]
-      .map(([app, ms]) => ({app, ms}))
-      .sort((a, b) => b.ms - a.ms);
-  return focus;
-}
-
-/**
- * Persona response shared by GET and PUT /persona: the config in
- * force, where it came from, and today's afternoon focus.
- * @param {!Object} env
- * @param {string} device
- * @param {!Object} effective Result of effectivePersona, or the
- *     just-saved config in the same shape.
- * @return {!Promise<!Response>}
- */
-async function personaResponse(env, device, effective) {
-  const persona = effective.persona || defaultPersona();
-  return jsonResponse({
-    device,
-    persona,
-    source: effective.source,
-    updated_at_ms: effective.updated_at_ms,
-    afternoon_focus: await afternoonFocus(
-        env, device, persona, Date.now()),
-  });
-}
-
-/**
- * GET /persona?device=... (that device's write token only): the
- * persona lists in force for the device — its own stored config, or
- * the PERSONA_CONFIG env fallback — plus today's afternoon focus.
- * The read token and other devices' tokens are rejected, so the app
- * can only ever see and change its own lists.
- * @param {!Request} request
- * @param {!Object} env
- * @param {!URL} url
- * @return {!Promise<!Response>}
- */
-async function handleGetPersona(request, env, url) {
-  const device = url.searchParams.get('device');
-  if (!device) return errorResponse(400, 'device is required');
-  if (!isDeviceAuthorized(request, env, device)) {
-    return errorResponse(401, 'unauthorized');
-  }
-  return personaResponse(env, device, await effectivePersona(env, device));
-}
-
-/**
- * PUT /persona?device=... (that device's write token only): replaces
- * the device's persona lists, effective from the next block
- * computation — the phone quick-change, no redeploy or env edit.
- * Body is the config object ({enabled, observed, increase, decrease,
- * genericLabel?, genericGapMs?}) or {persona: {...}}; omitted fields
- * keep their current effective values. The table is created if
- * absent so a deployment that has not applied the migration yet
- * still accepts the first save.
- * @param {!Request} request
- * @param {!Object} env
- * @param {!URL} url
- * @return {!Promise<!Response>}
- */
-async function handlePutPersona(request, env, url) {
-  const device = url.searchParams.get('device');
-  if (!device) return errorResponse(400, 'device is required');
-  if (!isDeviceAuthorized(request, env, device)) {
-    return errorResponse(401, 'unauthorized');
-  }
-  const body = await readJsonObject(request);
-  if (!body) return errorResponse(400, 'body must be a JSON object');
-  const candidate = (body.persona && typeof body.persona === 'object') ?
-      body.persona : body;
-  const current = await effectivePersona(env, device);
-  const {persona, error} = sanitizePersonaConfig(
-      candidate, current.persona || defaultPersona());
-  if (error) return errorResponse(400, error);
-  persona.enabled = false;
-  const nowMs = Date.now();
-  const configJson = JSON.stringify(persona);
-  if (current.source === 'device' &&
-      JSON.stringify(current.persona) === configJson) {
-    return personaResponse(env, device, current);
-  }
-  const insertPersona = () => env.DB.prepare(
-      `INSERT INTO persona_configs (device, config, updated_at_ms)
-       VALUES (?, ?, ?)
-       ON CONFLICT(device) DO UPDATE SET
-         config = excluded.config,
-         updated_at_ms = excluded.updated_at_ms`)
-      .bind(device, configJson, nowMs).run();
-  try {
-    await insertPersona();
-  } catch {
-    // Table absent (migration not applied): create once, retry.
-    await env.DB.prepare(
-        `CREATE TABLE IF NOT EXISTS persona_configs (
-           device TEXT PRIMARY KEY,
-           config TEXT NOT NULL,
-           updated_at_ms INTEGER NOT NULL
-         )`).run();
-    await insertPersona();
-  }
-  return personaResponse(env, device,
-      {persona, source: 'device', updated_at_ms: nowMs});
-}
 
 /**
  * GET /blocks?device&date (read token): stored blocks when the cron
@@ -1346,20 +1063,23 @@ async function handleRun(request, env, url) {
       const key = cal.calendar_id || '(none)';
       const agg = calendars[key] = calendars[key] || {
         calendar_id: cal.calendar_id || null,
-        inserted: 0, kept: 0, deleted: 0,
-        remaining_inserts: 0, remaining_deletes: 0, devices: {},
+        inserted: 0, updated: 0, kept: 0, deleted: 0,
+        remaining_inserts: 0, remaining_updates: 0, remaining_deletes: 0,
+        devices: {},
       };
       agg.inserted += cal.inserted || 0;
+      agg.updated += cal.updated || 0;
       agg.kept += cal.kept || 0;
       agg.deleted += cal.deleted || 0;
       agg.remaining_inserts += cal.remaining_inserts || 0;
+      agg.remaining_updates += cal.remaining_updates || 0;
       agg.remaining_deletes += cal.remaining_deletes || 0;
       agg.devices[device] = {
         block_count: d.block_count,
         inserted: cal.inserted || 0,
+        updated: cal.updated || 0,
         kept: cal.kept || 0,
         deleted: cal.deleted || 0,
-        ...(cal.views ? {views: cal.views} : {}),
         ...(cal.error ? {error: cal.error} : {}),
         ...(cal.reason ? {reason: cal.reason} : {}),
       };
@@ -1395,6 +1115,8 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
     const prev = existingByKey.get(key);
     const unchanged = prev && prev.block === blockJson;
     if (unchanged) continue; // zero writes on converged re-runs
+    // The row below resets the write state; callers must see that.
+    existingByKey.set(key, {calendar_event_id: null, written: 0});
     statements.push(env.DB.prepare(
         `INSERT INTO blocks
            (device, date, block_key, block, calendar_event_id, written,
@@ -1405,9 +1127,7 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
            calendar_event_id = excluded.calendar_event_id,
            written = excluded.written,
            updated_at_ms = excluded.updated_at_ms`)
-        .bind(device, date, key, blockJson,
-            unchanged ? prev.calendar_event_id : null,
-            unchanged ? prev.written : 0, nowMs));
+        .bind(device, date, key, blockJson, null, 0, nowMs));
   }
   for (const row of existing) {
     if (!desiredKeys.has(row.block_key)) {
@@ -1433,16 +1153,14 @@ async function storeBlocks(env, device, date, blocks, nowMs) {
  * @param {string} device
  * @param {string} date
  * @param {!Object} sync Result of syncBlocksToCalendar.
+ * @param {!Map<string, !Object>} byKey Write state per block key, from
+ *     storeBlocks.
  * @return {!Promise<void>}
  */
-async function recordCalendarSync(env, device, date, sync,
-    existingByKey = null) {
-  const byKey = existingByKey || new Map((await env.DB.prepare(
-      'SELECT block_key, calendar_event_id, written FROM blocks ' +
-      'WHERE device = ? AND date = ?').bind(device, date).all())
-      .results.map((r) => [r.block_key, r]));
+async function recordCalendarSync(env, device, date, sync, byKey) {
   const statements = [];
-  for (const {block_key, event_id} of [...sync.inserted, ...sync.kept]) {
+  for (const {block_key, event_id} of [
+    ...sync.inserted, ...sync.updated, ...sync.kept]) {
     const prev = byKey.get(block_key);
     if (prev && prev.calendar_event_id === event_id && prev.written) {
       continue;
@@ -1456,6 +1174,73 @@ async function recordCalendarSync(env, device, date, sync,
 }
 
 /**
+ * Parses a daily_reports row.
+ * @param {?Object} row
+ * @return {?Object}
+ */
+function parseReport(row) {
+  if (!row) return null;
+  try {
+    return JSON.parse(row.report);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a device's calendar result left work for a later run.
+ * @param {?Object} calendar devices[x].calendar of a report.
+ * @return {boolean}
+ */
+function hasPendingCalendarWork(calendar) {
+  return Boolean(calendar && (calendar.error ||
+      calendar.remaining_inserts || calendar.remaining_updates ||
+      calendar.remaining_deletes));
+}
+
+/**
+ * Finds a finished day that needs another run: a laptop that was
+ * closed at midnight sends yesterday's records the next morning, after
+ * the midnight window already wrote that day. Days with late records
+ * come first, then days whose calendar writes were left unfinished;
+ * most recent first within each.
+ * @param {!Object} env
+ * @param {number} nowMs
+ * @return {!Promise<?string>} "YYYY-MM-DD", or null when all settled.
+ */
+export async function findCatchUpDate(env, nowMs) {
+  const {startMs: todayStartMs} = jstDayWindow(jstDateString(nowMs));
+  const fromMs = todayStartMs - CATCH_UP_DAYS * 24 * 3600_000;
+  const {results: reports} = await env.DB.prepare(
+      'SELECT date, report, created_at_ms FROM daily_reports ' +
+      'WHERE date >= ? AND date < ?')
+      .bind(jstDateString(fromMs), jstDateString(nowMs)).all();
+  const reportedAt = new Map(reports.map((r) => [r.date, r.created_at_ms]));
+  const late = new Set();
+  for (const {device} of await knownDevices(env)) {
+    const {results} = await env.DB.prepare(
+        `SELECT date((start_ms + ?) / 1000, 'unixepoch') AS date,
+                MAX(received_at_ms) AS received_at_ms
+         FROM records INDEXED BY idx_records_device_end
+         WHERE device = ? AND end_ms > ? AND start_ms >= ?
+           AND start_ms < ?
+         GROUP BY 1`)
+        .bind(JST_OFFSET_MS, device, fromMs, fromMs, todayStartMs).all();
+    for (const row of results) {
+      if (row.received_at_ms > (reportedAt.get(row.date) ?? 0)) {
+        late.add(row.date);
+      }
+    }
+  }
+  if (late.size > 0) return [...late].sort().pop();
+  const pending = reports.filter((row) =>
+    Object.values(parseReport(row)?.devices || {})
+        .some((d) => hasPendingCalendarWork(d.calendar)))
+      .map((row) => row.date);
+  return pending.sort().pop() ?? null;
+}
+
+/**
  * Calendar reflection job: compute one JST day's blocks per device,
  * store them, write calendars when configured within the shared
  * insert budget, and store the coverage + silent-device report.
@@ -1463,8 +1248,8 @@ async function recordCalendarSync(env, device, date, sync,
  * 00:00-00:45 (yesterday) and 12:00-12:45 (today) JST windows.
  * @param {!Object} env
  * @param {number} nowMs
- * @param {!Object=} options {fetchFn, date} — date overrides the
- *     target day (tests / manual backfill).
+ * @param {!Object=} options {fetchFn, date, catchUp} — date overrides
+ *     the target day (tests / manual backfill / catch-up).
  * @return {!Promise<!Object>} The stored report.
  */
 export async function runNightly(env, nowMs, options = {}) {
@@ -1480,7 +1265,15 @@ export async function runNightly(env, nowMs, options = {}) {
       calendarError = e.message;
     }
   }
+  const prevReport = await env.DB.prepare(
+      'SELECT report FROM daily_reports WHERE date = ?')
+      .bind(date).first();
+  const prev = parseReport(prevReport);
   let insertBudget = MAX_INSERTS_PER_RUN;
+  // Shared by all devices: token exchange + one list per device come
+  // out of the same per-invocation limit as the writes.
+  const budget = {remaining: Math.max(0, Math.min(MAX_MUTATIONS_PER_RUN,
+      SUBREQUEST_LIMIT - 2 - devices.length))};
   const reportDevices = {};
   const computedByDevice = {};
   for (const row of devices) {
@@ -1495,67 +1288,46 @@ export async function runNightly(env, nowMs, options = {}) {
     let calendar = {enabled: false, reason: config.reason};
     if (config.enabled && accessToken) {
       try {
-        // 4-calendar paradigm: phone devices write スマホ利用
-        // (long bars) + 適切な利用 + 不適切な利用 views; PC and
-        // persona-off devices write their single calendar as
-        // before. Views without a configured calendar id are
-        // skipped (reported), never written to a wrong calendar.
-        // Reverted 2026-12-19: single smartphone timeline + PC.
-        // Appropriate/inappropriate views sync empty once, which
-        // deletes only system-marked events there (calendars kept).
-        // Persona views were emptied and hidden 2026-12-21; syncing
-        // them empty every run only bought two calendar lists.
-        const views = [[null, blocks]];
-        calendar = {enabled: true, reason: null, views: {},
-          inserted: 0, kept: 0, deleted: 0,
-          remaining_inserts: 0, remaining_deletes: 0};
-        for (const [view, viewBlocks] of views) {
-          // Converged split run: blocks unchanged and every block
-          // already written, so listing the calendar can only
-          // re-confirm kept events. Skip the list; any block change
-          // (or unwritten block) takes the full sync path again.
-          const sync = (stored.unchangedAll &&
-              (stored.allWritten ||
-               (blocks.length === 0 &&
-                computedByDevice[row.device].records.length === 0))) ? {
-            enabled: true, reason: null,
-            calendar_id: resolveCalendarId(env, row.device, view), inserted: [],
-            kept: blocks.map((block) => ({
-              block_key: blockKey(row.device, date, block),
-              event_id: stored.existingByKey.get(
-                  blockKey(row.device, date, block)).calendar_event_id,
-            })),
-            deleted: [], remaining_inserts: 0, remaining_deletes: 0,
-          } : await syncBlocksToCalendar(
-              env, row.device, date, viewBlocks, {
-                fetchFn: options.fetchFn,
-                accessToken,
-                maxInserts: insertBudget,
-                view,
-                singleLine: deviceTypeFor(row.device) === 'phone',
-              });
-          insertBudget -= sync.inserted.length;
-          if (!view) {
-            await recordCalendarSync(env, row.device, date, sync,
-                stored.existingByKey);
-            calendar.calendar_id = sync.calendar_id;
-          }
-          if (!view) calendar.views.main = {
-            calendar_id: sync.calendar_id,
-            block_count: viewBlocks.length,
-            inserted: sync.inserted.length,
-            kept: sync.kept.length,
-            deleted: sync.deleted.length,
-            remaining_inserts: sync.remaining_inserts,
-            remaining_deletes: sync.remaining_deletes,
-            ...(sync.reason ? {reason: sync.reason} : {}),
-          };
-          calendar.inserted += sync.inserted.length;
-          calendar.kept += sync.kept.length;
-          calendar.deleted += sync.deleted.length;
-          calendar.remaining_inserts += sync.remaining_inserts;
-          calendar.remaining_deletes += sync.remaining_deletes;
+        // Converged split run: blocks unchanged and every block already
+        // written, so listing the calendar can only re-confirm kept
+        // events. A previous run that failed or left work behind is
+        // not converged even when every block is written: stale
+        // events may still need deleting.
+        const before = prev?.devices?.[row.device]?.calendar;
+        const converged = !hasPendingCalendarWork(before) &&
+            stored.unchangedAll && (stored.allWritten ||
+              (blocks.length === 0 &&
+               computedByDevice[row.device].records.length === 0));
+        const sync = converged ? {
+          calendar_id: resolveCalendarId(env, row.device), reason: null,
+          inserted: [], updated: [], deleted: [], orphan_memos: [],
+          kept: blocks,
+          remaining_inserts: 0, remaining_updates: 0, remaining_deletes: 0,
+        } : await syncBlocksToCalendar(env, row.device, date, blocks, {
+          fetchFn: options.fetchFn,
+          accessToken,
+          maxInserts: insertBudget,
+          budget,
+          singleLine: deviceTypeFor(row.device) === 'phone',
+        });
+        insertBudget -= sync.inserted.length;
+        if (!converged) {
+          await recordCalendarSync(env, row.device, date, sync,
+              stored.existingByKey);
         }
+        calendar = {
+          enabled: true,
+          reason: sync.reason,
+          calendar_id: sync.calendar_id,
+          inserted: sync.inserted.length,
+          updated: sync.updated.length,
+          kept: sync.kept.length,
+          deleted: sync.deleted.length,
+          orphan_memos: sync.orphan_memos.length,
+          remaining_inserts: sync.remaining_inserts,
+          remaining_updates: sync.remaining_updates,
+          remaining_deletes: sync.remaining_deletes,
+        };
       } catch (e) {
         calendar = {enabled: true, error: e.message};
       }
@@ -1602,20 +1374,11 @@ export async function runNightly(env, nowMs, options = {}) {
   };
   // Skip the report write when only the timestamp would change
   // (cron split runs + manual re-runs converge to the same report).
-  const prevReport = await env.DB.prepare(
-      'SELECT report FROM daily_reports WHERE date = ?')
-      .bind(date).first();
-  let reportUnchanged = false;
-  if (prevReport) {
-    try {
-      const prev = JSON.parse(prevReport.report);
-      delete prev.generated_at_ms;
-      const next = {...report};
-      delete next.generated_at_ms;
-      reportUnchanged = JSON.stringify(prev) === JSON.stringify(next);
-    } catch { reportUnchanged = false; }
-  }
-  if (!reportUnchanged) {
+  // A catch-up run always writes it: created_at_ms is what tells the
+  // next catch-up that this day's late records are dealt with.
+  const comparable = (r) => JSON.stringify({...r, generated_at_ms: 0});
+  if (options.catchUp || !prev ||
+      comparable(prev) !== comparable(report)) {
     await env.DB.prepare(
         `INSERT INTO daily_reports (date, report, created_at_ms)
          VALUES (?, ?, ?)
@@ -1679,29 +1442,32 @@ export default {
    * reflects the current morning. The time check here is a second
    * guard so a misconfigured trigger cannot run it at other times.
    * Split runs converge: blocks are recomputed deterministically and
-   * the calendar sync inserts at most 40 per run, so late ingest and
+   * the calendar sync works within a shared budget, so late ingest and
    * blocks beyond one run's budget are caught by the next split run
    * and the noon blocks are rewritten in place at midnight.
    * @param {!Object} event Scheduled event (scheduledTime epoch ms).
    * @param {!Object} env
-   * @param {!Object} ctx Execution context.
    * @return {!Promise<?Object>} Report, or null when outside window.
    */
-  async scheduled(event, env, ctx) {
+  async scheduled(event, env) {
     const nowMs = event && event.scheduledTime ?
         event.scheduledTime : Date.now();
     const jst = new Date(nowMs + JST_OFFSET_MS);
     const jstMinutes = jst.getUTCHours() * 60 + jst.getUTCMinutes();
     let date;
+    let catchUp = false;
     if (jstMinutes <= 45) {
       date = jstDateString(nowMs - 24 * 3600_000);
     } else if (jstMinutes >= 12 * 60 && jstMinutes <= 12 * 60 + 45) {
-      date = jstDateString(nowMs);
+      // The first two noon runs reflect this morning; the last two go
+      // to a past day with late records, when there is one.
+      const lateDate = jstMinutes >= 12 * 60 + 30 ?
+          await findCatchUpDate(env, nowMs) : null;
+      catchUp = lateDate !== null;
+      date = lateDate ?? jstDateString(nowMs);
     } else {
       return null;
     }
-    const report = await runNightly(env, nowMs, {date});
-    if (ctx && ctx.waitUntil) ctx.waitUntil(Promise.resolve(report));
-    return report;
+    return runNightly(env, nowMs, {date, catchUp});
   },
 };

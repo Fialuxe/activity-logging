@@ -1,0 +1,66 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [worker, browser-extension]
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test
+
+  windows-agent:
+    # The Win32 calls only compile and run on Windows.
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: agent-windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-windows/go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build ./...
+
+  mac-agent:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: agent-mac
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [claude-hooks, scripts, prototype]
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest

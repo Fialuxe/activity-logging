@@ -23,8 +23,7 @@ test/               node --test suites (D1 stub = node:sqlite + real schema)
 | `GET /blocks?device&date` | read token | blocks for a JST date (stored, or computed on demand) + coverage |
 | `GET /report/latest` | read token | latest nightly coverage + silent-device report |
 | `GET /status?device=...` | that device's write token | app-facing status: own last ingest/heartbeat, recent coverage days, silent device names, calendar writer state (DESIGN.md §17) |
-| `GET /persona?device=...` | that device's write token | persona lists in force (stored device config, else `PERSONA_CONFIG` env fallback) + today's afternoon focus (increase + observed apps, active ms from 12:00 JST to now, computed from today's blocks) |
-| `PUT /persona?device=...` | that device's write token | replace that device's persona lists (`{enabled, observed, increase, decrease, genericLabel?, genericGapMs?}`); stored in D1 `persona_configs`, wins over env from the next block computation. Names are trimmed/de-duplicated; an app in two lists is a 400 |
+| `POST /run?date=` | read token | recompute one JST date now and sync its calendar events |
 
 Record shape is DESIGN.md section 3 (`start`/`end` ISO strings or
 `start_ms`/`end_ms`; `idempotency_key` recommended — a deterministic
@@ -35,21 +34,31 @@ block an agent's retry queue.
 
 Privacy defaults (section 9): full URLs are stripped to their domain
 unless the record sets `meta.allow_full_url: true`; records matching
-`EXCLUDE_PATTERNS` (title/domain substring) are dropped and counted.
-Calendar event descriptions carry app name, active time and detour
-notes only — never window/tab title text (section 14-5).
-Claude Code titles show only the working directory after `~/`
-(prompt heads stay in the description). Long blanks before a
+`EXCLUDE_PATTERNS` (title/domain substring) keep only their time span
+(shown as 記録除外) and are counted; if that secret is not valid JSON,
+`/ingest` answers 503 and stores nothing, and agents retry later.
+Calendar events do carry readable detail: app or site, project, the
+first substantive prompt line, media titles, and text derived from tab
+titles. Keep the calendars unshared. Long blanks before a
 block are labelled in its description by reason （画面OFF /
-ホーム画面 / 短い利用のみ / 記録なし）.  App/title names containing an adult-game
+ホーム画面 / 短い利用のみ / 記録なし）. App/title names containing an adult-game
 keyword (default list in `calendar.js`, e.g. パパ活） display as
 ゲーム in the title and description timeline; override the list
 with env `GAME_TITLE_KEYWORDS` (JSON array or comma-separated).
 
-Cron: every 15 minutes 00:15–01:00 JST. Computes yesterday's blocks per
-device, stores them, writes calendars when configured (max 40 inserts
-per run — free-tier subrequest limit; later runs in the hour finish
-the rest idempotently), and stores the daily report. With no Google
+Cron, JST:
+
+| Runs | Target day |
+|---|---|
+| 00:00, 00:15, 00:30, 00:45 | yesterday, final |
+| 12:00, 12:15 | today so far |
+| 12:30, 12:45 | a day in the last 7 whose records arrived late or whose calendar writes are unfinished; otherwise today |
+
+Each run computes the day's blocks per device, stores them, writes
+calendars when configured, and stores the daily report. All devices
+share at most 44 calendar writes per run (free tier: 50 subrequests);
+later runs finish the rest. Raw phone events are pruned after 180 days
+(`RAW_EVENT_RETENTION_DAYS`). With no Google
 configuration it only computes and stores; it never fakes writes.
 
 ## Deploy
@@ -144,8 +153,14 @@ section 6 warns about:
 
 Events are written idempotently: each carries private extended
 properties `activityLogMarker=activity-log:{device}:{date}` and a
-per-block key, so re-runs keep unchanged events, delete stale ones,
-and insert only what is missing.
+per-block key, so re-runs keep unchanged events, update changed ones
+in place, delete stale ones, and insert only what is missing.
+
+Text typed under `memo:` in an event is yours. When a recalculation
+moves or merges its block, the memo moves with it; when nothing covers
+that time any more, the event is left alone instead of deleted.
+
+A block that runs past midnight is split at 00:00, one part per day.
 
 ## Tests
 
@@ -165,9 +180,8 @@ they mirror the D1 columns and the JSON ingest/read API.
 
 ## Known limits / not yet done
 
-- Raw-record retention/pruning (DESIGN.md section 6: roll up after
-  30–90 days) is not implemented; D1 free tier is 500MB, so this is
-  a later cron addition, not a launch blocker.
+- A video left playing with the screen on counts as use for as long as
+  it plays, including overnight.
 - Coverage denominator excludes only *known* sleep/AFK/screen-off;
   until agents report those markers, night hours count as unknown
   gap and coverage reads low. That is the section 14-1 definition:

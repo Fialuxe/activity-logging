@@ -1,6 +1,6 @@
 # Privacy Policy — Activity Logging Base
 
-Last updated: 2026-12-18
+Last updated: 2026-12-28
 
 [日本語](PRIVACY.ja.md)
 
@@ -45,9 +45,11 @@ Records are stored only in:
 
 - your own Cloudflare account (Workers + D1), which you deploy and
   control; and
-- your own Google Calendar, as activity blocks (application name,
-  active time, and detour notes; window/tab title text stays in your
-  database).
+- your own Google Calendar, as activity blocks. An event can contain
+  application and site names, project names, the first line of a
+  Claude Code prompt, media titles, text derived from a window or tab
+  title, and audio labels or transcripts if you send them. Anyone you
+  share that calendar with can read these, so keep it unshared.
 
 No data is sent to the project author or to any third-party server.
 The Google Calendar integration uses OAuth with the
@@ -66,7 +68,7 @@ Each device uses a write-only token; a leaked device token can inject
 fake data for that device but cannot read history. A separate read
 token controls reading records back. You control retention: raw
 records live in your D1 database and can be deleted by you at any
-time, and calendar blocks can be deleted from your Google Calendar.
+time (raw phone events are pruned automatically after 180 days), and calendar blocks can be deleted from your Google Calendar.
 
 ## Changes
 

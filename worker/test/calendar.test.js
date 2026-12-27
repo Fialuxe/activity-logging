@@ -90,6 +90,12 @@ function makeGoogleMock(existingEvents = []) {
       events.set(id, {id, ...body});
       return Response.json({id});
     }
+    if (method === 'PATCH') {
+      const id = decodeURIComponent(String(url).split('/').pop());
+      if (!events.has(id)) return new Response(null, {status: 404});
+      events.set(id, {...events.get(id), ...JSON.parse(init.body)});
+      return Response.json({id});
+    }
     if (method === 'DELETE') {
       const id = decodeURIComponent(String(url).split('/').pop());
       events.delete(id);
@@ -181,12 +187,13 @@ test('re-sync keeps unchanged events and deletes stale ones', async () => {
   assert.equal(again.kept.length, 2);
   assert.equal(again.inserted.length, 0);
   assert.equal(again.deleted.length, 0);
-  // Third run, Slack gone and Unity changed: delete both, insert one.
+  // Third run, Slack gone and Unity longer: one update, one delete.
   const changed = [block(0, 45, 'Unity')];
   const third = await syncBlocksToCalendar(
       ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
-  assert.equal(third.deleted.length, 2);
-  assert.equal(third.inserted.length, 1);
+  assert.equal(third.updated.length, 1);
+  assert.equal(third.deleted.length, 1);
+  assert.equal(third.inserted.length, 0);
   assert.equal(mock.events.size, 1);
 });
 
@@ -232,7 +239,7 @@ test('diff sync: unchanged day performs zero calendar writes',
       const mutationsBefore = mock.calls.filter(
           (c) => c.method === 'POST' &&
               !c.url.includes('oauth2.googleapis.com') ||
-              c.method === 'DELETE').length;
+              ['DELETE', 'PATCH'].includes(c.method)).length;
       // Recompute the identical day (nightly cron re-run): the diff
       // must find everything kept and write nothing at all — no
       // delete-all/reinsert power algorithm.
@@ -241,19 +248,20 @@ test('diff sync: unchanged day performs zero calendar writes',
       const mutationsAfter = mock.calls.filter(
           (c) => c.method === 'POST' &&
               !c.url.includes('oauth2.googleapis.com') ||
-              c.method === 'DELETE').length;
+              ['DELETE', 'PATCH'].includes(c.method)).length;
       assert.equal(again.kept.length, 3);
       assert.equal(again.inserted.length, 0);
       assert.equal(again.deleted.length, 0);
       assert.equal(mutationsAfter, mutationsBefore);
-      // One changed block: exactly one delete + one insert.
+      // One changed block: exactly one write, updated in place.
       const changed = [block(0, 30, 'Unity'), block(30, 15, 'Slack'),
         block(60, 20, 'Chrome')];
       const third = await syncBlocksToCalendar(
           ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
       assert.equal(third.kept.length, 2);
-      assert.equal(third.inserted.length, 1);
-      assert.equal(third.deleted.length, 1);
+      assert.equal(third.updated.length, 1);
+      assert.equal(third.inserted.length, 0);
+      assert.equal(third.deleted.length, 0);
     });
 
 test('eventBodyForBlock: video title in description, not summary', () => {
@@ -537,7 +545,7 @@ test('user memo survives rewrite and repeated sync', async () => {
   const changed = [block(0, 25, 'Slack', {active_ms: 25 * MIN})];
   const third = await syncBlocksToCalendar(
       ENABLED_ENV, 'win-home', DATE, changed, {fetchFn: mock.fetchFn});
-  assert.equal(third.inserted.length, 1);
+  assert.equal(third.updated.length, 1);
   [event] = [...mock.events.values()];
   assert.match(event.description, /（25分）Slack/);
   assert.match(event.description, /--\nmemo:\n会議メモ: 次回までに資料$/);
@@ -712,4 +720,95 @@ test('formatConfidence and presence block keys', () => {
   });
   assert.notEqual(blockKey('android', DATE, absence('ev-a')),
       blockKey('android', DATE, absence('ev-b')));
+});
+
+/** Writes one block, then types a memo into its event. */
+async function dayWithMemo(blocks, memoOn, memo) {
+  const mock = makeGoogleMock();
+  await syncBlocksToCalendar(
+      ENABLED_ENV, 'win-home', DATE, blocks, {fetchFn: mock.fetchFn});
+  const event = [...mock.events.values()].find(
+      (e) => e.summary.includes(memoOn));
+  event.description += memo;
+  return {mock, event};
+}
+
+test('memo survives when recomputation moves its block to another ' +
+    'start or app name', async () => {
+  const {mock, event} = await dayWithMemo(
+      [block(0, 30, 'Slack')], 'Slack', '決定: 金曜に出す');
+  const result = await syncBlocksToCalendar(ENABLED_ENV, 'win-home', DATE,
+      [block(5, 40, 'Slack, Gmail')], {fetchFn: mock.fetchFn});
+  assert.equal(result.updated.length, 1);
+  assert.equal(result.inserted.length, 0);
+  assert.equal(result.deleted.length, 0);
+  assert.equal(mock.events.size, 1);
+  const moved = mock.events.get(event.id);
+  assert.match(moved.summary, /Slack, Gmail/);
+  assert.match(moved.description, /memo:\n決定: 金曜に出す$/);
+});
+
+test('memo of an absorbed block is appended to the block that took its ' +
+    'time, before the old event is deleted', async () => {
+  const {mock, event} = await dayWithMemo(
+      [block(0, 30, 'Unity'), block(30, 10, 'Slack')], 'Slack', '返信済み');
+  [...mock.events.values()][0].description += '設計を詰めた';
+  const merged = [block(0, 45, 'Unity')];
+  // One mutation of budget: the memo moves, the delete must wait.
+  const first = await syncBlocksToCalendar(ENABLED_ENV, 'win-home', DATE,
+      merged, {fetchFn: mock.fetchFn, budget: {remaining: 1}});
+  assert.equal(first.updated.length, 1);
+  assert.equal(first.remaining_deletes, 1);
+  assert.ok(mock.events.has(event.id));
+  const second = await syncBlocksToCalendar(ENABLED_ENV, 'win-home', DATE,
+      merged, {fetchFn: mock.fetchFn});
+  assert.deepEqual(second.deleted, [event.id]);
+  const [only] = [...mock.events.values()];
+  assert.match(only.description, /memo:\n設計を詰めた\n返信済み$/);
+});
+
+test('an event with a memo is never deleted when nothing covers its ' +
+    'time; one without a memo is', async () => {
+  const {mock, event} = await dayWithMemo(
+      [block(0, 30, 'Slack'), block(60, 30, 'Unity')], 'Slack', '残す');
+  const result = await syncBlocksToCalendar(ENABLED_ENV, 'win-home', DATE,
+      [], {fetchFn: mock.fetchFn});
+  assert.equal(result.deleted.length, 1);
+  assert.deepEqual(result.orphan_memos, [event.id]);
+  assert.deepEqual([...mock.events.keys()], [event.id]);
+});
+
+test('the event sits at the times its title states', () => {
+  const start = T0 + 41_000;
+  const seconds = {...block(0, 26, 'Claude Code'), start_ms: start,
+    end_ms: start + 26 * MIN};
+  const hhmm = (iso) => new Date(Date.parse(iso) + 9 * 3600_000)
+      .toISOString().slice(11, 16);
+  for (const shown of [seconds, displayTimes([seconds])[0]]) {
+    const body = eventBodyForBlock('mac-home', DATE, shown);
+    assert.ok(body.summary.startsWith(`${hhmm(body.start.dateTime)}–` +
+        `${hhmm(body.end.dateTime)}（26分）`), body.summary);
+  }
+});
+
+test('one playback is one line; a range inside a minute is one time',
+    () => {
+      const play = (startMin, endMin, title) => ({app: 'Edge', title,
+        start_ms: T0 + startMin * MIN, end_ms: T0 + endMin * MIN});
+      const {description} = eventBodyForBlock('android', DATE, {
+        ...block(0, 40, 'Edge'), media_titles: ['A', 'B'], media_plays: [
+          play(1, 3, 'A'), play(4, 4.5, 'A'), play(10, 10.4, 'B'),
+          play(30, 32, 'A')],
+      });
+      const lines = description.split('\n').filter((l) => /「[AB]」/.test(l))
+          .map((l) => l.replace(/\d\d:/g, ''));
+      assert.deepEqual(lines,
+          ['01–04 Edge「A」', '10 Edge「B」', '30–32 Edge「A」']);
+    });
+
+test('a bare label is not a purpose', () => {
+  const {summary} = eventBodyForBlock('mac-home', DATE, {
+    ...block(0, 6, 'Claude Code'), project: 'Airo',
+    titles: ['document:', '配色を直して']});
+  assert.match(summary, /Airo — 配色を直して$/);
 });
