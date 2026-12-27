@@ -139,6 +139,6 @@ class ScreenshotTest {
 
     private fun calendars() = listOf("自分の予定" to true, "睡眠" to true, "研究室の共有カレンダー" to false)
         .mapIndexed { index, (name, used) ->
-            CalendarChoice(DeviceCalendar(index.toLong(), name, "me@example.com", name, used, records = index == 1, filled = index < 2), used)
+            CalendarChoice(DeviceCalendar(index.toLong(), name, "me@example.com", name, used), used, records = index == 1, readable = index < 2)
         }
 }

@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import worker, {deviceTypeFor, findCatchUpDate, runNightly}
+import worker, {deviceTypeFor, findCatchUpDate, handleCalendar, runNightly}
   from '../index.js';
 import {makeD1Stub} from './d1-stub.js';
 
@@ -970,4 +970,56 @@ test('renaming a place or correcting a note replaces the stored title', async ()
     assert.equal((await env.DB.prepare('SELECT title FROM records WHERE ' +
         'source = ?').bind(source).first()).title, '大学');
   }
+});
+
+test('the diary reads calendars through the phone token only, and one ' +
+    'refused calendar does not hide the others', async () => {
+  const env = makeEnv(CALENDAR_ENV);
+  const from = Date.parse('2026-12-18T00:00:00+09:00');
+  const asked = [];
+  const google = async (url) => {
+    if (url.includes('oauth2')) return Response.json({access_token: 't'});
+    asked.push(new URL(url));
+    if (url.includes('other%40example.com')) {
+      return new Response(null, {status: 404});
+    }
+    return Response.json({items: [
+      {summary: 'Nap', description: 'Asleep: 1h 16m',
+        start: {dateTime: '2026-12-18T05:13:00+09:00'},
+        end: {dateTime: '2026-12-18T06:34:00+09:00'}},
+      {summary: '大掃除', start: {date: '2026-12-18'},
+        end: {date: '2026-12-19'}},
+      {summary: '断った会', start: {dateTime: '2026-12-18T10:00:00+09:00'},
+        end: {dateTime: '2026-12-18T11:00:00+09:00'},
+        attendees: [{self: true, responseStatus: 'declined'}]},
+    ]});
+  };
+  const call = async (token, extra = {}) => {
+    const response = await handleCalendar(new Request('https://w.test/calendar', {
+      method: 'POST', headers: {authorization: 'Bearer ' + token},
+      body: JSON.stringify({device: 'android', from, to: from + 24 * 60 * MIN,
+        ids: ['me@example.com', 'other@example.com', 'me@example.com'],
+        ...extra}),
+    }), env, google);
+    return {status: response.status, json: await response.json()};
+  };
+  assert.equal((await call(READ_TOKEN)).status, 401);
+  assert.equal((await call(WIN_TOKEN)).status, 401);
+  assert.equal((await call(WIN_TOKEN, {device: 'win-home'})).status, 403);
+  assert.equal((await call(ANDROID_TOKEN, {to: from})).status, 400);
+  assert.equal((await call(ANDROID_TOKEN, {ids: 'me'})).status, 400);
+  assert.equal(asked.length, 0);
+  const {status, json} = await call(ANDROID_TOKEN);
+  assert.equal(status, 200);
+  assert.equal(asked.length, 2);
+  assert.deepEqual(json.calendars, [
+    {id: 'me@example.com', events: [
+      {title: 'Nap', description: 'Asleep: 1h 16m', all_day: false,
+        start_ms: Date.parse('2026-12-18T05:13:00+09:00'),
+        end_ms: Date.parse('2026-12-18T06:34:00+09:00')},
+      {title: '大掃除', description: '', all_day: true,
+        start_ms: Date.UTC(2026, 11, 18), end_ms: Date.UTC(2026, 11, 19)},
+    ]},
+    {id: 'other@example.com', error: 404},
+  ]);
 });

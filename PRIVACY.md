@@ -55,13 +55,16 @@ Records are stored only in:
   share that calendar with can read these, so keep it unshared.
 
 The Android app also reads your calendar, sleep, photos, calls and steps
-to show a daily report. These are read on the phone and never uploaded.
+to show a daily report. Photos, calls and steps are read on the phone and
+never uploaded. Calendar and sleep events are read from Google Calendar
+through your own Worker, which does not store them; the phone sends it the
+calendars' ids.
 
 No data is sent to the project author or to any third-party server, with
 one exception: to name a new place, the Android app sends its coordinates
 once to Android's address lookup, run by Google.
 The Google Calendar integration uses OAuth with the
-`calendar.events.owned` scope to write to calendars you own; the
+`calendar.events.owned` scope to read and write calendars you own; the
 refresh token is stored as a secret in your own Cloudflare Worker.
 
 ## Sharing and sale
@@ -73,7 +76,8 @@ and Google) under their own policies.
 ## Access control and retention
 
 Each device uses a write-only token; a leaked device token can inject
-fake data for that device but cannot read history. A separate read
+fake data for that device but cannot read history. A phone's
+token can also read events of the calendars you own. A separate read
 token controls reading records back. You control retention: raw
 records live in your D1 database and can be deleted by you at any
 time (raw phone events are pruned automatically after 180 days), and calendar blocks can be deleted from your Google Calendar.

@@ -870,6 +870,47 @@ export async function getAccessToken(env, fetchFn = fetch) {
 }
 
 /**
+ * One calendar's events in a time range, as the diary needs them.
+ * All-day events span UTC midnights, as they do on Android.
+ * @param {string} calendarId
+ * @param {number} fromMs
+ * @param {number} toMs
+ * @param {string} accessToken
+ * @param {function(string, !Object=): !Promise<!Response>} fetchFn
+ * @return {!Promise<{events: (!Array<!Object>|undefined),
+ *     error: (number|undefined)}>} The HTTP status when Google refuses,
+ *     e.g. for a calendar the account does not own.
+ */
+export async function readCalendar(calendarId, fromMs, toMs, accessToken,
+    fetchFn) {
+  const params = new URLSearchParams({
+    timeMin: new Date(fromMs).toISOString(),
+    timeMax: new Date(toMs).toISOString(),
+    singleEvents: 'true',
+    maxResults: '250',
+    fields: 'items(summary,description,start,end,' +
+        'attendees(self,responseStatus))',
+  });
+  const response = await fetchFn(
+      `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+      `/events?${params.toString()}`,
+      {headers: {authorization: 'Bearer ' + accessToken}});
+  if (!response.ok) return {error: response.status};
+  const at = (edge) => Date.parse(edge.dateTime || edge.date);
+  const events = ((await response.json()).items || [])
+      .filter((e) => e.start && e.end && !(e.attendees || []).some(
+          (a) => a.self && a.responseStatus === 'declined'))
+      .map((e) => ({
+        title: e.summary || '',
+        start_ms: at(e.start),
+        end_ms: at(e.end),
+        all_day: !e.start.dateTime,
+        description: e.description || '',
+      }));
+  return {events};
+}
+
+/**
  * Lists existing marker events for one device-day (paginated, capped).
  * @param {string} calendarId
  * @param {string} device

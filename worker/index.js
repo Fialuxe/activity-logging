@@ -28,6 +28,10 @@
  *                         instead of writing events itself). Scoped to
  *                         the caller's device so no broad read token
  *                         ever ships in an app (section 9).
+ *   POST /calendar        a phone's write token; the owner's Google
+ *                         Calendar events for the diary, read now and
+ *                         never stored. Phones only: they hold the
+ *                         owner's calendars anyway.
  * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
  * split runs every 15 minutes through :45. The 00:00 window finalizes
  * yesterday; the 12:00 window reflects the current morning, and its
@@ -53,12 +57,12 @@
  *
  * Token separation (section 9): a device token can only write that
  * device's data and can never read history; the read token cannot
- * write.
+ * write. A phone's token can also read the owner's calendars.
  */
 
 import {isTrivialTitle, linkRelatedBlocks, makeBlocks} from './blocks.js';
 import {
-  calendarConfig, getAccessToken, resolveCalendarId,
+  calendarConfig, getAccessToken, readCalendar, resolveCalendarId,
   syncBlocksToCalendar, blockKey,
   MAX_INSERTS_PER_RUN, MAX_MUTATIONS_PER_RUN,
 } from './calendar.js';
@@ -66,6 +70,9 @@ import {
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_RECORDS_PER_INGEST = 2000;
 const MAX_RECORDS_PER_QUERY = 5000;
+/** Within the free tier's 50 subrequests. */
+const MAX_CALENDARS_PER_READ = 40;
+const MAX_CALENDAR_RANGE_MS = 48 * 3600_000;
 const SILENT_THRESHOLD_MS = 26 * 3600_000;
 const JST_OFFSET_MS = 9 * 3600_000;
 const TOUCH_COARSEN_MS = 5 * 60_000;
@@ -835,6 +842,51 @@ async function handleStatus(request, env, url) {
 }
 
 /**
+ * POST /calendar {device, ids, from, to}: events of the owner's Google
+ * calendars, for the diary. A calendar Google refuses is reported by
+ * itself, so the others still arrive.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {function(string, !Object=): !Promise<!Response>=} fetchFn
+ * @return {!Promise<!Response>}
+ */
+export async function handleCalendar(request, env, fetchFn = fetch) {
+  const body = await readJsonObject(request);
+  if (!body || typeof body.device !== 'string') {
+    return errorResponse(400, 'device is required');
+  }
+  if (!isDeviceAuthorized(request, env, body.device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  if (deviceTypeFor(body.device) !== 'phone') {
+    return errorResponse(403, 'phones only');
+  }
+  const {ids, from, to} = body;
+  if (!Array.isArray(ids) || ids.length > MAX_CALENDARS_PER_READ ||
+      !ids.every((id) => typeof id === 'string' && id.length > 0)) {
+    return errorResponse(400, 'ids must be a short list of calendar ids');
+  }
+  if (!Number.isInteger(from) || !Number.isInteger(to) || to <= from ||
+      from < 0 || to > 4102444800000 || to - from > MAX_CALENDAR_RANGE_MS) {
+    return errorResponse(400, 'from and to must be within two days');
+  }
+  const config = calendarConfig(env);
+  if (!config.enabled) return errorResponse(503, config.reason);
+  let accessToken;
+  try {
+    accessToken = await getAccessToken(env, fetchFn);
+  } catch (e) {
+    return errorResponse(502, e.message);
+  }
+  const unique = [...new Set(ids)];
+  const read = await Promise.all(unique.map((id) =>
+    readCalendar(id, from, to, accessToken, fetchFn)));
+  return jsonResponse({
+    calendars: unique.map((id, i) => ({id, ...read[i]})),
+  });
+}
+
+/**
  * Converts a records row to API shape (booleans, parsed meta, ISO).
  * @param {!Object} row
  * @return {!Object}
@@ -1444,6 +1496,9 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/status') {
         return await handleStatus(request, env, url);
+      }
+      if (request.method === 'POST' && url.pathname === '/calendar') {
+        return await handleCalendar(request, env);
       }
       if (request.method === 'GET' && url.pathname === '/report/latest') {
         return await handleLatestReport(request, env);

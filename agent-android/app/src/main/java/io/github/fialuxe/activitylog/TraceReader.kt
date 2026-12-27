@@ -36,8 +36,8 @@ import java.util.concurrent.TimeUnit
 /** [key] stays the same when the calendar is synced afresh; [shown] is the tick in the calendar app. */
 data class DeviceCalendar(
     val id: Long, val name: String, val account: String, val key: String, val shown: Boolean,
-    /** Holds sleep or PC records. People hide such calendars, yet the diary is made of them. */
-    val records: Boolean = false,
+    /** Its name at Google, or empty for a calendar from elsewhere. */
+    val googleId: String = "",
     /** Whether any of its events are on this phone. */
     val filled: Boolean = true,
 )
@@ -48,10 +48,22 @@ data class DeviceCalendar(
  */
 class TraceReader(private val context: Context) {
 
-    /** [chosen] tells whether a calendar belongs in the diary. */
-    fun calendar(startMs: Long, endMs: Long, chosen: (DeviceCalendar) -> Boolean): List<CalendarEntry> {
-        if (!context.allowed(READ_CALENDAR)) return emptyList()
-        val ids = calendars().filter(chosen).joinToString(",") { "${it.id}" }
+    /**
+     * [chosen] tells whether a calendar belongs in the diary. What Google
+     * itself says ([online], by calendar) wins over this phone's copy, which
+     * may be empty or late.
+     */
+    fun calendar(
+        startMs: Long, endMs: Long, online: Map<String, List<CalendarEntry>?> = emptyMap(),
+        chosen: (DeviceCalendar) -> Boolean,
+    ): List<CalendarEntry> {
+        val (fetched, copied) = calendars().filter(chosen).partition { online[it.googleId] != null }
+        return (fetched.flatMap { online[it.googleId].orEmpty() } + copies(copied, startMs, endMs))
+            .filter { !it.allDay || it.covers(startMs) }.distinct().sortedBy { it.startMs }
+    }
+
+    private fun copies(calendars: List<DeviceCalendar>, startMs: Long, endMs: Long): List<CalendarEntry> {
+        val ids = calendars.joinToString(",") { "${it.id}" }
         if (ids.isEmpty()) return emptyList()
         val uri = Instances.CONTENT_URI.buildUpon().appendPath("$startMs").appendPath("$endMs").build()
         return rows(
@@ -61,30 +73,27 @@ class TraceReader(private val context: Context) {
         ) {
             val allDay = it.getInt(3) == 1
             CalendarEntry(it.getString(0).orEmpty().ifBlank { "予定" }, it.getLong(1), it.getLong(2), allDay, it.getString(4).orEmpty())
-        }.filter { !it.allDay || it.covers(startMs) }
+        }
     }
 
     fun calendars(): List<DeviceCalendar> {
         if (!context.allowed(READ_CALENDAR)) return emptyList()
-        val since = System.currentTimeMillis() - RECORDS_MS
-        fun holding(what: String) = rows(
-            Events.CONTENT_URI, arrayOf(Events.CALENDAR_ID), what, order = Events._ID) { it.getLong(0) }.toSet()
-        val filled = holding("1")
-        val records = holding(
-            "${Events.DTSTART} > $since AND (${Events.DESCRIPTION} LIKE '%Asleep: %' OR " +
-                "${Events.DESCRIPTION} LIKE '%activity-log:%')")
+        val filled = rows(
+            Events.CONTENT_URI, arrayOf(Events.CALENDAR_ID), "1", order = Events._ID) { it.getLong(0) }.toSet()
         return rows(
             Calendars.CONTENT_URI,
             arrayOf(
                 Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.OWNER_ACCOUNT,
-                Calendars.VISIBLE),
+                Calendars.VISIBLE, Calendars.ACCOUNT_TYPE),
             "1", order = "${Calendars.ACCOUNT_NAME}, ${Calendars.CALENDAR_DISPLAY_NAME}",
         ) {
             val account = it.getString(2).orEmpty()
             DeviceCalendar(
                 it.getLong(0), it.getString(1).orEmpty().ifBlank { "名前のないカレンダー" }, account,
                 key = "$account/${it.getString(3).orEmpty().ifEmpty { it.getString(1).orEmpty() }}",
-                shown = it.getInt(4) == 1, records = it.getLong(0) in records, filled = it.getLong(0) in filled)
+                shown = it.getInt(4) == 1,
+                googleId = if (it.getString(5) == "com.google") it.getString(3).orEmpty() else "",
+                filled = it.getLong(0) in filled)
         }
     }
 
@@ -156,7 +165,6 @@ class TraceReader(private val context: Context) {
     }
 
     companion object {
-        private const val RECORDS_MS = 30 * 86_400_000L
         val PHOTOS = if (Build.VERSION.SDK_INT >= 33) READ_MEDIA_IMAGES else READ_EXTERNAL_STORAGE
     }
 }

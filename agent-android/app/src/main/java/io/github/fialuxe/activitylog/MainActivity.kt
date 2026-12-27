@@ -51,6 +51,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONException
 
 class MainActivity : ComponentActivity() {
     private val settings by lazy { Settings(this) }
@@ -222,11 +223,13 @@ class MainActivity : ComponentActivity() {
     private fun startOf(day: LocalDate) = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
     /** Blocking. Puts the day together from what is on the phone. */
-    private fun writeDiary(target: LocalDate, day: Day?, night: List<Session>): Diary {
+    private fun writeDiary(
+        target: LocalDate, day: Day?, night: List<Session>, online: Map<String, List<CalendarEntry>?>,
+    ): Diary {
         val start = startOf(target)
         val end = startOf(target.plusDays(1))
         return diaryOf(target, start, end, Traces(
-            calendar = traces.calendar(start, end, settings::uses), moves = store.movesAround(start, end),
+            calendar = traces.calendar(start, end, online, settings::uses), moves = store.movesAround(start, end),
             modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
             photos = traces.photos(start, end), calls = traces.calls(start, end),
             plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
@@ -269,7 +272,7 @@ class MainActivity : ComponentActivity() {
                 "外出・移動・帰宅", "「常に許可」を選んでください。サーバーへ送るのは場所の名前だけで、座標は送りません。",
                 PlaceWatch.get(this).canWatch(),
             ) { if (PlaceWatch.get(this).canWatch()) openAppInfo() else askForLocation() },
-            one("予定・睡眠・PC", "スマホのカレンダーから、選んだものだけを読みます。", permission.READ_CALENDAR),
+            one("予定・睡眠・PC", "Googleカレンダーから、選んだものを読みます。", permission.READ_CALENDAR),
             one("歩数と移動手段", "Androidが数えた値を読みます。", permission.ACTIVITY_RECOGNITION),
             one("写真", "その日に撮った写真を並べます。送りません。", TraceReader.PHOTOS),
             one("通話", "30秒以上の通話の相手と長さです。送りません。", permission.READ_CALL_LOG))
@@ -301,6 +304,7 @@ class MainActivity : ComponentActivity() {
         nowMs = System.currentTimeMillis()
         copied = false
         val target = date
+        val online = fetched[target]?.calendars.orEmpty()
         loading?.cancel()
         loading = lifecycleScope.launch {
             var night = emptyList<Session>()
@@ -313,10 +317,59 @@ class MainActivity : ComponentActivity() {
                 dayOf(events, start, end, nowMs, ::labelOf)
             }
             diary = withContext(Dispatchers.IO) {
-                calendars = traces.calendars().map { CalendarChoice(it, settings.uses(it)) }
+                calendars = traces.calendars().map {
+                    CalendarChoice(
+                        it, settings.uses(it), settings.holdsRecords(it),
+                        readable = it.filled || it.googleId !in online || online[it.googleId] != null)
+                }
                 home = store.places().firstOrNull { it.home }
-                writeDiary(target, day, night)
+                writeDiary(target, day, night, online)
             }
+            fetchCalendars(target)
+        }
+    }
+
+    /** What Google answered for one day, and which calendars it was asked for. */
+    private class Fetched(val atMs: Long, val asked: Set<String>, val calendars: Map<String, List<CalendarEntry>?>)
+
+    private val fetched = HashMap<LocalDate, Fetched>()
+    private var fetching: Pair<LocalDate, Job>? = null
+    private var calendarProblem by mutableStateOf<String?>(null)
+
+    /** Reads the day from Google Calendar through the server, then writes the diary again. */
+    private fun fetchCalendars(target: LocalDate) {
+        if (!settings.isConfigured || !allowed(permission.READ_CALENDAR)) return
+        // One still undecided may turn out to hold sleep or PC records.
+        val wanted = calendars.map { it.calendar }
+            .filter { it.googleId.isNotEmpty() && (settings.uses(it) || settings.isUndecided(it)) }
+        val ids = wanted.map { it.googleId }.toSet()
+        val last = fetched[target]
+        val fresh = last != null && System.currentTimeMillis() - last.atMs < FETCH_MS && last.asked.containsAll(ids)
+        if (ids.isEmpty() || fresh || fetching?.let { it.first == target && it.second.isActive } == true) return
+        fetching?.second?.cancel()
+        fetching = target to lifecycleScope.launch {
+            val answer = withContext(Dispatchers.IO) {
+                try {
+                    calendarProblem = null
+                    Server(settings.endpoint, settings.device, settings.token)
+                        .calendars(ids, startOf(target), startOf(target.plusDays(1)))
+                } catch (e: ServerException) {
+                    calendarProblem = "Googleカレンダーを読めませんでした（${e.status}）"
+                    null
+                } catch (_: IOException) {
+                    calendarProblem = "Googleカレンダーを読めませんでした。通信を確かめてください"
+                    null
+                } catch (_: JSONException) {
+                    calendarProblem = "Googleカレンダーの返事を読めませんでした"
+                    null
+                }
+            }
+            for (calendar in wanted) {
+                if (answer?.get(calendar.googleId).orEmpty().any { it.isRecord }) settings.foundRecords(calendar)
+            }
+            // After a failure, what was read before still stands.
+            fetched[target] = Fetched(System.currentTimeMillis(), ids, answer ?: last?.calendars.orEmpty())
+            if (target == date) load()
         }
     }
 
@@ -395,6 +448,7 @@ class MainActivity : ComponentActivity() {
             !usage.hasAccess() -> Notice("使ったアプリを読む許可がありません", "設定") { inSettings = true }
             !settings.isConfigured -> Notice("送り先が決まっていません", "設定") { inSettings = true }
             settings.lastError.isNotEmpty() -> Notice(settings.lastError, "設定") { inSettings = true }
+            !others && calendarProblem != null -> Notice(calendarProblem!!, null)
             silent.isNotEmpty() -> Notice("${silent.joinToString("、")} から26時間以上届いていません", null)
             else -> null
         }
@@ -432,6 +486,7 @@ class MainActivity : ComponentActivity() {
         const val ACTION_NOTE = "io.github.fialuxe.activitylog.NOTE"
         private const val LOOKBACK_MS = 12 * 3_600_000L
         private const val OPEN_SEND_MS = 15 * 60_000L
+        private const val FETCH_MS = 60_000L
 
         /** Mirrors DEFAULT_SYSTEM_PACKAGES in worker/blocks.js, minus what phones never show. */
         private val SYSTEM_SURFACES = setOf(

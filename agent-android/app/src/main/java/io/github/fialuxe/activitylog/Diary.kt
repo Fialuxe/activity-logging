@@ -186,6 +186,9 @@ private fun facts(traces: Traces) = buildList {
 private val CalendarEntry.isSleep get() =
     !allDay && title.lowercase() in SLEEP_TITLES && ("Asleep" in description || "Sleep session" in description)
 
+/** Sleep, or work on a computer: what the diary is made of. */
+val CalendarEntry.isRecord get() = isSleep || MARKER.find(description)?.let { "android" !in it.groupValues[1] } ?: false
+
 /** The tracker's own count leaves out lying awake. */
 private val CalendarEntry.asleepMs: Long get() {
     val found = ASLEEP.find(description) ?: return endMs - startMs

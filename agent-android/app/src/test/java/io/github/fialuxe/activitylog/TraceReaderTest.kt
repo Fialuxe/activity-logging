@@ -29,7 +29,7 @@ class TraceReaderTest {
     @Before fun aPhoneWithCalendars() {
         shadowOf(app).grantPermissions(READ_CALENDAR)
         db.execSQL("""CREATE TABLE calendars (_id INTEGER, calendar_displayName TEXT, account_name TEXT,
-            ownerAccount TEXT, visible INTEGER, sync_events INTEGER)""")
+            ownerAccount TEXT, account_type TEXT, visible INTEGER, sync_events INTEGER)""")
         db.execSQL("""CREATE TABLE events (_id INTEGER, calendar_id INTEGER, title TEXT, dtstart INTEGER, begin INTEGER,
             end INTEGER, allDay INTEGER, description TEXT, selfAttendeeStatus INTEGER DEFAULT 0)""")
         Store.db = db
@@ -45,7 +45,7 @@ class TraceReaderTest {
     }
 
     private fun calendar(id: Int, name: String, visible: Int, sync: Int) =
-        db.execSQL("INSERT INTO calendars VALUES ($id, '$name', 'me', '$name', $visible, $sync)")
+        db.execSQL("INSERT INTO calendars VALUES ($id, '$name', 'me', '$name@g', 'com.google', $visible, $sync)")
 
     private fun event(calendar: Int, title: String, description: String) = db.execSQL(
         "INSERT INTO events VALUES ($calendar, $calendar, '$title', $now, $now, ${now + 60_000}, 0, '$description', 0)")
@@ -53,11 +53,16 @@ class TraceReaderTest {
     @Test fun sleepIsReadWhateverItsCalendarIsMarkedAs() {
         val reader = TraceReader(app)
         val calendars = reader.calendars().associateBy { it.name }
-        assertEquals(setOf("Sleep"), calendars.values.filter { it.records }.map { it.name }.toSet())
+        assertEquals("Sleep@g", calendars.getValue("Sleep").googleId)
         assertEquals(listOf("空"), calendars.values.filterNot { it.filled }.map { it.name })
         assertEquals(
             setOf("読書会", "Nap"),
-            reader.calendar(now - 1, now + 1, Settings(app)::uses).map { it.title }.toSet())
+            reader.calendar(now - 1, now + 1) { it.name != "共有" }.map { it.title }.toSet())
+        // Google's answer replaces the copy; a refused calendar keeps it.
+        val online = mapOf("予定@g" to listOf(CalendarEntry("延期", now, now + 1)), "Sleep@g" to null)
+        assertEquals(
+            setOf("延期", "Nap"),
+            reader.calendar(now - 1, now + 1, online) { it.name != "共有" }.map { it.title }.toSet())
     }
 
     class Store : ContentProvider() {

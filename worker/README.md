@@ -23,6 +23,7 @@ test/               node --test suites (D1 stub = node:sqlite + real schema)
 | `GET /blocks?device&date` | read token | blocks for a JST date (stored, or computed on demand) + coverage |
 | `GET /report/latest` | read token | latest nightly coverage + silent-device report |
 | `GET /status?device=...` | that device's write token | app-facing status: own last ingest/heartbeat, recent coverage days, silent device names, calendar writer state (DESIGN.md §17) |
+| `POST /calendar` | a phone's write token | events of the owner's Google calendars for the diary `{device, ids[], from, to}`; not stored |
 | `POST /run?date=` | read token | recompute one JST date now and sync its calendar events |
 
 Record shape is DESIGN.md section 3 (`start`/`end` ISO strings or

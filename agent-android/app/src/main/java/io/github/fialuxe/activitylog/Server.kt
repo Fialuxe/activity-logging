@@ -34,6 +34,20 @@ class Server(private val endpoint: String, private val device: String, private v
             calendarEnabled = json.optJSONObject("calendar")?.optBoolean("enabled") ?: false)
     }
 
+    /** Google Calendar itself. Null for a calendar the server's account may not read. */
+    fun calendars(ids: Collection<String>, startMs: Long, endMs: Long): Map<String, List<CalendarEntry>?> {
+        val json = post("/calendar", JSONObject().put("ids", JSONArray(ids)).put("from", startMs).put("to", endMs))
+        return json.getJSONArray("calendars").objects().associate { calendar ->
+            calendar.getString("id") to calendar.optJSONArray("events")?.objects()?.map {
+                CalendarEntry(
+                    it.getString("title").ifBlank { "予定" }, it.getLong("start_ms"), it.getLong("end_ms"),
+                    it.getBoolean("all_day"), it.getString("description"))
+            }
+        }
+    }
+
+    private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
+
     private fun post(path: String, body: JSONObject) =
         call(path, body.put("device", device).put("sent_at", System.currentTimeMillis()))
 

@@ -43,7 +43,11 @@ import io.github.fialuxe.activitylog.DeviceCalendar
 /** One more thing the diary can fill in by itself. */
 data class Extra(val name: String, val why: String, val allowed: Boolean, val onAllow: () -> Unit)
 
-data class CalendarChoice(val calendar: DeviceCalendar, val used: Boolean)
+data class CalendarChoice(
+    val calendar: DeviceCalendar, val used: Boolean, val records: Boolean = false,
+    /** False once neither Google nor this phone gives its events. */
+    val readable: Boolean = true,
+)
 
 data class SettingsState(
     val usageAllowed: Boolean,
@@ -118,12 +122,12 @@ fun SettingsScreen(
             Text(
                 "はじめは、カレンダーアプリで表示しているものと、睡眠やPCの記録が入ったものがオンです。",
                 fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
-            val (filled, empty) = state.calendars.partition { it.calendar.filled }
-            for ((account, choices) in filled.groupBy { it.calendar.account }) {
+            val (readable, closed) = state.calendars.partition { it.readable }
+            for ((account, choices) in readable.groupBy { it.calendar.account }) {
                 Text(account, Modifier.padding(top = 16.dp), fontSize = 13.sp, color = quiet)
                 for (choice in choices) CalendarSwitch(choice) { onCalendar(choice.calendar, it) }
             }
-            if (empty.isNotEmpty()) Empty(empty.map { it.calendar.name }.distinct())
+            if (closed.isNotEmpty()) Closed(closed.map { it.calendar.name }.distinct())
         }
 
         Heading("送り先")
@@ -162,15 +166,15 @@ fun SettingsScreen(
 private fun Heading(text: String) =
     Text(text, Modifier.padding(top = 20.dp, bottom = 10.dp), fontSize = 22.sp, fontWeight = FontWeight.Bold)
 
-/** Mostly calendars nobody wants here, so they take one line until asked for. */
+/** Nothing can be done about these here, so they take one line until asked for. */
 @Composable
-private fun Empty(names: List<String>) {
+private fun Closed(names: List<String>) {
     var open by rememberSaveable { mutableStateOf(false) }
     TextButton({ open = !open }, Modifier.offset(x = (-12).dp)) {
-        Text(if (open) "閉じる" else "予定が入っていないカレンダー（${names.size}件）")
+        Text(if (open) "閉じる" else "読めないカレンダー（${names.size}件）")
     }
     if (open) Text(
-        "このスマホには、まだ予定が1件も届いていません。\n\n${names.joinToString("\n")}",
+        "サーバーにつないだGoogleアカウントのものではなく、このスマホにも予定が届いていません。\n\n${names.joinToString("\n")}",
         fontSize = 14.sp, lineHeight = 22.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
@@ -183,7 +187,7 @@ private fun CalendarSwitch(choice: CalendarChoice, onChange: (Boolean) -> Unit) 
     ) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(choice.calendar.name, fontSize = 16.sp, lineHeight = 22.sp)
-            if (choice.calendar.records) Text(
+            if (choice.records) Text(
                 "睡眠かPCの記録があります", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(choice.used, onCheckedChange = null)

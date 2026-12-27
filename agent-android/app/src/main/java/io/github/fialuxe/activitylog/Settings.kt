@@ -23,8 +23,14 @@ class Settings(context: Context) {
     /** Setup hints the owner has waved away, by name. */
     var dismissed by text("dismissed")
 
-    /** The owner's own yes or no; until then, what the calendar app shows and what holds records. */
-    fun uses(calendar: DeviceCalendar) = prefs.getBoolean("calendar:${calendar.key}", calendar.shown || calendar.records)
+    /** The owner's own yes or no; until then, what the calendar app shows and what has held records. */
+    fun uses(calendar: DeviceCalendar) =
+        prefs.getBoolean("calendar:${calendar.key}", calendar.shown || holdsRecords(calendar))
+    fun isUndecided(calendar: DeviceCalendar) = !prefs.contains("calendar:${calendar.key}")
+
+    /** Sleep and PC records often sit in a calendar people hide. */
+    fun holdsRecords(calendar: DeviceCalendar) = prefs.getBoolean("records:${calendar.key}", false)
+    fun foundRecords(calendar: DeviceCalendar) = prefs.edit().putBoolean("records:${calendar.key}", true).apply()
     fun use(calendar: DeviceCalendar, use: Boolean) = prefs.edit().putBoolean("calendar:${calendar.key}", use).apply()
 
     val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
