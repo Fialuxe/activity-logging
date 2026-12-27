@@ -57,6 +57,10 @@ android {
         isIncludeAndroidResources = true
         all {
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
+            // Robolectric downloads its Android images by itself.
+            it.systemProperty(
+                "robolectric.dependency.repo.url",
+                "https://maven-central.storage-download.googleapis.com/maven2")
             // Screenshots are for looking at, not for comparing.
             it.systemProperty("roborazzi.test.record", "true")
         }
