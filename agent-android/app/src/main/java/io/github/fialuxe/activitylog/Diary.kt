@@ -102,11 +102,17 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     }
 
     val written = HashSet<String>()
+    val claude = LinkedHashMap<String, Long>()
     for (entry in entries) {
         val marker = MARKER.find(entry.description)
         when {
             // The Worker's own notes on this phone would only repeat the day.
             marker != null && "android" in marker.groupValues[1] -> Unit
+            // It runs all day, and its titles are prompts: one total says enough.
+            marker != null && CLAUDE_CODE.containsMatchIn(entry.title) -> if (inDay(entry.startMs)) {
+                val project = CLAUDE_CODE.find(entry.title)!!.groupValues[1].trim()
+                claude.merge(project, entry.endMs - entry.startMs, Long::plus)
+            }
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
                     entry.startMs, "PC：${entry.title.replace(TIME_PREFIX, "")}（${duration(entry.endMs - entry.startMs)}）",
@@ -146,7 +152,7 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
         if (edit.text.isEmpty()) null else line.copy(atMs = edit.atMs, text = edit.text, edited = true)
     }.sortedBy { it.atMs }
     return Diary(
-        date, entries.filter { it.allDay }.map { it.title }.distinct(), placed, facts(traces),
+        date, entries.filter { it.allDay }.map { it.title }.distinct(), placed, facts(traces, claude),
         traces.notes.filter { it.kind == NoteKind.FEEL }, traces.notes.filter { it.kind == NoteKind.ASK },
         opening?.where ?: Where.UNKNOWN, startMs, endMs)
 }
@@ -172,10 +178,15 @@ private fun Move.sentence(before: Move?, modes: List<ModeChange>): String {
             "（${if (round) "外出" else "移動"} ${duration(spent)}${if (how.isEmpty()) "" else "：$how"}）"
 }
 
-private fun facts(traces: Traces) = buildList {
+private fun facts(traces: Traces, claude: Map<String, Long>) = buildList {
     traces.phone?.takeIf { it.totalMs >= 60_000 }?.let { day ->
         val apps = day.apps.take(4).filter { it.durationMs >= 60_000 }.joinToString("、") { "${it.app} ${duration(it.durationMs)}" }
         add("スマホ" to duration(day.totalMs) + if (apps.isEmpty()) "" else "：$apps")
+    }
+    if (claude.isNotEmpty()) {
+        val projects = claude.filterKeys { it.isNotEmpty() }.entries.sortedByDescending { it.value }.take(4)
+            .joinToString("、") { "${it.key} ${duration(it.value)}" }
+        add("Claude Code" to duration(claude.values.sum()) + if (projects.isEmpty()) "" else "：$projects")
     }
     traces.steps?.takeIf { it > 0 }?.let { add("歩数" to "%,d歩".format(it)) }
     val heard = traces.plays.groupBy { it.title }.mapValues { (_, plays) -> plays.sumOf { it.endMs - it.startMs } }
@@ -240,5 +251,7 @@ private const val UNTIMED_MS = 1_000L
 private val SLEEP_TITLES = setOf("sleep", "nap", "睡眠", "昼寝")
 private val ASLEEP = Regex("""Asleep: (?:(\d+)h)? ?(?:(\d+)m)?""")
 private val MARKER = Regex("""activity-log:([^:\s]+):\d{4}-""")
+/** "14:34–15:31（57分）Claude Code / project — prompt" */
+private val CLAUDE_CODE = Regex("""^(?:\d{1,2}:\d{2}(?:–\d{1,2}:\d{2})?（[^）]*）)?Claude Code(?: / (.*?))?(?: — .*)?$""", RegexOption.DOT_MATCHES_ALL)
 private val TIME_PREFIX = Regex("""^\d{1,2}:\d{2}(–\d{1,2}:\d{2})?（[^）]*）""")
 private val WRITTEN_TIME = Regex("""^([01]\d|2[0-3]):?([0-5]\d)[ 　]+(\S.*)$""", RegexOption.DOT_MATCHES_ALL)

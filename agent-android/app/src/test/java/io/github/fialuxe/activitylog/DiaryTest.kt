@@ -116,4 +116,18 @@ class DiaryTest {
             moves = listOf(Move(at(700), true, home)), notes = listOf(Note(1, at(900), NoteKind.DID, "朝食"))))
         assertEquals(listOf("朝食" to Where.HOME), diary.lines.map { it.text to it.where })
     }
+
+    @Test fun claudeCodeIsOneTotalNotALinePerPrompt() {
+        fun block(from: Int, to: Int, title: String) =
+            CalendarEntry(title, at(from), at(to), description = "activity-log:mac-home:2026-12-18")
+        val diary = diaryOf(date, start, end, Traces(calendar = listOf(
+            block(900, 1000, "09:00–10:00（60分）Claude Code / 地図 — 直して / もう一度 — 頼む"),
+            block(1100, 1110, "11:00–11:10（10分）Claude Code / 図鑑 — # 指示"),
+            block(1200, 1230, "12:00–12:30（30分）Claude Code / 地図"),
+            block(1300, 1305, "13:00–13:05（5分）Claude Code"),
+            block(1400, 1430, "14:00–14:30（30分）Unity"),
+            CalendarEntry("Claude Code 勉強会", at(1600), at(1700)))))
+        assertEquals(listOf("PC：Unity（30分）", "Claude Code 勉強会"), diary.lines.map { it.text })
+        assertEquals(listOf("Claude Code" to "1時間45分：地図 1時間30分、図鑑 10分"), diary.facts)
+    }
 }
