@@ -53,6 +53,7 @@ Cron, JST:
 | 00:00, 00:15, 00:30, 00:45 | yesterday, final |
 | 12:00, 12:15 | today so far |
 | 12:30, 12:45 | a day in the last 7 whose records arrived late or whose calendar writes are unfinished; otherwise today |
+| :20 of every other hour | today so far, only when records arrived since the last run |
 
 Each run computes the day's blocks per device, stores them, writes
 calendars when configured, and stores the daily report. All devices

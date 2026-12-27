@@ -10,16 +10,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,19 +32,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.fialuxe.activitylog.DeviceCalendar
 
 /** One more thing the diary can fill in by itself. */
 data class Extra(val name: String, val why: String, val allowed: Boolean, val onAllow: () -> Unit)
+
+data class CalendarChoice(val calendar: DeviceCalendar, val used: Boolean)
 
 data class SettingsState(
     val usageAllowed: Boolean,
     val titlesAllowed: Boolean,
     val extras: List<Extra>,
+    val calendars: List<CalendarChoice>,
     /** Null until a home is set. */
     val home: String?,
     val endpoint: String,
@@ -58,6 +66,7 @@ fun SettingsScreen(
     onUsage: () -> Unit,
     onTitles: () -> Unit,
     onAppInfo: () -> Unit,
+    onCalendar: (DeviceCalendar, Boolean) -> Unit,
     onHome: () -> Unit,
     onSave: (endpoint: String, device: String, token: String) -> Unit,
     onBack: () -> Unit,
@@ -104,6 +113,17 @@ fun SettingsScreen(
             TextButton(onHome, Modifier.offset(x = 12.dp)) { Text("ここを家にする") }
         }
 
+        if (state.calendars.isNotEmpty()) {
+            Heading("日報に使うカレンダー")
+            Text(
+                "はじめは、カレンダーアプリで表示しているものだけがオンです。カレンダー自体は変わりません。",
+                fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
+            for ((account, choices) in state.calendars.groupBy { it.calendar.account }) {
+                Text(account, Modifier.padding(top = 16.dp), fontSize = 13.sp, color = quiet)
+                for (choice in choices) CalendarSwitch(choice) { onCalendar(choice.calendar, it) }
+            }
+        }
+
         Heading("送り先")
         OutlinedTextField(
             endpoint, { endpoint = it }, Modifier.fillMaxWidth(), singleLine = true,
@@ -139,6 +159,18 @@ fun SettingsScreen(
 @Composable
 private fun Heading(text: String) =
     Text(text, Modifier.padding(top = 20.dp, bottom = 10.dp), fontSize = 22.sp, fontWeight = FontWeight.Bold)
+
+@Composable
+private fun CalendarSwitch(choice: CalendarChoice, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp)
+            .toggleable(choice.used, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(choice.calendar.name, Modifier.weight(1f).padding(end = 12.dp), fontSize = 16.sp, lineHeight = 22.sp)
+        Switch(choice.used, onCheckedChange = null)
+    }
+}
 
 @Composable
 private fun Permission(name: String, why: String, allowed: Boolean, onOpen: () -> Unit) {

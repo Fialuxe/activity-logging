@@ -169,4 +169,12 @@ class SyncTest {
         assertEquals(sent[1].getString("idempotency_key"), again.getString("idempotency_key"))
         assertTrue(diary.notes(0, now).isEmpty())
     }
+
+    @Test fun aCalendarFollowsTheCalendarAppUntilChosen() {
+        val shared = DeviceCalendar(1, "共有", "me", "me/shared", shown = false)
+        assertEquals(false, settings.uses(shared))
+        settings.use(shared, true)
+        assertTrue(settings.uses(shared.copy(id = 9)))
+        assertTrue(settings.uses(shared.copy(key = "me/own", shown = true)))
+    }
 }

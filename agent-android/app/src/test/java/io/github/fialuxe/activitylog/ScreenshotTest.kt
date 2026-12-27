@@ -12,6 +12,7 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
+import io.github.fialuxe.activitylog.ui.CalendarChoice
 import io.github.fialuxe.activitylog.ui.DiaryActions
 import io.github.fialuxe.activitylog.ui.DiaryScreen
 import io.github.fialuxe.activitylog.ui.DiaryState
@@ -76,13 +77,13 @@ class ScreenshotTest {
     fun smallPhoneLargeText() = shoot("small") { Phone { DayScreen(state(1440), {}, {}) } }
 
     @Test fun firstRun() = shoot("settings") {
-        SettingsScreen(SettingsState(false, false, extras(false), null, "", "android", false), {}, {}, {}, {}, { _, _, _ -> }, {})
+        SettingsScreen(SettingsState(false, false, extras(false), emptyList(), null, "", "android", false), {}, {}, {}, { _, _ -> }, {}, { _, _, _ -> }, {})
     }
 
     @Test fun connectedDark() = shoot("settings-dark", dark = true) {
         SettingsScreen(
-            SettingsState(true, true, extras(true), "設定済み。引っ越したら、新しい家で押してください。", "https://activity-log.example.workers.dev", "android", true, result = "つながりました" to true),
-            {}, {}, {}, {}, { _, _, _ -> }, {})
+            SettingsState(true, true, extras(true), calendars(), "設定済み。引っ越したら、新しい家で押してください。", "https://activity-log.example.workers.dev", "android", true, result = "つながりました" to true),
+            {}, {}, {}, { _, _ -> }, {}, { _, _, _ -> }, {})
     }
 
     @Test fun writtenDay() = shoot("diary") { Written(diary()) }
@@ -135,4 +136,9 @@ class ScreenshotTest {
             plays = listOf(Play("p", "Morning Session", at(900), at(930), false)),
             steps = 7412, phone = day(1440)))
     }
+
+    private fun calendars() = listOf("自分の予定" to true, "睡眠" to true, "研究室の共有カレンダー" to false)
+        .mapIndexed { index, (name, used) ->
+            CalendarChoice(DeviceCalendar(index.toLong(), name, "me@example.com", name, used), used)
+        }
 }

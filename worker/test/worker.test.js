@@ -367,7 +367,6 @@ test('nightly cron without calendar config: stores blocks + report, ' +
       {token: READ_TOKEN})).json;
   assert.equal(latest.report.date, '2026-12-17');
   // The noon window reflects the current day (morning so far);
-  // outside 00:00-00:45 / 12:00-12:45 JST the handler does nothing.
   const noon = Date.parse('2026-12-18T12:00:00+09:00');
   assert.equal((await worker.scheduled({scheduledTime: noon}, env, {}))
       .date, '2026-12-18');
@@ -377,11 +376,26 @@ test('nightly cron without calendar config: stores blocks + report, ' +
   const midnightLast = Date.parse('2026-12-18T00:45:00+09:00');
   assert.equal((await worker.scheduled(
       {scheduledTime: midnightLast}, env, {})).date, '2026-12-17');
-  for (const outside of ['2026-12-18T01:00:00+09:00',
-    '2026-12-18T11:59:00+09:00', '2026-12-18T13:00:00+09:00']) {
-    assert.equal(await worker.scheduled(
-        {scheduledTime: Date.parse(outside)}, env, {}), null);
-  }
+});
+
+test('hourly runs bring today up to date, only when records arrived',
+    async () => {
+      const env = makeEnv();
+      const at = (iso) =>
+        worker.scheduled({scheduledTime: Date.parse(iso)}, env, {});
+      const arrived = (iso) => env.DB.prepare(
+          'UPDATE devices SET last_ingest_ms = ?').bind(Date.parse(iso)).run();
+      assert.equal(await at('2026-12-17T10:20:00+09:00'), null);
+      await ingest(env, [record(0, 60, 'Unity')]);
+      await arrived('2026-12-17T10:05:00+09:00');
+      const first = await at('2026-12-17T10:20:00+09:00');
+      assert.equal(first.date, '2026-12-17');
+      assert.equal(first.devices['win-home'].block_count, 1);
+      assert.equal(await at('2026-12-17T11:20:00+09:00'), null);
+      await ingest(env, [record(90, 60, 'Rider')]);
+      await arrived('2026-12-17T13:00:00+09:00');
+      assert.equal((await at('2026-12-17T13:20:00+09:00'))
+          .devices['win-home'].block_count, 2);
 });
 
 /**

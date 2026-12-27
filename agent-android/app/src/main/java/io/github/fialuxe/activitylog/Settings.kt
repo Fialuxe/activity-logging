@@ -23,6 +23,10 @@ class Settings(context: Context) {
     /** Setup hints the owner has waved away, by name. */
     var dismissed by text("dismissed")
 
+    /** The owner's own yes or no; until then, what the calendar app shows. */
+    fun uses(calendar: DeviceCalendar) = prefs.getBoolean("calendar:${calendar.key}", calendar.shown)
+    fun use(calendar: DeviceCalendar, use: Boolean) = prefs.edit().putBoolean("calendar:${calendar.key}", use).apply()
+
     val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
 
     private fun text(key: String, default: String = "") = Pref(

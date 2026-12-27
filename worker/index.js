@@ -31,7 +31,9 @@
  * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
  * split runs every 15 minutes through :45. The 00:00 window finalizes
  * yesterday; the 12:00 window reflects the current morning, and its
- * last two runs go to a recent day with late records, if any. Each run
+ * last two runs go to a recent day with late records, if any. In every
+ * other hour one run at :20 brings today up to date when records have
+ * arrived since the last one. Each run
  * computes blocks per device, stores them, writes the calendar when
  * configured (all devices share one write budget), and stores the
  * coverage + silent-device report. Re-runs are idempotent, so the
@@ -1202,6 +1204,25 @@ function hasPendingCalendarWork(calendar) {
 }
 
 /**
+ * Whether any device has sent records since the day was last written.
+ * Ingest times are stored up to TOUCH_COARSEN_MS early.
+ * @param {!Object} env
+ * @param {string} date "YYYY-MM-DD".
+ * @return {!Promise<boolean>}
+ */
+async function hasNewRecords(env, date) {
+  const row = await env.DB.prepare(
+      `SELECT (SELECT MAX(last_ingest_ms) FROM devices) AS ingest_ms,
+              report, created_at_ms
+       FROM (SELECT 1) LEFT JOIN daily_reports ON date = ?`)
+      .bind(date).first();
+  if (!row?.ingest_ms) return false;
+  return row.ingest_ms + TOUCH_COARSEN_MS > (row.created_at_ms ?? 0) ||
+      Object.values(parseReport(row)?.devices || {})
+          .some((d) => hasPendingCalendarWork(d.calendar));
+}
+
+/**
  * Finds a finished day that needs another run: a laptop that was
  * closed at midnight sends yesterday's records the next morning, after
  * the midnight window already wrote that day. Days with late records
@@ -1247,8 +1268,7 @@ export async function findCatchUpDate(env, nowMs) {
  * Calendar reflection job: compute one JST day's blocks per device,
  * store them, write calendars when configured within the shared
  * insert budget, and store the coverage + silent-device report.
- * Exported for tests; the scheduled handler gates it to the
- * 00:00-00:45 (yesterday) and 12:00-12:45 (today) JST windows.
+ * Exported for tests; the scheduled handler picks the day.
  * @param {!Object} env
  * @param {number} nowMs
  * @param {!Object=} options {fetchFn, date, catchUp} — date overrides
@@ -1440,17 +1460,19 @@ export default {
 
   /**
    * Cron entry. wrangler.toml fires at 00:00/00:15/00:30/00:45 and
-   * 12:00/12:15/12:30/12:45 JST (15:00-15:45 and 03:00-03:45 UTC).
+   * 12:00/12:15/12:30/12:45 JST (15:00-15:45 and 03:00-03:45 UTC),
+   * and at :20 of every other hour.
    * The midnight window finalizes yesterday; the noon window
    * reflects the current morning. The time check here is a second
-   * guard so a misconfigured trigger cannot run it at other times.
+   * guard: any other time is an hourly run, which brings today up to
+   * date and does nothing unless records arrived since the last run.
    * Split runs converge: blocks are recomputed deterministically and
    * the calendar sync works within a shared budget, so late ingest and
    * blocks beyond one run's budget are caught by the next split run
    * and the noon blocks are rewritten in place at midnight.
    * @param {!Object} event Scheduled event (scheduledTime epoch ms).
    * @param {!Object} env
-   * @return {!Promise<?Object>} Report, or null when outside window.
+   * @return {!Promise<?Object>} Report, or null when nothing is new.
    */
   async scheduled(event, env) {
     const nowMs = event && event.scheduledTime ?
@@ -1469,7 +1491,8 @@ export default {
       catchUp = lateDate !== null;
       date = lateDate ?? jstDateString(nowMs);
     } else {
-      return null;
+      date = jstDateString(nowMs);
+      if (!await hasNewRecords(env, date)) return null;
     }
     return runNightly(env, nowMs, {date, catchUp});
   },

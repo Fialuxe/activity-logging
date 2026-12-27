@@ -29,18 +29,24 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.TimeUnit
 
+/** [key] stays the same when the calendar is synced afresh; [shown] is the tick in the calendar app. */
+data class DeviceCalendar(val id: Long, val name: String, val account: String, val key: String, val shown: Boolean)
+
 /**
  * What other apps already keep about the day. Read when the diary is
  * opened and never copied: anything not allowed is simply left out.
  */
 class TraceReader(private val context: Context) {
 
-    fun calendar(startMs: Long, endMs: Long): List<CalendarEntry> {
+    /** [chosen] tells whether a calendar belongs in the diary. */
+    fun calendar(startMs: Long, endMs: Long, chosen: (DeviceCalendar) -> Boolean): List<CalendarEntry> {
         if (!context.allowed(READ_CALENDAR)) return emptyList()
+        val ids = calendars().filter(chosen).joinToString(",") { "${it.id}" }
+        if (ids.isEmpty()) return emptyList()
         val uri = Instances.CONTENT_URI.buildUpon().appendPath("$startMs").appendPath("$endMs").build()
         return rows(
             uri, arrayOf(Instances.TITLE, Instances.BEGIN, Instances.END, Instances.ALL_DAY, Instances.DESCRIPTION),
-            "${Instances.SELF_ATTENDEE_STATUS} != ${Attendees.ATTENDEE_STATUS_DECLINED} AND ${Calendars.SYNC_EVENTS} = 1",
+            "${Instances.SELF_ATTENDEE_STATUS} != ${Attendees.ATTENDEE_STATUS_DECLINED} AND ${Instances.CALENDAR_ID} IN ($ids)",
             order = Instances.BEGIN,
         ) {
             val allDay = it.getInt(3) == 1
@@ -48,13 +54,22 @@ class TraceReader(private val context: Context) {
         }.filter { !it.allDay || it.covers(startMs) }
     }
 
-    /** Names of the calendars this phone keeps in sync: the only ones readable here. */
-    fun calendarNames(): List<String> {
+    /** The calendars this phone keeps in sync: the only ones readable here. */
+    fun calendars(): List<DeviceCalendar> {
         if (!context.allowed(READ_CALENDAR)) return emptyList()
         return rows(
-            Calendars.CONTENT_URI, arrayOf(Calendars.CALENDAR_DISPLAY_NAME), "${Calendars.SYNC_EVENTS} = 1",
-            order = Calendars.CALENDAR_DISPLAY_NAME,
-        ) { it.getString(0).orEmpty() }.filter { it.isNotBlank() }.distinct()
+            Calendars.CONTENT_URI,
+            arrayOf(
+                Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.OWNER_ACCOUNT,
+                Calendars.VISIBLE),
+            "${Calendars.SYNC_EVENTS} = 1", order = "${Calendars.ACCOUNT_NAME}, ${Calendars.CALENDAR_DISPLAY_NAME}",
+        ) {
+            val account = it.getString(2).orEmpty()
+            DeviceCalendar(
+                it.getLong(0), it.getString(1).orEmpty().ifBlank { "名前のないカレンダー" }, account,
+                key = "$account/${it.getString(3).orEmpty().ifEmpty { it.getString(1).orEmpty() }}",
+                shown = it.getInt(4) == 1)
+        }
     }
 
     /** All-day events are kept in UTC, so yesterday's reaches into a Japanese morning. */

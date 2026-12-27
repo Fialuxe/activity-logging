@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
+import io.github.fialuxe.activitylog.ui.CalendarChoice
 import io.github.fialuxe.activitylog.ui.DAYS_KEPT
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
@@ -65,7 +66,7 @@ class MainActivity : ComponentActivity() {
     private val traces by lazy { TraceReader(applicationContext) }
     private var tab by mutableStateOf(Tab.DIARY)
     private var diary by mutableStateOf<Diary?>(null)
-    private var calendars by mutableStateOf(emptyList<String>())
+    private var calendars by mutableStateOf(emptyList<CalendarChoice>())
     private var home by mutableStateOf<Place?>(null)
     private var copied by mutableStateOf(false)
     private var writing by mutableStateOf(false)
@@ -101,6 +102,7 @@ class MainActivity : ComponentActivity() {
                         settingsState(), onUsage = { open(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS) },
                         onTitles = { open(SystemSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
                         onAppInfo = ::openAppInfo,
+                        onCalendar = ::useCalendar,
                         onHome = ::setHome, onSave = ::save, onBack = ::leaveSettings)
                 } else {
                     Frame(tab, onTab = ::show, onSettings = { inSettings = true }) {
@@ -192,11 +194,17 @@ class MainActivity : ComponentActivity() {
         val start = startOf(target)
         val end = startOf(target.plusDays(1))
         return diaryOf(target, start, end, Traces(
-            calendar = traces.calendar(start, end), moves = store.movesAround(start, end),
+            calendar = traces.calendar(start, end, settings::uses), moves = store.movesAround(start, end),
             modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
             photos = traces.photos(start, end), calls = traces.calls(start, end),
             plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
             phone = day, night = night))
+    }
+
+    private fun useCalendar(calendar: DeviceCalendar, use: Boolean) {
+        settings.use(calendar, use)
+        calendars = calendars.map { if (it.calendar.key == calendar.key) it.copy(used = use) else it }
+        load()
     }
 
     private fun setHome() {
@@ -221,8 +229,7 @@ class MainActivity : ComponentActivity() {
                 "外出・移動・帰宅", "「常に許可」を選んでください。サーバーへ送るのは場所の名前だけで、座標は送りません。",
                 PlaceWatch.get(this).canWatch(),
             ) { if (PlaceWatch.get(this).canWatch()) openAppInfo() else askForLocation() },
-            one("予定・睡眠・PC", if (calendars.isEmpty()) "スマホに同期しているカレンダーから読みます。" else
-                "読めているカレンダー：${calendars.joinToString("、")}", permission.READ_CALENDAR),
+            one("予定・睡眠・PC", "スマホのカレンダーから、選んだものだけを読みます。", permission.READ_CALENDAR),
             one("歩数と移動手段", "Androidが数えた値を読みます。", permission.ACTIVITY_RECOGNITION),
             one("写真", "その日に撮った写真を並べます。送りません。", TraceReader.PHOTOS),
             one("通話", "30秒以上の通話の相手と長さです。送りません。", permission.READ_CALL_LOG))
@@ -266,7 +273,7 @@ class MainActivity : ComponentActivity() {
                 dayOf(events, start, end, nowMs, ::labelOf)
             }
             diary = withContext(Dispatchers.IO) {
-                calendars = traces.calendarNames()
+                calendars = traces.calendars().map { CalendarChoice(it, settings.uses(it)) }
                 home = store.places().firstOrNull { it.home }
                 writeDiary(target, day, night)
             }
@@ -358,6 +365,7 @@ class MainActivity : ComponentActivity() {
         usageAllowed = nowMs > 0 && usage.hasAccess(),
         titlesAllowed = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(ComponentName(this, PlaybackListener::class.java)),
+        calendars = calendars,
         extras = if (nowMs > 0) extras() else emptyList(),
         home = home?.let { "設定済み。引っ越したら、新しい家で押してください。" },
         endpoint = settings.endpoint, device = settings.device, hasToken = settings.token.isNotEmpty(),
