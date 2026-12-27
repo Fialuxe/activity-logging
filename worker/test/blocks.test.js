@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
+import {eventBodyForBlock} from '../calendar.js';
 import {
   makeBlocks, computeCoverage, isTrivialTitle,
 } from '../blocks.js';
@@ -1490,4 +1491,27 @@ test('places and notes leave the phone\'s own blocks alone', () => {
     title: '感じたこと', start_ms: T0 + MIN, end_ms: T0 + MIN, meta: {}}],
   {windowStartMs: T0, windowEndMs: T0 + 60 * MIN});
   assert.deepEqual(blocks.map((b) => b.app), ['Edge']);
+});
+
+test('a Claude Code block tells the latest result, not the first', () => {
+  const base = Date.parse('2026-12-17T09:00:00+09:00');
+  const session = (from, to, result) => ({
+    device: 'mac-home', source: 'claude-hook', kind: 'session',
+    start_ms: base + from * 60_000, end_ms: base + to * 60_000,
+    app: 'Claude Code',
+    title: '地図を直して', project: '地図', input_active: false, passive: true,
+    meta: {context: {cwd: '/Users/u/地図', prompts: ['地図を直して'],
+      ...(result ? {result} : {})}},
+  });
+  const {blocks} = makeBlocks([
+    session(0, 10, '調べました'),
+    session(11, 20, '矢印の向きを直しました'),
+    session(21, 25),
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].context.result, '矢印の向きを直しました');
+  const {description, summary} = eventBodyForBlock(
+      'mac-home', '2026-12-17', blocks[0]);
+  assert.match(description, /^09:20 結果：矢印の向きを直しました$/m);
+  assert.doesNotMatch(summary, /矢印/);
 });

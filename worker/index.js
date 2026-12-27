@@ -483,6 +483,7 @@ function mergedMetaJson(storedMeta, incomingMeta) {
     prompt_count: Math.max(cur.prompt_count || 0,
         inc.prompt_count || 0) || undefined,
     files: union(cur.files, inc.files, 20),
+    result: inc.result || cur.result || undefined,
   };
   if (JSON.stringify(merged) === JSON.stringify(cur)) return null;
   return JSON.stringify({...stored, context: merged});

@@ -34,9 +34,12 @@ commands, shell escapes (`!...`), bare paths/URLs, short
 acknowledgements (`ok`, `continue`), and injected system notices
 (`[Subagent hand-back]...`, usage-limit reset notices, compaction
 summaries) are skipped, so the calendar label reads
-"Claude Code / <project>". The full prompt and the response
-text are never recorded. Config `"capture_prompt_head": false` turns
-title capture off entirely; `"exclude_patterns": ["password"]`
+"Claude Code / <project>". Of the replies, only the first sentence of
+the last one that states something (60 characters, secrets redacted) is
+kept as `meta.context.result`, so the diary can say what came of the
+work. Claude writes nothing extra for it: it costs no tokens. Config
+`"capture_result": false` turns that off. No other text is recorded.
+`"capture_prompt_head": false` turns off both; `"exclude_patterns": ["password"]`
 suppresses heads containing any listed substring (case-insensitive).
 `"exclude_projects": ["judge-batch"]` records nothing at all for a
 session whose project name or cwd contains any listed substring
@@ -106,7 +109,7 @@ Config search order: `$ACTIVITY_LOG_CLAUDE_CONFIG`,
 `~/.activity-log/claude-hooks.json`, then `claude-hooks.json` next to
 the script. Set `endpoint` to your own Worker's `/ingest` URL (the
 built-in default is only a placeholder). Optional config fields:
-`timeout_seconds` (default 5), `sync` (flush inline instead of
+`timeout_seconds` (default 5), `capture_result`, `sync` (flush inline instead of
 detaching; for debugging), `capture_prompt_head`, `exclude_patterns`,
 `exclude_projects` (see "What gets recorded" above; all default to
 recording everything).

@@ -118,11 +118,11 @@ class DiaryTest {
     }
 
     @Test fun claudeCodeIsALinePerStretchOfWorkWithoutItsPrompts() {
-        fun block(from: Int, to: Int, title: String) =
-            CalendarEntry(title, at(from), at(to), description = "activity-log:mac-home:2026-12-18")
+        fun block(from: Int, to: Int, title: String, result: String = "") = CalendarEntry(
+            title, at(from), at(to), description = "$title\n$result\n--\nactivity-log:mac-home:2026-12-18")
         val diary = diaryOf(date, start, end, Traces(calendar = listOf(
-            block(900, 1000, "09:00–10:00（60分）Claude Code / 地図 — 直して / もう一度 — 頼む"),
-            block(1020, 1030, "10:20–10:30（10分）Claude Code / 地図 — # 指示"),
+            block(900, 1000, "09:00–10:00（60分）Claude Code / 地図 — 直して / もう一度 — 頼む", "10:00 結果：調べた"),
+            block(1020, 1030, "10:20–10:30（10分）Claude Code / 地図 — # 指示", "10:30 結果：矢印の向きを直した"),
             block(1040, 1110, "10:40–11:10（30分）Claude Code / 図鑑 — 続き"),
             block(1120, 1140, "11:20–11:40（20分）Claude Code / 地図"),
             block(1300, 1330, "13:00–13:30（30分）Claude Code / 地図 — 午後の分"),
@@ -131,7 +131,7 @@ class DiaryTest {
             CalendarEntry("Claude Code 勉強会", at(1600), at(1700)))))
         assertEquals(
             listOf(
-                "0900 Claude Code：地図（1時間10分）", "1040 Claude Code：図鑑（30分）", "1120 Claude Code：地図（20分）",
+                "0900 Claude Code：地図（1時間10分） 矢印の向きを直した", "1040 Claude Code：図鑑（30分）", "1120 Claude Code：地図（20分）",
                 "1300 Claude Code：地図（30分）", "1400 PC：Unity（30分）", "1600 Claude Code 勉強会"),
             diary.lines.map { "${hhmm(it.atMs, zone)} ${it.text}" })
     }

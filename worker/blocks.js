@@ -486,9 +486,10 @@ function mergeAllowed(gapMs, gapKind, opts) {
  * heads, files), validated and capped. Legacy tools/commands in
  * stored records are dropped here and never displayed.
  * @param {!Object} meta
+ * @param {number=} endMs When the record ended.
  * @return {?Object}
  */
-function contextFromMeta(meta) {
+function contextFromMeta(meta, endMs = 0) {
   const c = meta && meta.context;
   if (!c || typeof c !== 'object') return null;
   const strings = (v, cap) => Array.isArray(v) ?
@@ -504,8 +505,13 @@ function contextFromMeta(meta) {
         c.prompt_count : null,
     files: strings(c.files, 20),
   };
+  // What came of it: the first sentence of Claude's last reply.
+  if (typeof c.result === 'string' && c.result) {
+    context.result = c.result.slice(0, 80);
+    context.result_ms = endMs;
+  }
   return (context.cwd || context.prompts.length ||
-      context.files.length) ?
+      context.files.length || context.result) ?
       context : null;
 }
 
@@ -514,6 +520,10 @@ function mergeContext(dst, src) {
   if (!src) return dst;
   if (!dst) return src;
   if (!dst.cwd) dst.cwd = src.cwd;
+  if (src.result && !(dst.result_ms > src.result_ms)) {
+    dst.result = src.result;
+    dst.result_ms = src.result_ms;
+  }
   for (const key of ['prompts', 'files']) {
     for (const item of src[key] || []) {
       if (!dst[key].includes(item)) dst[key].push(item);
@@ -575,7 +585,7 @@ function segmentFrom(r) {
     passive: r.passive || r.app === 'Claude Code',
     meta: r.meta,
     genre: genreFromMeta(r.meta),
-    context: contextFromMeta(r.meta),
+    context: contextFromMeta(r.meta, r.end_ms),
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
     detours: [],
@@ -2492,6 +2502,7 @@ function annotateClaudePoints(activity) {
         ...(merged.prompt_count ?
           {prompt_count: merged.prompt_count} : {}),
         files: merged.files,
+        ...(merged.result ? {result: merged.result} : {}),
       }};
     }
   }

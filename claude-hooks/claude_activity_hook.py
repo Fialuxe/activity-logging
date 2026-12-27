@@ -20,14 +20,16 @@ heads capped at 12, and in the harvester touched file basenames).
 When/how long is the block time, who is the device/agent, and what
 is cwd/project + prompts + files; tool names and commands are not
 recorded.
-No full prompt/response bodies; exclude_patterns and secret-like
+The first sentence of Claude's last reply (60 characters) is kept as
+meta.context.result: what came of the work, at no cost in tokens. No
+other prompt/response text is; exclude_patterns and secret-like
 redaction apply to every context string.
 (the calendar label "Claude Code: <title>"). Slash commands, shell
 escapes, bare paths/URLs, and short acknowledgements are skipped, so
 a session that starts with "/exit" or "!build.sh" is titled by its
-first real request instead. The full prompt and the
-response text are never recorded. Set "capture_prompt_head": false in
-the config to record no prompt text at all, and "exclude_patterns"
+first real request instead. Set "capture_result": false in the config
+to record nothing of the replies, "capture_prompt_head": false to
+record no text at all, and "exclude_patterns"
 (a list of substrings, case-insensitive) to suppress heads containing
 any of them.
 
@@ -43,6 +45,7 @@ Fields: device (required), token (required), endpoint (your Worker's
 /ingest URL; the built-in default is only a placeholder, so set it),
 timeout_seconds (optional),
 capture_prompt_head (optional bool, default true),
+capture_result (optional bool, default true),
 exclude_patterns (optional list of substrings suppressing the head),
 exclude_projects (optional list of substrings; a session whose
 project name or cwd contains any of them, case-insensitive, is not
@@ -148,6 +151,7 @@ def load_config() -> dict[str, Any] | None:
             "sync": bool(config.get("sync")),
             "capture_prompt_head":
                 config.get("capture_prompt_head") is not False,
+            "capture_result": config.get("capture_result") is not False,
             "exclude_patterns": [
                 pattern for pattern in
                 (config.get("exclude_patterns") or [])
@@ -349,6 +353,43 @@ def clean_context_text(text: Any, config: dict[str, Any],
     line = _BEARER_RE.sub("Bearer [redacted]", line)
     line = _SECRET_RE.sub(r"\1\2[redacted]", line)
     return line[:max_chars]
+
+
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+# Headings, tables, quotes and rules frame a reply; they do not say
+# what came of the work.
+_NOT_PROSE_RE = re.compile(r"^(#|\||>|<|[-*_=]{3,}\s*$)")
+_LIST_MARK_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_SENTENCE_RE = re.compile(r"^.*?(?:[。！？]|[.!?](?=\s|$))")
+
+
+def result_head(text: Any, config: dict[str, Any]) -> str | None:
+    """First sentence of a reply that states something, or None.
+
+    Markdown is removed. Questions to the user and bare
+    acknowledgements are passed over: they are not results.
+    """
+    if not config.get("capture_result", True) or not isinstance(text, str):
+        return None
+    fenced = False
+    for line in text.splitlines():
+        if _FENCE_RE.match(line):
+            fenced = not fenced
+            continue
+        line = line.strip()
+        if fenced or not line or _NOT_PROSE_RE.match(line):
+            continue
+        line = _LINK_RE.sub(r"\1", _LIST_MARK_RE.sub("", line))
+        line = re.sub(r"\*\*|__|`", "", line).strip()
+        found = _SENTENCE_RE.match(line)
+        sentence = (found.group(0) if found else line).strip()
+        if sentence.endswith(("?", "？", ":", "：")) or \
+                is_trivial_title(sentence):
+            continue
+        return clean_context_text(
+            sentence.rstrip("。"), config, PROMPT_HEAD_MAX_CHARS)
+    return None
 
 
 def make_context(cwd: Any, prompts: list[str],
@@ -674,6 +715,9 @@ def build_record_for_event(
     if prompt_start is None or prompt_start > now:
         return None
     context = make_context(first_cwd, prompts)
+    result = result_head(payload.get("last_assistant_message"), config)
+    if result:
+        context["result"] = result
     if context:
         meta["context"] = context
     return make_record(

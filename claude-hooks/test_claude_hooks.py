@@ -92,7 +92,8 @@ class BuildRecordTest(unittest.TestCase):
         record = self.build(
             {"hook_event_name": "Stop", "session_id": "s1",
              "cwd": "/home/u/example-project",
-             "last_assistant_message": "secret"},
+             "last_assistant_message":
+                 "## Done\n\n**Titles are kept.** secret"},
             now=later)
         self.assertEqual(record["kind"], "session")
         self.assertTrue(record["passive"])
@@ -100,12 +101,32 @@ class BuildRecordTest(unittest.TestCase):
         self.assertEqual(hook.parse_iso(record["start"]), NOW)
         self.assertEqual(hook.parse_iso(record["end"]), later)
         self.assertEqual(record["title"], "implement title capture")
+        self.assertEqual(record["meta"]["context"]["result"],
+                         "Titles are kept.")
         self.assertNotIn("secret", json.dumps(record))
         # Pending prompt consumed: a second Stop emits nothing
         # (no point record -> no standalone 0-minute block).
         again = self.build(
             {"hook_event_name": "Stop", "session_id": "s1"}, now=later)
         self.assertIsNone(again)
+
+    def test_result_is_the_first_sentence_that_states_something(self):
+        def head(text, **config):
+            return hook.result_head(text, config)
+        self.assertEqual(
+            head("## 結果\n\n- **矢印の向きを[直しました](https://x.test)。** 次は色です。"),
+            "矢印の向きを直しました")
+        self.assertEqual(
+            head("```\nrm -rf x\n```\n| a | b |\nはい\n進めますか？\n地図が動く"),
+            "地図が動く")
+        self.assertEqual(head("token: abc123 を使った"),
+                         "token: [redacted] を使った")
+        self.assertEqual(len(head("あ" * 200)), 60)
+        self.assertIsNone(head("どうしますか？"))
+        self.assertIsNone(head(None))
+        self.assertIsNone(head("直した", capture_result=False))
+        self.assertIsNone(head("直した", capture_prompt_head=False))
+        self.assertIsNone(head("合言葉を直した", exclude_patterns=["合言葉"]))
 
     def test_concurrent_sessions_pair_independently(self):
         self.build({"hook_event_name": "UserPromptSubmit",

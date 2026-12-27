@@ -111,7 +111,8 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
             // Its titles are prompts: what was worked on says more.
             marker != null && CLAUDE_CODE.matches(entry.title) -> if (inDay(entry.startMs)) {
                 val project = CLAUDE_CODE.find(entry.title)!!.groupValues[1].trim()
-                claude += Work(project, entry.startMs, entry.endMs, entry.endMs - entry.startMs)
+                val result = RESULT.find(entry.description)?.groupValues?.get(1).orEmpty()
+                claude += Work(project, entry.startMs, entry.endMs, entry.endMs - entry.startMs, result)
             }
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
@@ -126,7 +127,8 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
 
     for (work in claude.sortedBy { it.startMs }.inStretches().filter { it.workedMs >= LONG_PC_MS }) {
         val name = if (work.project.isEmpty()) "Claude Code" else "Claude Code：${work.project}"
-        lines += Line(work.startMs, "$name（${duration(work.workedMs)}）", "pc:${work.startMs}")
+        val result = if (work.result.isEmpty()) "" else " ${work.result}"
+        lines += Line(work.startMs, "$name（${duration(work.workedMs)}）$result", "pc:${work.startMs}")
     }
 
     val opening = traces.moves.firstOrNull { it.atMs < startMs }
@@ -183,13 +185,14 @@ private fun Move.sentence(before: Move?, modes: List<ModeChange>): String {
             "（${if (round) "外出" else "移動"} ${duration(spent)}${if (how.isEmpty()) "" else "：$how"}）"
 }
 
-private data class Work(val project: String, val startMs: Long, val endMs: Long, val workedMs: Long)
+private data class Work(val project: String, val startMs: Long, val endMs: Long, val workedMs: Long, val result: String)
 
 /** The same project goes on until another begins or a long break. */
 private fun List<Work>.inStretches(): List<Work> = fold(ArrayList()) { stretches, work ->
     val last = stretches.lastOrNull()
     if (last != null && last.project == work.project && work.startMs - last.endMs < BREAK_MS) {
-        stretches[stretches.lastIndex] = last.copy(endMs = work.endMs, workedMs = last.workedMs + work.workedMs)
+        stretches[stretches.lastIndex] = last.copy(
+            endMs = work.endMs, workedMs = last.workedMs + work.workedMs, result = work.result.ifEmpty { last.result })
     } else {
         stretches += work
     }
@@ -267,5 +270,7 @@ private val ASLEEP = Regex("""Asleep: (?:(\d+)h)? ?(?:(\d+)m)?""")
 private val MARKER = Regex("""activity-log:([^:\s]+):\d{4}-""")
 /** "14:34–15:31（57分）Claude Code / project — prompt" */
 private val CLAUDE_CODE = Regex("""^(?:\d{1,2}:\d{2}(?:–\d{1,2}:\d{2})?（[^）]*）)?Claude Code(?: / (.*?))?(?: — .*)?$""", RegexOption.DOT_MATCHES_ALL)
+/** What came of it, as worker/calendar.js writes it. */
+private val RESULT = Regex("""(?m)^\d{1,2}:\d{2} 結果：(.+)$""")
 private val TIME_PREFIX = Regex("""^\d{1,2}:\d{2}(–\d{1,2}:\d{2})?（[^）]*）""")
 private val WRITTEN_TIME = Regex("""^([01]\d|2[0-3]):?([0-5]\d)[ 　]+(\S.*)$""", RegexOption.DOT_MATCHES_ALL)

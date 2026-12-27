@@ -20,7 +20,8 @@ metadata from your own devices:
 - idle/AFK state, lock/unlock and heartbeat (device liveness) signals;
 - project names derived from working directories, and Claude Code
   session timing (prompt timestamps and running intervals), plus
-  the first line of each prompt as the session label;
+  the first line of each prompt as the session label and the first
+  sentence (60 characters) of the last reply as its result;
 - with the Android app, if you allow it: the names of places, when you
   arrived and left, how you travelled, and the notes you write. Your
   coordinates are never uploaded with them;
@@ -34,7 +35,7 @@ metadata from your own devices:
 - keystrokes;
 - screenshots;
 - page body text or form input;
-- Claude Code prompt/response content beyond the first prompt line;
+- Claude Code prompt/response content beyond those two;
 - anything viewed inside incognito/private windows (title, domain,
   URL, page content).
 

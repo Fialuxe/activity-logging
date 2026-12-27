@@ -787,6 +787,11 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     lines.push(`${formatTimeJst(note.at_ms)} たぶん戻った` +
         (parts.length ? `（${parts.join('、')}）` : ''));
   }
+  // Read back by the Android diary ("HH:MM 結果：").
+  if (block.app === 'Claude Code' && block.context?.result) {
+    lines.push(`${formatTimeJst(block.context.result_ms)} 結果：` +
+        mask(cleanText(block.context.result, 80)));
+  }
   for (const rel of block.related || []) {
     const proj = rel.project ? ` / ${rel.project}` : '';
     lines.push(`${formatRangeJst(rel.start_ms ?? block.start_ms, rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
