@@ -15,6 +15,9 @@ class ServerException(val status: Int) : IOException("HTTP $status")
 
 data class ServerStatus(val silentDevices: List<String>, val calendarEnabled: Boolean)
 
+/** The Worker takes 40 at a time (MAX_CALENDARS_PER_READ in worker/index.js). */
+private const val CALENDARS_PER_READ = 40
+
 /** The Worker, seen with this phone's write token. */
 class Server(private val endpoint: String, private val device: String, private val token: String) {
 
@@ -35,7 +38,10 @@ class Server(private val endpoint: String, private val device: String, private v
     }
 
     /** Google Calendar itself. Null for a calendar the server's account may not read. */
-    fun calendars(ids: Collection<String>, startMs: Long, endMs: Long): Map<String, List<CalendarEntry>?> {
+    fun calendars(ids: Collection<String>, startMs: Long, endMs: Long): Map<String, List<CalendarEntry>?> =
+        ids.chunked(CALENDARS_PER_READ).flatMap { someCalendars(it, startMs, endMs).toList() }.toMap()
+
+    private fun someCalendars(ids: List<String>, startMs: Long, endMs: Long): Map<String, List<CalendarEntry>?> {
         val json = post("/calendar", JSONObject().put("ids", JSONArray(ids)).put("from", startMs).put("to", endMs))
         return json.getJSONArray("calendars").objects().associate { calendar ->
             calendar.getString("id") to calendar.optJSONArray("events")?.objects()?.map {

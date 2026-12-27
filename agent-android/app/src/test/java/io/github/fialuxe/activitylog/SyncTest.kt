@@ -8,6 +8,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -30,12 +31,14 @@ class SyncTest {
     private val diary = DiaryStore(context, null)
     private val requests = ArrayList<Pair<String, JSONObject>>()
     private var answer: (Int) -> Int = { 200 }
+    private var reply: (JSONObject) -> String = { "{}" }
     private val http = MockWebServer().apply {
         dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 assertEquals("Bearer secret", request.getHeader("Authorization"))
-                requests += request.path!! to JSONObject(request.body.readUtf8())
-                return MockResponse().setResponseCode(answer(requests.size)).setBody("{}")
+                val body = JSONObject(request.body.readUtf8())
+                requests += request.path!! to body
+                return MockResponse().setResponseCode(answer(requests.size)).setBody(reply(body))
             }
         }
         start()
@@ -178,5 +181,19 @@ class SyncTest {
         settings.use(shared, true)
         assertTrue(settings.uses(shared.copy(id = 9)))
         assertTrue(settings.uses(shared.copy(key = "me/own", shown = true)))
+    }
+
+    /** People with many shared calendars have more than the Worker takes at once. */
+    @Test fun manyCalendarsAreAskedForInParts() {
+        reply = { request ->
+            val ids = request.getJSONArray("ids")
+            JSONObject().put("calendars", JSONArray(List(ids.length()) {
+                JSONObject().put("id", ids.getString(it)).put("events", JSONArray())
+            })).toString()
+        }
+        val ids = List(95) { "$it@example.com" }
+        val answer = Server(settings.endpoint, "android", "secret").calendars(ids, 0, 1)
+        assertEquals(listOf(40, 40, 15), requests.map { it.second.getJSONArray("ids").length() })
+        assertEquals(ids.toSet(), answer.keys)
     }
 }

@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.fialuxe.activitylog"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "2.4"
+        versionCode = 9
+        versionName = "2.4.1"
     }
 
     signingConfigs {
