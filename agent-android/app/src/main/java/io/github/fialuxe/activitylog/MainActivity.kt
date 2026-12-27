@@ -9,8 +9,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.CalendarContract
 import android.util.Size
 import android.widget.Toast
 import android.provider.Settings as SystemSettings
@@ -44,6 +48,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -124,6 +129,28 @@ class MainActivity : ComponentActivity() {
         load()
         // The radio and the screen are on already, so this costs little.
         if (settings.isConfigured && nowMs - settings.lastSuccessMs > OPEN_SEND_MS) send()
+    }
+
+    private val calendarChanges = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            // A sync reports many changes at once.
+            refreshing?.cancel()
+            refreshing = lifecycleScope.launch { delay(1_000); load() }
+        }
+    }
+    private var refreshing: Job? = null
+
+    override fun onStart() {
+        super.onStart()
+        if (!allowed(permission.READ_CALENDAR)) return
+        contentResolver.registerContentObserver(CalendarContract.CONTENT_URI, true, calendarChanges)
+        traces.fetchCalendars()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        contentResolver.unregisterContentObserver(calendarChanges)
+        refreshing?.cancel()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -286,7 +313,7 @@ class MainActivity : ComponentActivity() {
                 dayOf(events, start, end, nowMs, ::labelOf)
             }
             diary = withContext(Dispatchers.IO) {
-                calendars = traces.calendars().map { CalendarChoice(it, it.synced && settings.uses(it)) }
+                calendars = traces.calendars().map { CalendarChoice(it, settings.uses(it)) }
                 home = store.places().firstOrNull { it.home }
                 writeDiary(target, day, night)
             }

@@ -118,12 +118,12 @@ fun SettingsScreen(
             Text(
                 "はじめは、カレンダーアプリで表示しているものと、睡眠やPCの記録が入ったものがオンです。",
                 fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
-            val (usable, unsynced) = state.calendars.partition { it.calendar.synced }
-            for ((account, choices) in usable.groupBy { it.calendar.account }) {
+            val (filled, empty) = state.calendars.partition { it.calendar.filled }
+            for ((account, choices) in filled.groupBy { it.calendar.account }) {
                 Text(account, Modifier.padding(top = 16.dp), fontSize = 13.sp, color = quiet)
                 for (choice in choices) CalendarSwitch(choice) { onCalendar(choice.calendar, it) }
             }
-            if (unsynced.isNotEmpty()) Unsynced(unsynced.map { it.calendar.name }.distinct())
+            if (empty.isNotEmpty()) Empty(empty.map { it.calendar.name }.distinct())
         }
 
         Heading("送り先")
@@ -164,13 +164,13 @@ private fun Heading(text: String) =
 
 /** Mostly calendars nobody wants here, so they take one line until asked for. */
 @Composable
-private fun Unsynced(names: List<String>) {
+private fun Empty(names: List<String>) {
     var open by rememberSaveable { mutableStateOf(false) }
     TextButton({ open = !open }, Modifier.offset(x = (-12).dp)) {
-        Text(if (open) "閉じる" else "同期していないカレンダー（${names.size}件）")
+        Text(if (open) "閉じる" else "予定が入っていないカレンダー（${names.size}件）")
     }
     if (open) Text(
-        "使いたいものがあれば、カレンダーアプリの設定で同期をオンにしてください。\n\n${names.joinToString("\n")}",
+        "このスマホには、まだ予定が1件も届いていません。\n\n${names.joinToString("\n")}",
         fontSize = 14.sp, lineHeight = 22.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
@@ -181,7 +181,11 @@ private fun CalendarSwitch(choice: CalendarChoice, onChange: (Boolean) -> Unit) 
             .toggleable(choice.used, role = Role.Switch, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(choice.calendar.name, Modifier.weight(1f).padding(end = 12.dp), fontSize = 16.sp, lineHeight = 22.sp)
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(choice.calendar.name, fontSize = 16.sp, lineHeight = 22.sp)
+            if (choice.calendar.records) Text(
+                "睡眠かPCの記録があります", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Switch(choice.used, onCheckedChange = null)
     }
 }

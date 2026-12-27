@@ -9,11 +9,14 @@ import android.Manifest.permission.READ_CALL_LOG
 import android.Manifest.permission.READ_EXTERNAL_STORAGE
 import android.Manifest.permission.READ_MEDIA_IMAGES
 import android.annotation.SuppressLint
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.provider.CalendarContract
 import android.provider.CalendarContract.Attendees
 import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
@@ -35,8 +38,8 @@ data class DeviceCalendar(
     val id: Long, val name: String, val account: String, val key: String, val shown: Boolean,
     /** Holds sleep or PC records. People hide such calendars, yet the diary is made of them. */
     val records: Boolean = false,
-    /** Off: Android keeps no events of it on this phone. */
-    val synced: Boolean = true,
+    /** Whether any of its events are on this phone. */
+    val filled: Boolean = true,
 )
 
 /**
@@ -48,7 +51,7 @@ class TraceReader(private val context: Context) {
     /** [chosen] tells whether a calendar belongs in the diary. */
     fun calendar(startMs: Long, endMs: Long, chosen: (DeviceCalendar) -> Boolean): List<CalendarEntry> {
         if (!context.allowed(READ_CALENDAR)) return emptyList()
-        val ids = calendars().filter { it.synced && chosen(it) }.joinToString(",") { "${it.id}" }
+        val ids = calendars().filter(chosen).joinToString(",") { "${it.id}" }
         if (ids.isEmpty()) return emptyList()
         val uri = Instances.CONTENT_URI.buildUpon().appendPath("$startMs").appendPath("$endMs").build()
         return rows(
@@ -64,25 +67,30 @@ class TraceReader(private val context: Context) {
     fun calendars(): List<DeviceCalendar> {
         if (!context.allowed(READ_CALENDAR)) return emptyList()
         val since = System.currentTimeMillis() - RECORDS_MS
-        val records = rows(
-            Events.CONTENT_URI, arrayOf(Events.CALENDAR_ID),
+        fun holding(what: String) = rows(
+            Events.CONTENT_URI, arrayOf(Events.CALENDAR_ID), what, order = Events._ID) { it.getLong(0) }.toSet()
+        val filled = holding("1")
+        val records = holding(
             "${Events.DTSTART} > $since AND (${Events.DESCRIPTION} LIKE '%Asleep: %' OR " +
-                "${Events.DESCRIPTION} LIKE '%activity-log:%')",
-            order = Events._ID,
-        ) { it.getLong(0) }.toSet()
+                "${Events.DESCRIPTION} LIKE '%activity-log:%')")
         return rows(
             Calendars.CONTENT_URI,
             arrayOf(
                 Calendars._ID, Calendars.CALENDAR_DISPLAY_NAME, Calendars.ACCOUNT_NAME, Calendars.OWNER_ACCOUNT,
-                Calendars.VISIBLE, Calendars.SYNC_EVENTS),
+                Calendars.VISIBLE),
             "1", order = "${Calendars.ACCOUNT_NAME}, ${Calendars.CALENDAR_DISPLAY_NAME}",
         ) {
             val account = it.getString(2).orEmpty()
             DeviceCalendar(
                 it.getLong(0), it.getString(1).orEmpty().ifBlank { "名前のないカレンダー" }, account,
                 key = "$account/${it.getString(3).orEmpty().ifEmpty { it.getString(1).orEmpty() }}",
-                shown = it.getInt(4) == 1, records = it.getLong(0) in records, synced = it.getInt(5) == 1)
+                shown = it.getInt(4) == 1, records = it.getLong(0) in records, filled = it.getLong(0) in filled)
         }
+    }
+
+    /** Asks Android to fetch what is new, as pulling down in the calendar app does. */
+    fun fetchCalendars() {
+        if (context.allowed(READ_CALENDAR)) ContentResolver.requestSync(null, CalendarContract.AUTHORITY, Bundle())
     }
 
     /** All-day events are kept in UTC, so yesterday's reaches into a Japanese morning. */
