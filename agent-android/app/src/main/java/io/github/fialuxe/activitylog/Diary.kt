@@ -102,16 +102,16 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     }
 
     val written = HashSet<String>()
-    val claude = LinkedHashMap<String, Long>()
+    val claude = ArrayList<Work>()
     for (entry in entries) {
         val marker = MARKER.find(entry.description)
         when {
             // The Worker's own notes on this phone would only repeat the day.
             marker != null && "android" in marker.groupValues[1] -> Unit
-            // It runs all day, and its titles are prompts: one total says enough.
-            marker != null && CLAUDE_CODE.containsMatchIn(entry.title) -> if (inDay(entry.startMs)) {
+            // Its titles are prompts: what was worked on says more.
+            marker != null && CLAUDE_CODE.matches(entry.title) -> if (inDay(entry.startMs)) {
                 val project = CLAUDE_CODE.find(entry.title)!!.groupValues[1].trim()
-                claude.merge(project, entry.endMs - entry.startMs, Long::plus)
+                claude += Work(project, entry.startMs, entry.endMs, entry.endMs - entry.startMs)
             }
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
@@ -122,6 +122,11 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
             entry.allDay || !inDay(entry.startMs) || !written.add("${entry.startMs}${entry.title}") -> Unit
             else -> lines += Line(entry.startMs, entry.title, "event:${entry.startMs}:${entry.title}")
         }
+    }
+
+    for (work in claude.sortedBy { it.startMs }.inStretches().filter { it.workedMs >= LONG_PC_MS }) {
+        val name = if (work.project.isEmpty()) "Claude Code" else "Claude Code：${work.project}"
+        lines += Line(work.startMs, "$name（${duration(work.workedMs)}）", "pc:${work.startMs}")
     }
 
     val opening = traces.moves.firstOrNull { it.atMs < startMs }
@@ -152,7 +157,7 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
         if (edit.text.isEmpty()) null else line.copy(atMs = edit.atMs, text = edit.text, edited = true)
     }.sortedBy { it.atMs }
     return Diary(
-        date, entries.filter { it.allDay }.map { it.title }.distinct(), placed, facts(traces, claude),
+        date, entries.filter { it.allDay }.map { it.title }.distinct(), placed, facts(traces),
         traces.notes.filter { it.kind == NoteKind.FEEL }, traces.notes.filter { it.kind == NoteKind.ASK },
         opening?.where ?: Where.UNKNOWN, startMs, endMs)
 }
@@ -178,15 +183,23 @@ private fun Move.sentence(before: Move?, modes: List<ModeChange>): String {
             "（${if (round) "外出" else "移動"} ${duration(spent)}${if (how.isEmpty()) "" else "：$how"}）"
 }
 
-private fun facts(traces: Traces, claude: Map<String, Long>) = buildList {
+private data class Work(val project: String, val startMs: Long, val endMs: Long, val workedMs: Long)
+
+/** The same project goes on until another begins or a long break. */
+private fun List<Work>.inStretches(): List<Work> = fold(ArrayList()) { stretches, work ->
+    val last = stretches.lastOrNull()
+    if (last != null && last.project == work.project && work.startMs - last.endMs < BREAK_MS) {
+        stretches[stretches.lastIndex] = last.copy(endMs = work.endMs, workedMs = last.workedMs + work.workedMs)
+    } else {
+        stretches += work
+    }
+    stretches
+}
+
+private fun facts(traces: Traces) = buildList {
     traces.phone?.takeIf { it.totalMs >= 60_000 }?.let { day ->
         val apps = day.apps.take(4).filter { it.durationMs >= 60_000 }.joinToString("、") { "${it.app} ${duration(it.durationMs)}" }
         add("スマホ" to duration(day.totalMs) + if (apps.isEmpty()) "" else "：$apps")
-    }
-    if (claude.isNotEmpty()) {
-        val projects = claude.filterKeys { it.isNotEmpty() }.entries.sortedByDescending { it.value }.take(4)
-            .joinToString("、") { "${it.key} ${duration(it.value)}" }
-        add("Claude Code" to duration(claude.values.sum()) + if (projects.isEmpty()) "" else "：$projects")
     }
     traces.steps?.takeIf { it > 0 }?.let { add("歩数" to "%,d歩".format(it)) }
     val heard = traces.plays.groupBy { it.title }.mapValues { (_, plays) -> plays.sumOf { it.endMs - it.startMs } }
@@ -243,6 +256,7 @@ fun renamedPlace(line: Line, text: String): String? {
 private const val HOUR_MS = 3_600_000L
 private const val NIGHT_MS = 3 * HOUR_MS
 private const val LONG_PC_MS = 15 * 60_000L
+private const val BREAK_MS = 60 * 60_000L
 private const val LONG_PLAY_MS = 3 * 60_000L
 private const val BURST_MS = 20 * 60_000L
 
