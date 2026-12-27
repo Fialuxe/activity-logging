@@ -6,6 +6,7 @@ Cloudflare free tier (¥0; exceeding a limit errors instead of billing).
 
 ```
 index.js            endpoints + nightly cron
+github.js           Claude Code cloud work, read from pushed commits
 blocks.js           block algorithm (pure, unit-tested)
 calendar.js         Google Calendar writer (disabled unless configured)
 migrations/schema.sql   D1 schema
@@ -163,6 +164,22 @@ moves or merges its block, the memo moves with it; when nothing covers
 that time any more, the event is left alone instead of deleted.
 
 A block that runs past midnight is split at 00:00, one part per day.
+
+## Claude Code in the cloud (optional)
+
+Cloud sessions have no hook of yours, but their commits carry a
+`Claude-Session:` line. With `GITHUB_TOKEN` set, the Worker reads the
+branches you pushed in the last two days once an hour and records each
+stretch between commits less than an hour apart, with the last commit's
+subject as its result. Nothing is installed in the cloud and no tokens
+are spent. Work that never became two commits is not recorded.
+
+Create a fine-grained personal access token (all repositories,
+Repository permissions → Contents: Read-only), then:
+
+```sh
+npx wrangler secret put GITHUB_TOKEN
+```
 
 ## Tests
 

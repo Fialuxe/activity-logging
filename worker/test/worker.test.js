@@ -12,7 +12,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import worker, {deviceTypeFor, findCatchUpDate, handleCalendar, runNightly}
+import worker, {deviceTypeFor, fetchCloudWork, findCatchUpDate,
+  handleCalendar, runNightly}
   from '../index.js';
 import {makeD1Stub} from './d1-stub.js';
 
@@ -1022,4 +1023,80 @@ test('the diary reads calendars through the phone token only, and one ' +
     ]},
     {id: 'other@example.com', error: 404},
   ]);
+});
+
+test('cloud work is read from pushed commits, once, and only what no ' +
+    'hook recorded', async () => {
+  const env = makeEnv({GITHUB_TOKEN: 'github-token-for-tests'});
+  const at = (hhmm) => `2026-12-18T${hhmm}:00+09:00`;
+  const now = Date.parse(at('15:05'));
+  const commit = (hhmm, subject, session = 'session_a') => ({
+    sha: subject, commit: {author: {date: at(hhmm)},
+      message: subject + (session ?
+        `\n\nClaude-Session: https://claude.ai/code/${session}` : '')},
+  });
+  const paths = [];
+  const fetchFn = async (url, {headers}) => {
+    assert.equal(headers.authorization, 'Bearer github-token-for-tests');
+    const path = url.replace('https://api.github.com', '');
+    paths.push(path);
+    if (path === '/user') return Response.json({login: 'u'});
+    if (path.startsWith('/user/repos')) {
+      return Response.json([
+        {name: '地図', full_name: 'u/map', pushed_at: at('14:00')},
+        {name: '図鑑', full_name: 'u/book', pushed_at: at('14:00')},
+        {name: '鍵', full_name: 'u/closed', pushed_at: at('14:00')},
+        {name: '昔', full_name: 'u/old', pushed_at: '2026-01-01T00:00:00Z'},
+      ]);
+    }
+    if (path.startsWith('/repos/u/closed')) {
+      return new Response('{}', {status: 403});
+    }
+    const push = (ref, after, type = 'push') =>
+      ({ref, after, activity_type: type, timestamp: at('14:00')});
+    if (path.startsWith('/repos/u/map/activity')) {
+      return Response.json([push('b', 'new'), push('b', 'before'),
+        push('gone', '000', 'branch_deletion')]);
+    }
+    if (path.startsWith('/repos/u/book/activity')) {
+      return Response.json([push('main', 'book')]);
+    }
+    if (path.startsWith('/repos/u/map/commits?sha=new&')) {
+      return Response.json([
+        commit('13:00', '道を足す'), // After a break: a stretch of its own.
+        commit('10:40', '矢印の向きを直す'),
+        commit('10:20', '手で直した', ''),
+        commit('10:10', '別の作業', 'session_b'),
+        commit('10:00', '地図を描く'),
+      ]);
+    }
+    if (path.startsWith('/repos/u/book/commits?sha=book&')) {
+      return Response.json([commit('12:30', '図を足す'),
+        commit('12:00', '図鑑を作る')]);
+    }
+    throw new Error('unexpected request ' + path);
+  };
+  // A hook on the owner's computer already recorded the 図鑑 work.
+  await callJson(env, '/ingest', {method: 'POST', token: WIN_TOKEN, body: {
+    device: 'win-home', records: [{
+      source: 'claude-hook', kind: 'session', app: 'Claude Code',
+      project: '図鑑', passive: true, start: at('12:00'), end: at('12:29')}],
+  }});
+  assert.equal(await fetchCloudWork(env, now, fetchFn), 1);
+  assert.equal(await fetchCloudWork(env, now, fetchFn), 0);
+  assert.ok(!paths.some((p) => p.includes('/u/old/')));
+
+  const report = await runNightly(env, now, {date: '2026-12-18'});
+  assert.equal(report.devices['claude-cloud'].silent, false);
+  const row = env.DB._db.prepare(
+      `SELECT block FROM blocks WHERE device = 'claude-cloud'`).all();
+  assert.equal(row.length, 1);
+  const block = JSON.parse(row[0].block);
+  assert.equal(block.project, '地図');
+  assert.equal(block.end_ms - block.start_ms, 40 * MIN);
+  assert.equal(block.context.result, '矢印の向きを直す');
+
+  assert.equal(await fetchCloudWork(makeEnv(), now, fetchFn), 0);
+  await assert.rejects(fetchCloudWork(env, now,
+      async () => new Response('{}', {status: 401})), /401/);
 });

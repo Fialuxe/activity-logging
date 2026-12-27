@@ -35,6 +35,9 @@ metadata from your own devices:
 - keystrokes;
 - screenshots;
 - page body text or form input;
+- (only with `GITHUB_TOKEN` set) anything of your GitHub repositories
+  beyond the time, repository name and subject (60 characters) of
+  commits made by Claude Code cloud sessions;
 - Claude Code prompt/response content beyond those two;
 - anything viewed inside incognito/private windows (title, domain,
   URL, page content).

@@ -51,6 +51,9 @@
  *   READ_TOKEN     read-only token for Mu
  *   EXCLUDE_PATTERNS  optional JSON array of substrings; records whose
  *                  title or domain contains one keep only their time span
+ *   GITHUB_TOKEN   optional read-only token; with it, Claude Code work
+ *                  in the cloud is read from the commits it pushed
+ *                  (see github.js)
  *   GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REFRESH_TOKEN /
  *   CALENDAR_IDS / DEVICE_GROUPS — optional calendar writer config
  *                  (see calendar.js and README.md). Absent = disabled.
@@ -66,6 +69,9 @@ import {
   syncBlocksToCalendar, blockKey,
   MAX_INSERTS_PER_RUN, MAX_MUTATIONS_PER_RUN,
 } from './calendar.js';
+import {
+  CLOUD_DEVICE, LOOK_BACK_MS, pushedCommits, recordsFromCommits,
+} from './github.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_RECORDS_PER_INGEST = 2000;
@@ -524,6 +530,16 @@ async function handleIngest(request, env) {
   if (!Array.isArray(body.records)) {
     return errorResponse(400, 'body.records must be an array');
   }
+  return ingest(env, body);
+}
+
+/**
+ * Stores a batch whose sender is already known to be allowed.
+ * @param {!Object} env
+ * @param {!Object} body {device, sent_at, records}
+ * @return {!Promise<!Response>}
+ */
+async function ingest(env, body) {
   if (body.records.length > MAX_RECORDS_PER_INGEST) {
     return errorResponse(400,
         `too many records (max ${MAX_RECORDS_PER_INGEST} per batch)`);
@@ -1466,6 +1482,35 @@ export async function runNightly(env, nowMs, options = {}) {
   return report;
 }
 
+/**
+ * Stores the Claude Code work done in the cloud. A session that a hook
+ * on the owner's computer already recorded is left to that record.
+ * @param {!Object} env
+ * @param {number} nowMs
+ * @param {function(string, !Object=): !Promise<!Response>=} fetchFn
+ * @return {!Promise<number>} How many records were new.
+ */
+export async function fetchCloudWork(env, nowMs, fetchFn = fetch) {
+  if (!env.GITHUB_TOKEN) return 0;
+  const fromMs = nowMs - LOOK_BACK_MS;
+  const found = recordsFromCommits(
+      await pushedCommits(env.GITHUB_TOKEN, fromMs, fetchFn));
+  await touchDevice(env, CLOUD_DEVICE, 'last_heartbeat_ms', nowMs);
+  if (found.length === 0) return 0;
+  const {results: stored} = await env.DB.prepare(
+      `SELECT device, idempotency_key, project, start_ms, end_ms
+       FROM records WHERE start_ms >= ? AND app = 'Claude Code'`)
+      .bind(fromMs - 24 * 3600_000).all();
+  const fresh = found.filter((r) => !stored.some((s) =>
+    s.device === CLOUD_DEVICE ? s.idempotency_key === r.idempotency_key :
+      s.project === r.project && s.end_ms > s.start_ms &&
+      s.start_ms < r.end_ms && s.end_ms > r.start_ms));
+  if (fresh.length === 0) return 0;
+  const response = await ingest(env, {device: CLOUD_DEVICE, records: fresh});
+  if (!response.ok) throw new Error('cloud work was not stored');
+  return (await response.json()).inserted;
+}
+
 export default {
   /**
    * Routes requests.
@@ -1517,7 +1562,8 @@ export default {
   /**
    * Cron entry. wrangler.toml fires at 00:00/00:15/00:30/00:45 and
    * 12:00/12:15/12:30/12:45 JST (15:00-15:45 and 03:00-03:45 UTC),
-   * and at :20 of every other hour.
+   * and at :05 (fetch cloud work, in its own run because it needs the
+   * run's subrequests) and :20 of every other hour.
    * The midnight window finalizes yesterday; the noon window
    * reflects the current morning. The time check here is a second
    * guard: any other time is an hourly run, which brings today up to
@@ -1535,6 +1581,10 @@ export default {
         event.scheduledTime : Date.now();
     const jst = new Date(nowMs + JST_OFFSET_MS);
     const jstMinutes = jst.getUTCHours() * 60 + jst.getUTCMinutes();
+    if (jst.getUTCMinutes() === 5) {
+      await fetchCloudWork(env, nowMs);
+      return null;
+    }
     let date;
     let catchUp = false;
     if (jstMinutes <= 45) {
