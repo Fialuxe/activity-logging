@@ -117,4 +117,12 @@ class PlaceTrackerTest {
     }
 
     private fun PlaceTracker.homeId() = store.places().single { it.home }.id
+
+    @Test fun editsWorkOnADatabaseOfTheFirstVersion() {
+        context.openOrCreateDatabase("old.db", 0, null).use { it.version = 1 }
+        val updated = DiaryStore(context, "old.db")
+        updated.rewrite("event:1", Edit(min(10), "延期"))
+        updated.rewrite("event:1", Edit(min(20), ""))
+        assertEquals(mapOf("event:1" to Edit(min(20), "")), updated.edits(min(0), min(1440)))
+    }
 }

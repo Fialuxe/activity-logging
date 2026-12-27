@@ -32,6 +32,7 @@ data class Traces(
     val phone: Day? = null,
     /** Phone use from the evening before, to tell when the night ended. */
     val night: List<Session> = emptyList(),
+    val edits: Map<String, Edit> = emptyMap(),
 )
 
 enum class Where { UNKNOWN, HOME, OUT, MOVING }
@@ -40,12 +41,16 @@ enum class Where { UNKNOWN, HOME, OUT, MOVING }
 data class Line(
     val atMs: Long,
     val text: String,
+    /** Stays the same while the wording changes. */
+    val key: String,
     val where: Where = Where.UNKNOWN,
     val note: Note? = null,
     val place: Place? = null,
     val photos: List<Photo> = emptyList(),
     /** False for a note added to a past day without saying when. */
     val timed: Boolean = true,
+    /** Noticed by the phone, then put right by the owner. */
+    val edited: Boolean = false,
 )
 
 data class Diary(
@@ -57,7 +62,12 @@ data class Diary(
     val questions: List<Note>,
     /** Where the owner was when the day began. */
     val opening: Where = Where.UNKNOWN,
+    val startMs: Long = 0,
+    val endMs: Long = 0,
 ) {
+    fun timeOfNew(nowMs: Long) = timeOfNew(startMs, endMs, nowMs)
+    fun isUntimed(atMs: Long) = atMs >= endMs - UNTIMED_MS
+
     /** The owner's own report format, ready to paste. */
     fun text(zone: ZoneId = ZoneId.systemDefault()): String = buildList {
         add("### ${date.format(DateTimeFormatter.BASIC_ISO_DATE)}")
@@ -82,13 +92,13 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     val (sleeps, entries) = traces.calendar.partition { it.isSleep }
     for (sleep in sleeps) {
         val nap = sleep.title.equals("Nap", ignoreCase = true) || sleep.title.contains("昼寝")
-        if (inDay(sleep.startMs)) lines += Line(sleep.startMs, if (nap) "仮眠" else "睡眠")
+        if (inDay(sleep.startMs)) lines += Line(sleep.startMs, if (nap) "仮眠" else "睡眠", "sleep:${sleep.startMs}")
         if (inDay(sleep.endMs)) {
-            lines += Line(sleep.endMs, "起床（${if (nap) "仮眠" else "睡眠"} ${duration(sleep.asleepMs)}）")
+            lines += Line(sleep.endMs, "起床（${if (nap) "仮眠" else "睡眠"} ${duration(sleep.asleepMs)}）", "wake:${sleep.endMs}")
         }
     }
     if (sleeps.none { inDay(it.endMs) }) {
-        wakingUp(traces.night, startMs)?.let { lines += Line(it, "起床（推定）") }
+        wakingUp(traces.night, startMs)?.let { lines += Line(it, "起床（推定）", "wake:$it") }
     }
 
     val written = HashSet<String>()
@@ -99,28 +109,31 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
             marker != null && "android" in marker.groupValues[1] -> Unit
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
-                    entry.startMs, "PC：${entry.title.replace(TIME_PREFIX, "")}（${duration(entry.endMs - entry.startMs)}）")
+                    entry.startMs, "PC：${entry.title.replace(TIME_PREFIX, "")}（${duration(entry.endMs - entry.startMs)}）",
+                    "pc:${entry.startMs}")
             }
             // The same event often sits in several shared calendars.
             entry.allDay || !inDay(entry.startMs) || !written.add("${entry.startMs}${entry.title}") -> Unit
-            else -> lines += Line(entry.startMs, entry.title)
+            else -> lines += Line(entry.startMs, entry.title, "event:${entry.startMs}:${entry.title}")
         }
     }
 
     val opening = traces.moves.firstOrNull { it.atMs < startMs }
     var previous = opening
     for (move in traces.moves.filter { inDay(it.atMs) }) {
-        lines += Line(move.atMs, move.sentence(previous, traces.modes), move.where, place = move.place)
+        // The very first place is where the phone began to watch, not an arrival.
+        val words = if (previous == null && move.arrived) "" else move.sentence(previous, traces.modes)
+        lines += Line(move.atMs, words, "move:${move.atMs}", move.where, place = move.place)
         previous = move
     }
 
     for (group in traces.photos.sortedBy { it.atMs }.inBursts()) {
-        lines += Line(group.first().atMs, "写真 ${group.size}枚", photos = group)
+        lines += Line(group.first().atMs, "写真 ${group.size}枚", "photo:${group.first().atMs}", photos = group)
     }
-    for (call in traces.calls) lines += Line(call.atMs, "通話 ${call.name}（${duration(call.durationMs)}）")
+    for (call in traces.calls) lines += Line(call.atMs, "通話 ${call.name}（${duration(call.durationMs)}）", "call:${call.atMs}")
     for (note in traces.notes) {
         if (note.kind == NoteKind.FEEL || note.kind == NoteKind.ASK) continue
-        lines += Line(note.atMs, note.kind.prefix + note.text, note = note, timed = note.atMs < endMs - UNTIMED_MS)
+        lines += Line(note.atMs, note.kind.prefix + note.text, note.key, note = note, timed = note.atMs < endMs - UNTIMED_MS)
     }
 
     // Every line learns where the owner was from the last move before it.
@@ -128,11 +141,14 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     val placed = lines.sortedBy { it.atMs }.map { line ->
         if (line.where != Where.UNKNOWN) where = line.where
         line.copy(where = where)
-    }
+    }.filter { it.text.isNotEmpty() }.mapNotNull { line ->
+        val edit = traces.edits[line.key] ?: return@mapNotNull line
+        if (edit.text.isEmpty()) null else line.copy(atMs = edit.atMs, text = edit.text, edited = true)
+    }.sortedBy { it.atMs }
     return Diary(
         date, entries.filter { it.allDay }.map { it.title }.distinct(), placed, facts(traces),
         traces.notes.filter { it.kind == NoteKind.FEEL }, traces.notes.filter { it.kind == NoteKind.ASK },
-        opening?.where ?: Where.UNKNOWN)
+        opening?.where ?: Where.UNKNOWN, startMs, endMs)
 }
 
 private val Move.where get() = when {
@@ -190,14 +206,24 @@ private fun List<Photo>.inBursts(): List<List<Photo>> = fold(ArrayList<ArrayList
     groups
 }
 
-/** "1530 休憩" means 15:30 of that day; without a time it is now. */
-fun noteTime(input: String, startMs: Long, endMs: Long, nowMs: Long): Pair<Long, String> {
-    val match = WRITTEN_TIME.find(input.trim())
-    if (match != null) {
-        val (hour, minute, text) = match.destructured
-        return startMs + (hour.toLong() * 60 + minute.toLong()) * 60_000 to text.trim()
+val Note.key get() = "note:$id"
+
+/** "1530 休憩" means 15:30 of that day. Null when no time is written. */
+fun writtenTime(input: String, startMs: Long): Pair<Long, String>? =
+    WRITTEN_TIME.find(input.trim())?.destructured?.let { (hour, minute, text) ->
+        startMs + (hour.toLong() * 60 + minute.toLong()) * 60_000 to text.trim()
     }
-    return (if (nowMs in startMs until endMs) minOf(nowMs, endMs - UNTIMED_MS - 1) else endMs - 1) to input.trim()
+
+/** When something added now belongs: a past day gets it last, without a time. */
+fun timeOfNew(startMs: Long, endMs: Long, nowMs: Long): Long =
+    if (nowMs in startMs until endMs) minOf(nowMs, endMs - UNTIMED_MS - 1) else endMs - 1
+
+/** The new name, when only the place's name in [line] was changed. */
+fun renamedPlace(line: Line, text: String): String? {
+    val label = line.place?.takeUnless { it.home }?.label ?: return null
+    if (line.edited || !line.text.startsWith(label)) return null
+    val rest = line.text.removePrefix(label)
+    return text.takeIf { it.endsWith(rest) }?.removeSuffix(rest)?.trim()?.takeIf { it.isNotEmpty() && it != label }
 }
 
 private const val HOUR_MS = 3_600_000L

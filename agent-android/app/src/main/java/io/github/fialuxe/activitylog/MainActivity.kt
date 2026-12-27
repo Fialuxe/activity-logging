@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     Frame(tab, onTab = ::show, onSettings = { inSettings = true }) {
                         when (tab) {
                             Tab.DIARY -> DiaryScreen(
-                                DiaryState(date, LocalDate.now(), diary, notice(others = false), setup(), copied), actions, focusNote = writing)
+                                DiaryState(date, LocalDate.now(), diary, notice(others = false), setup(), copied), actions, writeNow = writing) { writing = false }
                             Tab.PHONE -> DayScreen(dayState(), onDate = ::go, onSend = ::send)
                         }
                     }
@@ -153,26 +153,31 @@ class MainActivity : ComponentActivity() {
 
     private val actions = DiaryActions(
         onDate = ::go,
-        onAdd = { kind, input ->
+        onWrite = { line, atMs, text ->
+            val renamed = renamedPlace(line, text)
+            when {
+                line.note != null -> store.save(line.note.copy(atMs = atMs, kind = NoteKind.DID, text = text))
+                renamed != null && atMs == line.atMs -> store.rename(line.place!!.id, renamed, byOwner = true)
+                else -> store.rewrite(line.key, Edit(atMs, text))
+            }
+            load()
+        },
+        onWords = { kind, text ->
+            val old = diary?.let { if (kind == NoteKind.FEEL) it.feelings else it.questions }.orEmpty()
             val now = System.currentTimeMillis()
-            val (at, text) = noteTime(input, startOf(date), startOf(date.plusDays(1)), now)
-            store.save(Note(now, at, kind, text))
+            val first = old.firstOrNull() ?: Note(now, timeOfNew(startOf(date), startOf(date.plusDays(1)), now), kind, "")
+            store.save(first.copy(text = text))
+            old.drop(1).forEach { store.save(it.copy(text = "")) }
             load()
         },
-        onEdit = { note, input ->
-            val (at, text) = noteTime(input, startOf(date), startOf(date.plusDays(1)), note.atMs)
-            store.save(note.copy(atMs = if (input.isEmpty()) note.atMs else at, text = text))
-            load()
-        },
-        onRename = { place, name -> store.rename(place.id, name.trim(), byOwner = true); load() },
         onCopy = {
-            diary?.let {
+            withDiary {
                 getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("日報", it.text()))
                 copied = true
             }
         },
         onShare = {
-            diary?.let {
+            withDiary {
                 startActivity(Intent.createChooser(
                     Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.text()), null))
             }
@@ -198,13 +203,21 @@ class MainActivity : ComponentActivity() {
             modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
             photos = traces.photos(start, end), calls = traces.calls(start, end),
             plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
-            phone = day, night = night))
+            phone = day, night = night, edits = store.edits(start, end)))
     }
 
     private fun useCalendar(calendar: DeviceCalendar, use: Boolean) {
         settings.use(calendar, use)
         calendars = calendars.map { if (it.calendar.key == calendar.key) it.copy(used = use) else it }
         load()
+    }
+
+    /** With what was just written already in it. */
+    private fun withDiary(use: (Diary) -> Unit) {
+        lifecycleScope.launch {
+            loading?.join()
+            diary?.let(use)
+        }
     }
 
     private fun setHome() {
@@ -273,7 +286,7 @@ class MainActivity : ComponentActivity() {
                 dayOf(events, start, end, nowMs, ::labelOf)
             }
             diary = withContext(Dispatchers.IO) {
-                calendars = traces.calendars().map { CalendarChoice(it, settings.uses(it)) }
+                calendars = traces.calendars().map { CalendarChoice(it, it.synced && settings.uses(it)) }
                 home = store.places().firstOrNull { it.home }
                 writeDiary(target, day, night)
             }

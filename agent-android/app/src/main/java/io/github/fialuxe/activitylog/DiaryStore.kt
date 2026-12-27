@@ -33,8 +33,10 @@ enum class NoteKind(val label: String, val prefix: String = "") {
 /** The owner's own words. [id] is when they were written. */
 data class Note(val id: Long, val atMs: Long, val kind: NoteKind, val text: String)
 
+data class Edit(val atMs: Long, val text: String)
+
 /** Places, moves and notes. Unlike app use, nothing else keeps these. */
-class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 1) {
+class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -48,9 +50,24 @@ class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelpe
         db.execSQL(
             """CREATE TABLE notes (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, kind TEXT NOT NULL,
                 text TEXT NOT NULL, unsent INTEGER NOT NULL DEFAULT 1)""")
+        addEdits(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = addEdits(db)
+
+    /** What the owner made of the phone's own lines. An empty text is a line taken out. */
+    private fun addEdits(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE edits (line TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, text TEXT NOT NULL)")
+
+    @Synchronized
+    fun rewrite(line: String, edit: Edit) =
+        writableDatabase.execSQL("INSERT OR REPLACE INTO edits VALUES (?, ?, ?)", arrayOf<Any>(line, edit.atMs, edit.text))
+
+    @Synchronized
+    fun edits(startMs: Long, endMs: Long): Map<String, Edit> =
+        query("SELECT line, at_ms, text FROM edits WHERE at_ms >= $startMs AND at_ms < $endMs") {
+            it.getString(0) to Edit(it.getLong(1), it.getString(2))
+        }.toMap()
 
     @Synchronized
     fun places(): List<Place> = query("SELECT id, name, lat, lng, home, named FROM places") { it.place(0) }

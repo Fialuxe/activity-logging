@@ -116,7 +116,7 @@ fun SettingsScreen(
         if (state.calendars.isNotEmpty()) {
             Heading("日報に使うカレンダー")
             Text(
-                "はじめは、カレンダーアプリで表示しているものだけがオンです。カレンダー自体は変わりません。",
+                "はじめは、カレンダーアプリで表示しているものと、睡眠やPCの記録が入ったものがオンです。",
                 fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
             for ((account, choices) in state.calendars.groupBy { it.calendar.account }) {
                 Text(account, Modifier.padding(top = 16.dp), fontSize = 13.sp, color = quiet)
@@ -164,11 +164,16 @@ private fun Heading(text: String) =
 private fun CalendarSwitch(choice: CalendarChoice, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 52.dp)
-            .toggleable(choice.used, role = Role.Switch, onValueChange = onChange),
+            .toggleable(choice.used, choice.calendar.synced, role = Role.Switch, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(choice.calendar.name, Modifier.weight(1f).padding(end = 12.dp), fontSize = 16.sp, lineHeight = 22.sp)
-        Switch(choice.used, onCheckedChange = null)
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(choice.calendar.name, fontSize = 16.sp, lineHeight = 22.sp)
+            if (!choice.calendar.synced) Text(
+                "カレンダーアプリの設定で「同期」をオンにすると使えます。", fontSize = 13.sp, lineHeight = 19.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(choice.used, onCheckedChange = null, enabled = choice.calendar.synced)
     }
 }
 

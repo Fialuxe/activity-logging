@@ -173,6 +173,7 @@ class SyncTest {
     @Test fun aCalendarFollowsTheCalendarAppUntilChosen() {
         val shared = DeviceCalendar(1, "共有", "me", "me/shared", shown = false)
         assertEquals(false, settings.uses(shared))
+        assertTrue(settings.uses(shared.copy(records = true)))
         settings.use(shared, true)
         assertTrue(settings.uses(shared.copy(id = 9)))
         assertTrue(settings.uses(shared.copy(key = "me/own", shown = true)))

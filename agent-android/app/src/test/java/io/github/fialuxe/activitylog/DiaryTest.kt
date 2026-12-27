@@ -80,13 +80,40 @@ class DiaryTest {
     @Test fun anEventNamedSleepIsAnEvent() =
         assertEquals(listOf("1300 Sleep"), lines(Traces(calendar = listOf(CalendarEntry("Sleep", at(1300), at(1400))))))
 
-    @Test fun aNoteMaySayItsTime() {
-        assertEquals(at(1530) to "休憩", noteTime("1530 休憩", start, end, at(1700)))
-        assertEquals(at(930) to "起きた", noteTime(" 09:30　起きた", start, end, at(1700)))
-        assertEquals(at(1700) to "休憩", noteTime("休憩", start, end, at(1700)))
+    @Test fun aLineMaySayItsTime() {
+        assertEquals(at(1530) to "休憩", writtenTime("1530 休憩", start))
+        assertEquals(at(930) to "起きた", writtenTime(" 09:30　起きた", start))
+        assertEquals(null, writtenTime("休憩", start))
         // Added to a past day without a time: last, and with none shown.
-        val (late, text) = noteTime("よく寝た", start, end, end + 9_000_000)
-        val diary = diaryOf(date, start, end, Traces(notes = listOf(Note(1, late, NoteKind.DID, text))))
+        val late = timeOfNew(start, end, end + 9_000_000)
+        val diary = diaryOf(date, start, end, Traces(notes = listOf(Note(1, late, NoteKind.DID, "よく寝た"))))
         assertEquals("よく寝た", diary.text(zone).split("\n\n")[1])
+    }
+
+    @Test fun whatTheOwnerPutRightStays() {
+        val traces = Traces(
+            calendar = listOf(CalendarEntry("読書会", at(1600), at(1700)), CalendarEntry("掃除", at(1800), at(1900))),
+            moves = listOf(Move(start - 1, true, home), Move(at(1200), false, home), Move(at(1300), true, campus)))
+        val lines = diaryOf(date, start, end, traces).lines
+        val edits = mapOf(lines[2].key to Edit(at(1100), "読書会は延期"), lines[3].key to Edit(at(1800), ""))
+        assertEquals(
+            listOf("1100 読書会は延期", "1200 外出", "1300 大学 着（移動 1時間）"), lines(traces.copy(edits = edits)))
+        // The phone's own wording may change; the line is still the same one.
+        val renamed = traces.copy(moves = traces.moves.dropLast(1) + Move(at(1300), true, campus.copy(name = "図書館")))
+        assertEquals(lines[1].key, diaryOf(date, start, end, renamed).lines[1].key)
+    }
+
+    @Test fun changingOnlyThePlaceNameRenamesThePlace() {
+        val arrival = Line(at(1300), "大学 着（移動 1時間）", "move:1", place = campus)
+        assertEquals("図書館", renamedPlace(arrival, "図書館 着（移動 1時間）"))
+        assertEquals(null, renamedPlace(arrival, "図書館で勉強"))
+        assertEquals(null, renamedPlace(arrival, "大学 着（移動 1時間）"))
+        assertEquals(null, renamedPlace(Line(at(1200), "外出", "move:2", place = home), "散歩"))
+    }
+
+    @Test fun settingTheHomeIsNoReturn() {
+        val diary = diaryOf(date, start, end, Traces(
+            moves = listOf(Move(at(700), true, home)), notes = listOf(Note(1, at(900), NoteKind.DID, "朝食"))))
+        assertEquals(listOf("朝食" to Where.HOME), diary.lines.map { it.text to it.where })
     }
 }
