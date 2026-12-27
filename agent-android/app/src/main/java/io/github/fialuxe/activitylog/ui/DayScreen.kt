@@ -4,7 +4,6 @@
 package io.github.fialuxe.activitylog.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,7 +36,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -73,18 +70,16 @@ const val DAYS_KEPT = 7L
 private const val APPS_SHOWN = 6
 
 @Composable
-fun DayScreen(state: DayState, onDate: (LocalDate) -> Unit, onSend: () -> Unit, onSettings: () -> Unit) {
+fun DayScreen(state: DayState, onDate: (LocalDate) -> Unit, onSend: () -> Unit) {
     var selected by remember(state.date) { mutableStateOf<Session?>(null) }
     var allApps by remember(state.date) { mutableStateOf(false) }
     Column(
         Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
             .verticalScroll(rememberScrollState())
-            .safeDrawingPadding()
             .padding(horizontal = 20.dp),
     ) {
-        DateBar(state, onDate, onSettings)
+        DateBar(state.date, state.today, DAYS_KEPT, onDate)
         state.notice?.let { NoticeBar(it) }
         val day = state.day
         if (day != null) {
@@ -111,40 +106,7 @@ fun DayScreen(state: DayState, onDate: (LocalDate) -> Unit, onSend: () -> Unit, 
 }
 
 @Composable
-private fun DateBar(state: DayState, onDate: (LocalDate) -> Unit, onSettings: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Step("‹", "前の日", state.date > state.today.minusDays(DAYS_KEPT), Modifier.offset(x = (-16).dp)) {
-            onDate(state.date.minusDays(1))
-        }
-        Text(
-            if (state.date == state.today) "今日" else dateLabel(state.date),
-            Modifier.offset(x = (-12).dp), fontSize = 16.sp)
-        Step("›", "次の日", state.date < state.today, Modifier.offset(x = (-8).dp)) {
-            onDate(state.date.plusDays(1))
-        }
-        Spacer(Modifier.weight(1f))
-        TextButton(onSettings, Modifier.offset(x = 12.dp)) {
-            Text("設定", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
-private fun Step(symbol: String, name: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Box(
-        modifier
-            .size(48.dp)
-            .clip(CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .semantics { contentDescription = name },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(symbol, fontSize = 26.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.25f))
-    }
-}
-
-@Composable
-private fun NoticeBar(notice: Notice) {
+internal fun NoticeBar(notice: Notice) {
     Row(
         Modifier
             .fillMaxWidth()

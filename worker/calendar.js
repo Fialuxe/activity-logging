@@ -422,16 +422,18 @@ export function displayTimes(blocks, options = {}) {
   if (options.singleLine) {
     // Smartphone: one column. Display spans never overlap; each
     // ends at or before the next block's display start.
-    for (let i = 0; i + 1 < out.length; i++) {
-      if (out[i].display_end_ms > out[i + 1].display_start_ms) {
-        out[i].display_end_ms = out[i + 1].display_start_ms;
+    // Where the person was runs beside it, in full.
+    const use = out.filter((block) => !block.place);
+    for (let i = 0; i + 1 < use.length; i++) {
+      if (use[i].display_end_ms > use[i + 1].display_start_ms) {
+        use[i].display_end_ms = use[i + 1].display_start_ms;
       }
-      if (out[i].display_end_ms <= out[i].display_start_ms) {
-        out[i].display_end_ms = out[i].display_start_ms + 60_000;
-        out[i + 1].display_start_ms = out[i].display_end_ms;
-        if (out[i + 1].display_end_ms <= out[i + 1].display_start_ms) {
-          out[i + 1].display_end_ms =
-              out[i + 1].display_start_ms + 60_000;
+      if (use[i].display_end_ms <= use[i].display_start_ms) {
+        use[i].display_end_ms = use[i].display_start_ms + 60_000;
+        use[i + 1].display_start_ms = use[i].display_end_ms;
+        if (use[i + 1].display_end_ms <= use[i + 1].display_start_ms) {
+          use[i + 1].display_end_ms =
+              use[i + 1].display_start_ms + 60_000;
         }
       }
     }
@@ -552,6 +554,10 @@ export function blockLineForBlock(block, mask = (x) => x) {
     // Absence from a scheduled event's place: the title carries
     // it ('<event_title> · 離席'), app stays 予定場所.
     where = block.title || app;
+  } else if (block.place) {
+    where = block.place.state === 'stay' || !block.place.to ||
+        block.place.from === block.place.to ?
+        block.title : `移動 ${block.title}`;
   } else if (block.app === 'Claude Code') {
     // Empty/injected titles still show the project: directory
     // basename first, project field as fallback. A generic
@@ -750,6 +756,23 @@ export function eventBodyForBlock(device, date, block, options = {}) {
           mask(cleanText(audio.transcript, 80)));
     }
   }
+  if (block.place) {
+    const p = block.place;
+    if (p.state === 'move') {
+      lines.push(`${formatTimeJst(p.leave_ms)} ` +
+          (p.from_home ? '外出' : `${mask(p.from)}を出た`));
+      if (p.arrive_ms !== null) {
+        lines.push(`${formatTimeJst(p.arrive_ms)} ` +
+            (p.to_home ? '帰宅' : `${mask(p.to)}に着いた`));
+      }
+      if (p.transport) lines.push(p.transport);
+    } else {
+      if (p.arrive_ms !== null) {
+        lines.push(`${formatTimeJst(p.arrive_ms)} 着いた`);
+      }
+      if (p.leave_ms !== null) lines.push(`${formatTimeJst(p.leave_ms)} 出た`);
+    }
+  }
   for (const he of block.home_events || []) {
     lines.push(`${formatTimeJst(he.at_ms)} ` +
         (he.type === 'home_leave' ? '家を出た' : '家に帰った'));
@@ -790,7 +813,8 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     summary: lines[0],
     // Calendar-presence absences read as calendar (sage), not
     // the graphite Other cluster.
-    colorId: block.calendar_presence ? '2' :
+    colorId: block.calendar_presence || block.place?.state === 'stay' ?
+        '2' :
         clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {

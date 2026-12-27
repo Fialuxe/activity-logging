@@ -24,6 +24,7 @@ class Syncer(
     private val hasAccess: () -> Boolean,
     private val appInfo: (String) -> AppInfo,
     private val plays: PlayStore,
+    private val diary: DiaryStore,
     private val server: Server = Server(settings.endpoint, settings.device, settings.token),
 ) {
     fun run(nowMs: Long): SyncResult = synchronized(LOCK) {
@@ -37,6 +38,7 @@ class Syncer(
                 server.ingest(batch.map { it.toRecord(settings.device, appInfo(it.packageName)) })
                 plays.markSent(batch, nowMs)
             }
+            sendDiary(nowMs)
             server.heartbeat()
             settings.lastSuccessMs = nowMs
             settings.lastError = ""
@@ -68,6 +70,19 @@ class Syncer(
         settings.sentThroughMs = nowMs
     }
 
+    private fun sendDiary(nowMs: Long) {
+        // A departure may yet turn out to be the position wavering.
+        val moves = diary.unsentMoves().filter { it.arrived || nowMs - it.atMs > PlaceTracker.WAVER_MS }
+        moves.chunked(BATCH).forEach { batch ->
+            server.ingest(batch.map { it.toRecord(settings.device, diary.transportTo(it)) })
+            diary.markMovesSent(batch)
+        }
+        diary.unsentNotes().chunked(BATCH).forEach { batch ->
+            server.ingest(batch.map { it.toRecord(settings.device) })
+            diary.markNotesSent(batch)
+        }
+    }
+
     private fun startOfToday() = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
     companion object {
@@ -78,9 +93,11 @@ class Syncer(
         fun runNow(context: Context): SyncResult {
             val now = System.currentTimeMillis()
             PlaybackListener.refresh(now)
+            PlaceWatch.get(context).refresh()
+            TraceReader(context).countSteps()
             val reader = UsageReader(context)
             return Syncer(Settings(context), reader::read, reader::hasAccess, reader::appInfo,
-                PlayStore.get(context)).run(now)
+                PlayStore.get(context), DiaryStore.get(context)).run(now)
         }
     }
 }

@@ -4,26 +4,39 @@
 package io.github.fialuxe.activitylog
 
 import android.content.ActivityNotFoundException
+import android.Manifest.permission
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Size
+import android.widget.Toast
 import android.provider.Settings as SystemSettings
 import android.app.NotificationManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
+import io.github.fialuxe.activitylog.ui.DAYS_KEPT
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
+import io.github.fialuxe.activitylog.ui.DiaryActions
+import io.github.fialuxe.activitylog.ui.DiaryScreen
+import io.github.fialuxe.activitylog.ui.DiaryState
+import io.github.fialuxe.activitylog.ui.Extra
+import io.github.fialuxe.activitylog.ui.Frame
 import io.github.fialuxe.activitylog.ui.Notice
 import io.github.fialuxe.activitylog.ui.SettingsScreen
 import io.github.fialuxe.activitylog.ui.SettingsState
+import io.github.fialuxe.activitylog.ui.Tab
 import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
@@ -47,10 +60,29 @@ class MainActivity : ComponentActivity() {
     private var saved by mutableStateOf<Pair<String, Boolean>?>(null)
     private var loading: Job? = null
 
+    private val store by lazy { DiaryStore.get(this) }
+    private val traces by lazy { TraceReader(applicationContext) }
+    private var tab by mutableStateOf(Tab.DIARY)
+    private var diary by mutableStateOf<Diary?>(null)
+    private var copied by mutableStateOf(false)
+    private var writing by mutableStateOf(false)
+    private val askOne = registerForActivityResult(ActivityResultContracts.RequestPermission()) { load() }
+    private val askLocation = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        // Android asks for "always" separately, and only after "while in use".
+        if (allowed(permission.ACCESS_FINE_LOCATION)) askAlways.launch(permission.ACCESS_BACKGROUND_LOCATION)
+    }
+    private val askAlways = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) lifecycleScope.launch {
+            withContext(Dispatchers.IO) { PlaceWatch.get(applicationContext).refresh() }
+            load()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         inSettings = !settings.isConfigured || !usage.hasAccess()
+        if (savedInstanceState == null) onNote(intent)
         if (settings.isConfigured) SyncJobService.schedule(this)
         setContent {
             ActivityLogTheme {
@@ -59,10 +91,16 @@ class MainActivity : ComponentActivity() {
                     SettingsScreen(
                         settingsState(), onUsage = { open(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS) },
                         onTitles = { open(SystemSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
-                        onAppInfo = { open(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, ownPackage()) },
-                        onSave = ::save, onBack = ::leaveSettings)
+                        onAppInfo = ::openAppInfo,
+                        onHome = ::setHome, onSave = ::save, onBack = ::leaveSettings)
                 } else {
-                    DayScreen(dayState(), onDate = { date = it; load() }, onSend = ::send, onSettings = { inSettings = true })
+                    Frame(tab, onTab = ::show, onSettings = { inSettings = true }) {
+                        when (tab) {
+                            Tab.DIARY -> DiaryScreen(
+                                DiaryState(date, LocalDate.now(), diary, notice(), copied), actions, focusNote = writing)
+                            Tab.PHONE -> DayScreen(dayState(), onDate = ::go, onSend = ::send)
+                        }
+                    }
                 }
             }
         }
@@ -77,23 +115,131 @@ class MainActivity : ComponentActivity() {
         if (settings.isConfigured && nowMs - settings.lastSuccessMs > OPEN_SEND_MS) send()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        onNote(intent)
+    }
+
+    private fun onNote(intent: Intent) {
+        if (intent.action != ACTION_NOTE) return
+        inSettings = false
+        tab = Tab.DIARY
+        date = LocalDate.now()
+        writing = true
+    }
+
+    private fun show(next: Tab) {
+        tab = next
+        val oldest = LocalDate.now().minusDays(DAYS_KEPT)
+        if (next == Tab.PHONE && date < oldest) go(oldest)
+    }
+
+    private fun go(to: LocalDate) {
+        date = to
+        diary = null
+        load()
+    }
+
+    private val actions = DiaryActions(
+        onDate = ::go,
+        onAdd = { kind, input ->
+            val now = System.currentTimeMillis()
+            val (at, text) = noteTime(input, startOf(date), startOf(date.plusDays(1)), now)
+            store.save(Note(now, at, kind, text))
+            load()
+        },
+        onEdit = { note, input ->
+            val (at, text) = noteTime(input, startOf(date), startOf(date.plusDays(1)), note.atMs)
+            store.save(note.copy(atMs = if (input.isEmpty()) note.atMs else at, text = text))
+            load()
+        },
+        onRename = { place, name -> store.rename(place.id, name.trim(), byOwner = true); load() },
+        onCopy = {
+            diary?.let {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("日報", it.text()))
+                copied = true
+            }
+        },
+        onShare = {
+            diary?.let {
+                startActivity(Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.text()), null))
+            }
+        },
+        thumbnail = { uri ->
+            withContext(Dispatchers.IO) {
+                try {
+                    contentResolver.loadThumbnail(uri, Size(216, 216), null)
+                } catch (_: IOException) {
+                    null // Deleted since, or still being written.
+                }
+            }
+        })
+
+    private fun startOf(day: LocalDate) = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    /** Blocking. Puts the day together from what is on the phone. */
+    private fun writeDiary(target: LocalDate, day: Day?, night: List<Session>): Diary {
+        val start = startOf(target)
+        val end = startOf(target.plusDays(1))
+        return diaryOf(target, start, end, Traces(
+            calendar = traces.calendar(start, end), moves = store.movesAround(start, end),
+            modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
+            photos = traces.photos(start, end), calls = traces.calls(start, end),
+            plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
+            phone = day, night = night))
+    }
+
+    private fun setHome() {
+        if (!PlaceWatch.get(this).canWatch()) return askForLocation()
+        lifecycleScope.launch {
+            val done = withContext(Dispatchers.IO) { PlaceWatch.get(applicationContext).setHomeHere() }
+            Toast.makeText(
+                this@MainActivity, if (done) "ここを家にしました" else "いまの場所が分かりませんでした。少し待ってもう一度押してください",
+                Toast.LENGTH_LONG).show()
+            load()
+        }
+    }
+
+    private fun askForLocation() =
+        askLocation.launch(arrayOf(permission.ACCESS_FINE_LOCATION, permission.ACCESS_COARSE_LOCATION))
+
+    private fun extras(): List<Extra> {
+        fun one(name: String, why: String, permission: String) =
+            Extra(name, why, allowed(permission)) { if (allowed(permission)) openAppInfo() else askOne.launch(permission) }
+        return listOf(
+            Extra(
+                "外出・移動・帰宅", "「常に許可」を選んでください。サーバーへ送るのは場所の名前だけで、座標は送りません。",
+                PlaceWatch.get(this).canWatch(),
+            ) { if (PlaceWatch.get(this).canWatch()) openAppInfo() else askForLocation() },
+            one("予定・睡眠・PC", "スマホに同期しているカレンダーから読みます。", permission.READ_CALENDAR),
+            one("歩数と移動手段", "Androidが数えた値を読みます。", permission.ACTIVITY_RECOGNITION),
+            one("写真", "その日に撮った写真を並べます。送りません。", TraceReader.PHOTOS),
+            one("通話", "30秒以上の通話の相手と長さです。送りません。", permission.READ_CALL_LOG))
+    }
+
+    private fun openAppInfo() = open(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, ownPackage())
+
     private fun load() {
         nowMs = System.currentTimeMillis()
+        copied = false
         val target = date
         loading?.cancel()
         loading = lifecycleScope.launch {
-            val loaded = withContext(Dispatchers.Default) {
+            var night = emptyList<Session>()
+            day = withContext(Dispatchers.Default) {
                 if (!usage.hasAccess()) return@withContext null
-                val zone = ZoneId.systemDefault()
-                val start = target.atStartOfDay(zone).toInstant().toEpochMilli()
-                val end = target.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-                dayOf(usage.read(start - LOOKBACK_MS, minOf(end, nowMs)), start, end, nowMs) { name ->
-                    if (name in hidden) null else usage.appInfo(name).label
-                }
+                val start = startOf(target)
+                val end = startOf(target.plusDays(1))
+                val events = usage.read(start - LOOKBACK_MS, minOf(end, nowMs))
+                night = dayOf(events, start - LOOKBACK_MS, end, nowMs, ::labelOf).sessions
+                dayOf(events, start, end, nowMs, ::labelOf)
             }
-            day = loaded
+            diary = withContext(Dispatchers.IO) { writeDiary(target, day, night) }
         }
     }
+
+    private fun labelOf(name: String) = if (name in hidden) null else usage.appInfo(name).label
 
     private fun send() {
         if (sending) return
@@ -177,6 +323,8 @@ class MainActivity : ComponentActivity() {
         usageAllowed = nowMs > 0 && usage.hasAccess(),
         titlesAllowed = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(ComponentName(this, PlaybackListener::class.java)),
+        extras = if (nowMs > 0) extras() else emptyList(),
+        home = store.places().firstOrNull { it.home }?.let { "設定済み。引っ越したら、新しい家で押してください。" },
         endpoint = settings.endpoint, device = settings.device, hasToken = settings.token.isNotEmpty(),
         checking = checking, result = saved)
 
@@ -197,12 +345,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private companion object {
-        const val LOOKBACK_MS = 12 * 3_600_000L
-        const val OPEN_SEND_MS = 15 * 60_000L
+    companion object {
+        const val ACTION_NOTE = "io.github.fialuxe.activitylog.NOTE"
+        private const val LOOKBACK_MS = 12 * 3_600_000L
+        private const val OPEN_SEND_MS = 15 * 60_000L
 
         /** Mirrors DEFAULT_SYSTEM_PACKAGES in worker/blocks.js, minus what phones never show. */
-        val SYSTEM_SURFACES = setOf(
+        private val SYSTEM_SURFACES = setOf(
             "android", "com.android.systemui", "com.google.android.permissioncontroller",
             "com.android.permissioncontroller", "com.google.android.packageinstaller",
             "com.android.packageinstaller", "com.android.intentresolver", "com.google.android.gms",

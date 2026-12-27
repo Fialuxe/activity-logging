@@ -1821,13 +1821,80 @@ function toBlock(seg) {
 }
 
 /**
+ * Pairs the phone's place events into journeys and stays (source
+ * 'place': kind 'event', title = place name, meta {event_type:
+ * 'place_leave' | 'place_arrive', home, transport}). Leaving opens a
+ * journey, 外出中 until the phone settles somewhere; arriving makes it
+ * 移動. Time at home is the normal state and forms no block. No
+ * coordinates ever arrive.
+ * @param {!Array<!Object>} events Sorted; may start before the window.
+ * @param {number} windowStartMs
+ * @param {number} windowEndMs
+ * @return {!Array<!Object>} Blocks inside the window.
+ */
+function placeBlocks(events, windowStartMs, windowEndMs) {
+  const found = [];
+  const add = (startMs, endMs, title, place) => {
+    const start = Math.max(startMs, windowStartMs);
+    const end = Math.min(endMs, windowEndMs);
+    if (end - start < 60_000) return;
+    found.push({
+      app: place.state === 'move' ? '移動' : '滞在', title,
+      start_ms: start, end_ms: end, span_ms: end - start,
+      active_ms: end - start, place, cluster: 'Other',
+    });
+  };
+  // What the last event left open: a journey or a stay.
+  let open = null;
+  for (const event of events) {
+    const at = event.start_ms;
+    const name = event.title || '名前のない場所';
+    // 家 is what the app names the home, also when it was set later.
+    const home = Boolean(event.meta.home) || name === '家';
+    const type = event.meta.event_type;
+    if (type === 'place_leave') {
+      // Before the first event nothing says since when; the leave itself
+      // says the person was there.
+      const since = open?.state === 'stay' ? open.at_ms : windowStartMs;
+      if (!home && open?.state !== 'move') {
+        add(since, at, name, {state: 'stay',
+          arrive_ms: open ? open.at_ms : null, leave_ms: at});
+      }
+      open = {state: 'move', at_ms: at, name, home};
+    } else if (type === 'place_arrive') {
+      if (open?.state === 'move') {
+        const round = open.name === name;
+        add(open.at_ms, at, round ? '外出' : `${open.name} → ${name}`, {
+          state: 'move', from: open.name, to: name, from_home: open.home,
+          to_home: home, leave_ms: open.at_ms, arrive_ms: at,
+          ...(event.meta.transport ?
+            {transport: String(event.meta.transport).slice(0, 60)} : {}),
+        });
+      }
+      open = {state: 'stay', at_ms: at, name, home};
+    }
+  }
+  if (open?.state === 'move' && open.at_ms >= windowStartMs) {
+    // As with home-presence: never carried into a new day unconfirmed.
+    add(open.at_ms, windowEndMs, '外出中', {state: 'move',
+      from: open.name, to: null, from_home: open.home,
+      leave_ms: open.at_ms, arrive_ms: null});
+  } else if (open?.state === 'stay' && !open.home) {
+    add(open.at_ms, windowEndMs, open.name, {state: 'stay',
+      arrive_ms: open.at_ms, leave_ms: null});
+  }
+  return found;
+}
+
+/**
  * Whether a block states where the person was (外出中, 予定場所 · 離席)
  * rather than what they were using. Its length is not device use.
  * @param {!Object} block
  * @return {boolean}
  */
 export function isPresenceBlock(block) {
-  return Boolean(block.home_events || block.calendar_presence);
+  return Boolean(block.home_events || block.calendar_presence ||
+      block.place);
 }
 
 /**
@@ -2476,7 +2543,10 @@ export function makeBlocks(records, options = {}) {
   // by applyRawEvents/sessionizeEvents, so capture them first.
   const calendarEventsEarly = deduped.filter(
       (r) => r.source === 'calendar-presence');
-  const sessionized = [...applyRawEvents(deduped, rawWindowEnd)];
+  // Places say where, notes say what the owner thought; neither is use.
+  const placeEvents = deduped.filter((r) => r.source === 'place');
+  const sessionized = [...applyRawEvents(deduped.filter(
+      (r) => r.source !== 'place' && r.source !== 'note'), rawWindowEnd)];
   deduped.length = 0;
   deduped.push(...sessionized.sort((a, b) =>
     a.start_ms - b.start_ms || a.end_ms - b.end_ms));
@@ -2788,6 +2858,11 @@ export function makeBlocks(records, options = {}) {
         Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
   const coverage = computeCoverage(
       blocks, deduped, windowStartMs, windowEndMs, opts);
+  // After coverage: being somewhere does not mean the time was recorded.
+  if (placeEvents.length) {
+    blocks.push(...placeBlocks(placeEvents, windowStartMs, windowEndMs));
+    blocks.sort((a, b) => a.start_ms - b.start_ms);
+  }
   return {blocks, coverage};
 }
 

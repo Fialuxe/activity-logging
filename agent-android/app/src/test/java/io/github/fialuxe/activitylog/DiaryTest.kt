@@ -1,0 +1,92 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
+package io.github.fialuxe.activitylog
+
+import java.time.LocalDate
+import java.time.ZoneId
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class DiaryTest {
+    private val zone = ZoneId.systemDefault()
+    private val date = LocalDate.of(2026, 12, 18)
+    private val start = date.atStartOfDay(zone).toInstant().toEpochMilli()
+    private val end = start + 86_400_000L
+    private fun at(hhmm: Int) = start + (hhmm / 100 * 60 + hhmm % 100) * 60_000L
+    private val home = Place(1, "家", 0.0, 0.0, home = true)
+    private val campus = Place(2, "大学", 1.0, 1.0)
+
+    private fun lines(traces: Traces) = diaryOf(date, start, end, traces).lines.map { "${hhmm(it.atMs)} ${it.text}" }
+
+    @Test fun readsLikeTheOwnersReport() {
+        val sleep = "Asleep: 7h 10m (efficiency 98%)\nSleep session: x"
+        val diary = diaryOf(date, start, end, Traces(
+            calendar = listOf(
+                CalendarEntry("大掃除", start, end, allDay = true),
+                CalendarEntry("Sleep", at(30), at(800), description = sleep),
+                CalendarEntry("読書会", at(1615), at(1745)), CalendarEntry("読書会", at(1615), at(1745)),
+                CalendarEntry("13:08–13:38（30分）Unity", at(1308), at(1338), description = "--\nmeta:\nactivity-log:mac-home:2026-12-18"),
+                CalendarEntry("13:00–13:40（40分）Edge", at(1300), at(1340), description = "activity-log:android:2026-12-18")),
+            moves = listOf(
+                Move(start - 9_000_000, true, home), Move(at(1510), false, home), Move(at(1555), true, campus),
+                Move(at(1810), false, campus), Move(at(1900), true, home)),
+            modes = listOf(ModeChange(at(1510), Mode.WALK), ModeChange(at(1525), Mode.VEHICLE)),
+            notes = listOf(
+                Note(1, at(2000), NoteKind.DID, "昼寝"), Note(2, at(2100), NoteKind.GOOD, "早めに始めた"),
+                Note(3, at(2200), NoteKind.FEEL, "静かな日だった"), Note(4, at(2210), NoteKind.ASK, "次は何を減らす？")),
+            steps = 6204)).text(zone)
+        assertEquals(
+            """
+            ### 20261218
+            （終日）大掃除
+            0030 睡眠
+            0800 起床（睡眠 7時間10分）
+            1308 PC：Unity（30分）
+            1510 外出
+            1555 大学 着（移動 45分：乗り物30分・徒歩15分）
+            1615 読書会
+            1810 大学 発（滞在 2時間15分）
+            1900 帰宅（移動 50分）
+            2000 昼寝
+            2100 良かった点：早めに始めた
+            （歩数）6,204歩
+            #### 【思ったこと・感じたこと】
+            静かな日だった
+            #### 【質問など】
+            次は何を減らす？
+            """.trimIndent().replace("\n", "\n\n"), diary)
+    }
+
+    @Test fun railFollowsTheMoves() {
+        val diary = diaryOf(date, start, end, Traces(
+            moves = listOf(Move(start - 1, true, home), Move(at(1200), false, home), Move(at(1300), true, campus)),
+            notes = listOf(900, 1230, 1400).map { Note(it.toLong(), at(it), NoteKind.DID, "x") }))
+        assertEquals(Where.HOME, diary.opening)
+        assertEquals(
+            listOf(Where.HOME, Where.MOVING, Where.MOVING, Where.OUT, Where.OUT), diary.lines.map { it.where })
+    }
+
+    @Test fun wakingIsGuessedOnlyWithoutATracker() {
+        fun use(from: Long, to: Long) = Session("Edge", from, to)
+        val night = listOf(use(at(100), at(210)), use(at(940), at(950)), use(at(1500), at(1510)))
+        assertEquals(listOf("0940 起床（推定）"), lines(Traces(night = night)))
+        assertEquals(
+            listOf("0900 起床（睡眠 5時間）"),
+            lines(Traces(night = night, calendar = listOf(
+                CalendarEntry("Sleep", start - 1, at(900), description = "Asleep: 5h 0m")))))
+    }
+
+    @Test fun anEventNamedSleepIsAnEvent() =
+        assertEquals(listOf("1300 Sleep"), lines(Traces(calendar = listOf(CalendarEntry("Sleep", at(1300), at(1400))))))
+
+    @Test fun aNoteMaySayItsTime() {
+        assertEquals(at(1530) to "休憩", noteTime("1530 休憩", start, end, at(1700)))
+        assertEquals(at(930) to "起きた", noteTime(" 09:30　起きた", start, end, at(1700)))
+        assertEquals(at(1700) to "休憩", noteTime("休憩", start, end, at(1700)))
+        // Added to a past day without a time: last, and with none shown.
+        val (late, text) = noteTime("よく寝た", start, end, end + 9_000_000)
+        val diary = diaryOf(date, start, end, Traces(notes = listOf(Note(1, late, NoteKind.DID, text))))
+        assertEquals("よく寝た", diary.text(zone).split("\n\n")[1])
+    }
+}

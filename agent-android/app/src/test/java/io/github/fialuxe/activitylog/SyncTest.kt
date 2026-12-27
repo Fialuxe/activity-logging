@@ -27,6 +27,7 @@ class SyncTest {
     private val context: Context = RuntimeEnvironment.getApplication()
     private val settings = Settings(context)
     private val plays = PlayStore(context, null)
+    private val diary = DiaryStore(context, null)
     private val requests = ArrayList<Pair<String, JSONObject>>()
     private var answer: (Int) -> Int = { 200 }
     private val http = MockWebServer().apply {
@@ -53,7 +54,7 @@ class SyncTest {
 
     private fun sync() = Syncer(
         settings, { from, to -> events.filter { it.atMs in from until to } }, { access }, { AppInfo("Edge", "social") },
-        plays).run(now)
+        plays, diary).run(now)
 
     private fun records(index: Int) = requests[index].second.getJSONArray("records")
 
@@ -146,5 +147,26 @@ class SyncTest {
         assertEquals("https://a.workers.dev", Settings.cleanEndpoint("https://a.workers.dev"))
         assertNull(Settings.cleanEndpoint("http://a.workers.dev"))
         assertNull(Settings.cleanEndpoint("nonsense"))
+    }
+
+    @Test fun movesAndNotesGoOnceAndCorrectionsAgain() {
+        val home = diary.addPlace("家", 1.0, 2.0, home = true)
+        diary.addMove(now - 5_000_000, true, home.id)
+        diary.addMove(now - 60_000, false, home.id) // May still be the position wavering.
+        val note = Note(1, now - 1_000, NoteKind.FEEL, "眠い")
+        diary.save(note)
+        assertEquals(SyncResult.DONE, sync())
+        val sent = requests.filter { it.first == "/ingest" }.flatMap { (_, body) ->
+            body.getJSONArray("records").let { list -> List(list.length()) { list.getJSONObject(it) } }
+        }
+        assertEquals(listOf("家", "眠い"), sent.map { it.getString("title") })
+        assertEquals("place_arrive", sent[0].getJSONObject("meta").getString("event_type"))
+        requests.clear()
+        diary.save(note.copy(text = ""))
+        sync()
+        val again = requests.first { it.first == "/ingest" }.second.getJSONArray("records").getJSONObject(0)
+        assertEquals("（削除）", again.getString("title"))
+        assertEquals(sent[1].getString("idempotency_key"), again.getString("idempotency_key"))
+        assertTrue(diary.notes(0, now).isEmpty())
     }
 }

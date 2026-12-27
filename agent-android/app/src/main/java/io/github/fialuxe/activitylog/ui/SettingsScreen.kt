@@ -35,9 +35,15 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** One more thing the diary can fill in by itself. */
+data class Extra(val name: String, val why: String, val allowed: Boolean, val onAllow: () -> Unit)
+
 data class SettingsState(
     val usageAllowed: Boolean,
     val titlesAllowed: Boolean,
+    val extras: List<Extra>,
+    /** Null until a home is set. */
+    val home: String?,
     val endpoint: String,
     val device: String,
     val hasToken: Boolean,
@@ -52,6 +58,7 @@ fun SettingsScreen(
     onUsage: () -> Unit,
     onTitles: () -> Unit,
     onAppInfo: () -> Unit,
+    onHome: () -> Unit,
     onSave: (endpoint: String, device: String, token: String) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -81,6 +88,22 @@ fun SettingsScreen(
             TextButton(onAppInfo, Modifier.offset(x = (-12).dp)) { Text("アプリ情報を開く") }
         }
 
+        Heading("日報に足すもの")
+        state.extras.forEachIndexed { index, extra ->
+            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Permission(extra.name, extra.why, extra.allowed, extra.onAllow)
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("家", fontSize = 16.sp)
+                Text(
+                    state.home ?: "家にいるときに押してください。外出と帰宅の基準になります。",
+                    fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
+            }
+            TextButton(onHome, Modifier.offset(x = 12.dp)) { Text("ここを家にする") }
+        }
+
         Heading("送り先")
         OutlinedTextField(
             endpoint, { endpoint = it }, Modifier.fillMaxWidth(), singleLine = true,
@@ -108,7 +131,7 @@ fun SettingsScreen(
         }
 
         Text(
-            "送信は約3時間おきです。その間このアプリは動きません。アプリの利用はAndroidが覚えていて、送るときにまとめて読みます。",
+            "送信は約3時間おきです。その間このアプリは動きません。アプリの利用はAndroidが覚えていて、送るときにまとめて読みます。場所は、離れたときと着いたときだけAndroidが知らせてくれます。",
             Modifier.padding(vertical = 28.dp), fontSize = 13.sp, lineHeight = 20.sp, color = quiet)
     }
 }

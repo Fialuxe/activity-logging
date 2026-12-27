@@ -139,7 +139,7 @@ Recording everything only works because the data is yours:
 
 | Layer | Component | Role |
 |---|---|---|
-| Base+Detail | [`agent-android/`](agent-android/README.md) | Phone app use read from Android's own history every three hours, nothing resident; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
+| Base+Detail | [`agent-android/`](agent-android/README.md) | A daily report that fills itself in (sleep, places, events, photos) plus the owner's words; phone app use read from Android's own history every three hours, nothing resident; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
 | Base | [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, window title, idle, lock; launchd |
 | Base | [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app, window title, idle; autostart |
 | Detail | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3: domains, audible flag, exclusion list |

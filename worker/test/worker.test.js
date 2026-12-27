@@ -942,3 +942,18 @@ test('records of the Android agent become one phone day', async () => {
       [['Edge', 40]]);
   assert.deepEqual(day.blocks[0].media_titles, ['動画']);
 });
+
+test('renaming a place or correcting a note replaces the stored title', async () => {
+  const env = makeEnv();
+  const at = Date.now() - 60_000;
+  const send = (source, title) => callJson(env, '/ingest', {method: 'POST',
+    token: ANDROID_TOKEN, body: {device: 'android', records: [{source,
+      kind: 'event', title, start_ms: at, end_ms: at,
+      idempotency_key: `android:${at}:${source}`, meta: {}}]}});
+  for (const source of ['place', 'note']) {
+    await send(source, '青葉町1丁目');
+    await send(source, '大学');
+    assert.equal((await env.DB.prepare('SELECT title FROM records WHERE ' +
+        'source = ?').bind(source).first()).title, '大学');
+  }
+});

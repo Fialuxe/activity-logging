@@ -69,6 +69,9 @@ const JST_OFFSET_MS = 9 * 3600_000;
 const TOUCH_COARSEN_MS = 5 * 60_000;
 /** How far back raw events are read to know the state a day opens in. */
 const STATE_LOOKBACK_MS = 12 * 3600_000;
+
+/** Sources whose title the owner can correct later; a re-send replaces it. */
+const EDITABLE_TITLE_SOURCES = new Set(['muse-annotation', 'place', 'note']);
 /** Days re-checked for records that arrived after their day was written. */
 const CATCH_UP_DAYS = 7;
 /** Workers free tier: external fetches per invocation (section 6). */
@@ -606,7 +609,7 @@ async function handleIngest(request, env) {
       const storedTitle = storedTitles.get(r.idempotency_key);
       if (storedTitle === null && r.title) return true;
       if (r.title && storedTitle !== r.title &&
-          (r.source === 'muse-annotation' ||
+          (EDITABLE_TITLE_SOURCES.has(r.source) ||
            (!isTrivialTitle(r.title) && isTrivialTitle(storedTitle)))) {
         return true;
       }
@@ -620,7 +623,7 @@ async function handleIngest(request, env) {
       const replaceTitle = r.title &&
           storedTitles.has(r.idempotency_key) &&
           storedTitles.get(r.idempotency_key) !== r.title &&
-          (r.source === 'muse-annotation' ||
+          (EDITABLE_TITLE_SOURCES.has(r.source) ||
            (!isTrivialTitle(r.title) &&
             isTrivialTitle(storedTitles.get(r.idempotency_key)))) ? 1 : 0;
       return env.DB.prepare(

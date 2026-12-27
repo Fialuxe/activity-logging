@@ -21,6 +21,9 @@ metadata from your own devices:
 - project names derived from working directories, and Claude Code
   session timing (prompt timestamps and running intervals), plus
   the first line of each prompt as the session label;
+- with the Android app, if you allow it: the names of places, when you
+  arrived and left, how you travelled, and the notes you write. Your
+  coordinates are never uploaded with them;
 - the fact and duration of incognito/private window use, recorded
   as an "Incognito" interval — only when you allow the browser
   extension in incognito. No title, domain, or URL from inside an
@@ -51,7 +54,12 @@ Records are stored only in:
   title, and audio labels or transcripts if you send them. Anyone you
   share that calendar with can read these, so keep it unshared.
 
-No data is sent to the project author or to any third-party server.
+The Android app also reads your calendar, sleep, photos, calls and steps
+to show a daily report. These are read on the phone and never uploaded.
+
+No data is sent to the project author or to any third-party server, with
+one exception: to name a new place, the Android app sends its coordinates
+once to Android's address lookup, run by Google.
 The Google Calendar integration uses OAuth with the
 `calendar.events.owned` scope to write to calendars you own; the
 refresh token is stored as a secret in your own Cloudflare Worker.

@@ -45,6 +45,8 @@ class MainActivityTest {
             lastSuccessMs = System.currentTimeMillis()
         }
         ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(5_000) { compose.onAllNodesWithTextCount("【質問など】") == 1 }
+            compose.onNodeWithText("スマホ").performClick()
             compose.waitUntil(5_000) { compose.onAllNodesWithTextCount("スマホを使っていた時間") == 1 }
             compose.onNodeWithText("今日").assertExists()
         }

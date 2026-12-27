@@ -17,7 +17,7 @@ data class Play(
     val open: Boolean,
 )
 
-/** Titles waiting to be sent. Android keeps no history of these. */
+/** Titles played in the last days. Android keeps no history of these. */
 class PlayStore(context: Context, name: String? = "plays.db") :
     SQLiteOpenHelper(context, name, null, 1) {
 
@@ -70,8 +70,14 @@ class PlayStore(context: Context, name: String? = "plays.db") :
         }
         writableDatabase.execSQL(
             "DELETE FROM plays WHERE open = 0 AND end_ms < ? AND (unsent = 0 OR end_ms - start_ms < ?)",
-            arrayOf<Any>(nowMs - RESUME_MS, MIN_PLAY_MS))
+            arrayOf<Any>(nowMs - KEEP_MS, MIN_PLAY_MS))
     }
+
+    /** What was playing between two moments, cut to them. */
+    @Synchronized
+    fun during(startMs: Long, endMs: Long): List<Play> =
+        query("end_ms > ? AND start_ms < ? ORDER BY start_ms", "$startMs", "$endMs")
+            .map { it.copy(startMs = maxOf(it.startMs, startMs), endMs = minOf(it.endMs, endMs)) }
 
     private fun latest(packageName: String) =
         query("package = ? ORDER BY start_ms DESC LIMIT 1", packageName).firstOrNull()
@@ -100,6 +106,9 @@ class PlayStore(context: Context, name: String? = "plays.db") :
     companion object {
         private const val RESUME_MS = 60_000L
         private const val MIN_PLAY_MS = 5_000L
+
+        /** As long as Android keeps app use: the diary shows both. */
+        private const val KEEP_MS = 8 * 86_400_000L
 
         @Volatile private var instance: PlayStore? = null
         fun get(context: Context) = instance ?: synchronized(this) {

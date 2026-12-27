@@ -812,3 +812,33 @@ test('a bare label is not a purpose', () => {
     titles: ['document:', '配色を直して']});
   assert.match(summary, /Airo — 配色を直して$/);
 });
+
+test('a journey reads as 外出, 着いた and 帰宅', () => {
+  const t0 = Date.parse('2026-12-17T12:10:00+09:00');
+  const block = (title, place, minutes) => ({app: '移動', title, start_ms: t0,
+    end_ms: t0 + minutes * 60_000, cluster: 'Other', place: {state: 'move',
+      leave_ms: t0, arrive_ms: t0 + minutes * 60_000, ...place}});
+  const out = eventBodyForBlock('android', '2026-12-17', block('家 → 大学',
+      {from: '家', to: '大学', from_home: true, to_home: false,
+        transport: '乗り物30分'}, 45));
+  assert.equal(out.summary, '12:10–12:55（45分）移動 家 → 大学');
+  assert.match(out.description, /12:10 外出\n12:55 大学に着いた\n乗り物30分/);
+  const back = eventBodyForBlock('android', '2026-12-17', block('大学 → 家',
+      {from: '大学', to: '家', from_home: false, to_home: true}, 50));
+  assert.match(back.description, /12:10 大学を出た\n13:00 帰宅/);
+  const still = eventBodyForBlock('android', '2026-12-17', {...block('外出中',
+      {from: '家', to: null, from_home: true}, 20), place: {state: 'move',
+    from: '家', to: null, from_home: true, leave_ms: t0, arrive_ms: null}});
+  assert.equal(still.summary, '12:10–12:30（20分）外出中');
+});
+
+test('phone use inside a stay does not cut the stay short', () => {
+  const t0 = Date.parse('2026-12-17T13:00:00+09:00');
+  const h = 3600_000;
+  const [stay, use] = displayTimes([
+    {app: '滞在', start_ms: t0, end_ms: t0 + 5 * h, place: {state: 'stay'}},
+    {app: 'Edge', start_ms: t0 + h, end_ms: t0 + 2 * h},
+  ], {singleLine: true});
+  assert.equal(stay.display_end_ms, t0 + 5 * h);
+  assert.equal(use.display_start_ms, t0 + h);
+});

@@ -1447,3 +1447,47 @@ test('collector names become reading names; bare desktop is no block',
       assert.deepEqual(blocks.map((b) => b.app),
           ['Unity', 'Visual Studio Code', 'Microsoft Edge', '記録除外']);
     });
+
+test('places: leaving opens a journey, arriving closes it, home is no block', () => {
+  const at = (min, type, title, meta = {}) => ({start_ms: T0 + min * MIN,
+    end_ms: T0 + min * MIN, kind: 'event', source: 'place', title,
+    meta: {event_type: type, ...meta}});
+  const window = {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 1440 * MIN};
+  const summary = (events, options = window) =>
+    makeBlocks(events, options).blocks.map((b) =>
+      [(b.start_ms - T0) / MIN, (b.end_ms - T0) / MIN, b.app, b.title]);
+  const home = {home: true};
+  const day = [
+    at(730, 'place_leave', '家', home),
+    at(775, 'place_arrive', '大学', {transport: '乗り物30分・徒歩12分'}),
+    at(1090, 'place_leave', '大学'), at(1140, 'place_arrive', '家', home),
+    at(1200, 'place_leave', '家', home), at(1225, 'place_arrive', '家', home),
+  ];
+  assert.deepEqual(summary(day), [
+    [730, 775, '移動', '家 → 大学'], [775, 1090, '滞在', '大学'],
+    [1090, 1140, '移動', '大学 → 家'], [1200, 1225, '移動', '外出'],
+  ]);
+  // Still out: 外出中 until the run, and the same calendar key later.
+  assert.deepEqual(summary(day.slice(0, 1), {...window, nowMs: T0 + 760 * MIN,
+    windowEndMs: T0 + 760 * MIN}), [[730, 760, '移動', '外出中']]);
+  // Out overnight: the stay is shared by the two days.
+  assert.deepEqual(summary([at(-90, 'place_arrive', '宿'),
+    at(600, 'place_leave', '宿')]).slice(0, 1), [[0, 600, '滞在', '宿']]);
+  // A leave seen first still says where the day began.
+  assert.deepEqual(summary([at(600, 'place_leave', '宿')])[0],
+      [0, 600, '滞在', '宿']);
+  // Being out is neither phone use nor proof of recording.
+  const {coverage} = makeBlocks(day, window);
+  assert.equal(coverage.active_ms, 0);
+  assert.equal(coverage.recorded_span_ms, 0);
+});
+
+test('places and notes leave the phone\'s own blocks alone', () => {
+  const use = {source: 'pc-agent', kind: 'foreground', app: 'Edge',
+    start_ms: T0, end_ms: T0 + 30 * MIN, input_active: true};
+  const {blocks} = makeBlocks([use, {source: 'note', kind: 'event',
+    title: '感じたこと', start_ms: T0 + MIN, end_ms: T0 + MIN, meta: {}}],
+  {windowStartMs: T0, windowEndMs: T0 + 60 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Edge']);
+});

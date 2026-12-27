@@ -24,8 +24,8 @@ android {
         applicationId = "io.github.fialuxe.activitylog"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     signingConfigs {
@@ -76,6 +76,13 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.11.0")
+    implementation("com.google.android.gms:play-services-location:21.4.0")
+    implementation("com.google.android.gms:play-services-fitness:21.3.0")
+
+    constraints {
+        // Play services would bring 1.0, which mishandles permission results.
+        implementation("androidx.fragment:fragment:1.8.9")
+    }
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("androidx.test:core:1.7.0")

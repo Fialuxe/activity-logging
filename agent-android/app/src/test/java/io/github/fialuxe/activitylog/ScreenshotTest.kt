@@ -3,6 +3,8 @@
 
 package io.github.fialuxe.activitylog
 
+import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
@@ -10,9 +12,15 @@ import com.github.takahirom.roborazzi.captureRoboImage
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
+import io.github.fialuxe.activitylog.ui.DiaryActions
+import io.github.fialuxe.activitylog.ui.DiaryScreen
+import io.github.fialuxe.activitylog.ui.DiaryState
+import io.github.fialuxe.activitylog.ui.Extra
+import io.github.fialuxe.activitylog.ui.Frame
 import io.github.fialuxe.activitylog.ui.Notice
 import io.github.fialuxe.activitylog.ui.SettingsScreen
 import io.github.fialuxe.activitylog.ui.SettingsState
+import io.github.fialuxe.activitylog.ui.Tab
 import java.time.LocalDate
 import java.time.ZoneId
 import org.junit.Rule
@@ -23,7 +31,7 @@ import org.robolectric.annotation.Config
 
 /** Draws the screens with an invented day. Saved to app/build/screens. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "ja-w411dp-h1080dp-420dpi")
+@Config(sdk = [36], qualifiers = "ja-w411dp-h1420dp-420dpi")
 class ScreenshotTest {
     @get:Rule val compose = createComposeRule()
 
@@ -55,24 +63,71 @@ class ScreenshotTest {
         date, if (nowMinute < 1440) date else date.plusDays(1), start + nowMinute * 60_000L, day(nowMinute),
         lastSentMs = start + (nowMinute - 12) * 60_000L, notice = notice)
 
-    @Test fun fullDay() = shoot("day") { DayScreen(state(1440), {}, {}, {}) }
+    @Test fun fullDay() = shoot("day") { Phone { DayScreen(state(1440), {}, {}) } }
 
-    @Test fun fullDayDark() = shoot("day-dark", dark = true) { DayScreen(state(1440), {}, {}, {}) }
+    @Test fun fullDayDark() = shoot("day-dark", dark = true) { Phone { DayScreen(state(1440), {}, {}) } }
 
     @Test fun afternoonWithNotice() = shoot("today") {
-        DayScreen(state(980, Notice("mac-home から26時間以上届いていません", null)), {}, {}, {})
+        Phone { DayScreen(state(980, Notice("mac-home から26時間以上届いていません", null)), {}, {}) }
     }
 
     @Test @Config(qualifiers = "ja-w360dp-h720dp-420dpi", fontScale = 1.3f)
-    fun smallPhoneLargeText() = shoot("small") { DayScreen(state(1440), {}, {}, {}) }
+    fun smallPhoneLargeText() = shoot("small") { Phone { DayScreen(state(1440), {}, {}) } }
 
     @Test fun firstRun() = shoot("settings") {
-        SettingsScreen(SettingsState(false, false, "", "android", false), {}, {}, {}, { _, _, _ -> }, {})
+        SettingsScreen(SettingsState(false, false, extras(false), null, "", "android", false), {}, {}, {}, {}, { _, _, _ -> }, {})
     }
 
     @Test fun connectedDark() = shoot("settings-dark", dark = true) {
         SettingsScreen(
-            SettingsState(true, true, "https://activity-log.example.workers.dev", "android", true, result = "つながりました" to true),
-            {}, {}, {}, { _, _, _ -> }, {})
+            SettingsState(true, true, extras(true), "設定済み。引っ越したら、新しい家で押してください。", "https://activity-log.example.workers.dev", "android", true, result = "つながりました" to true),
+            {}, {}, {}, {}, { _, _, _ -> }, {})
+    }
+
+    @Test fun writtenDay() = shoot("diary") { Written(diary()) }
+
+    @Test fun diaryDark() = shoot("diary-dark", dark = true) { Written(diary()) }
+
+    @Test fun emptyDiary() = shoot("diary-empty") { Written(diaryOf(date, start, start + 86_400_000L, Traces())) }
+
+    @Test @Config(qualifiers = "ja-w360dp-h720dp-420dpi", fontScale = 1.3f)
+    fun smallDiary() = shoot("diary-small") { Written(diary()) }
+
+    @Composable private fun Phone(content: @Composable () -> Unit) = Frame(Tab.PHONE, {}, {}, content)
+
+    @Composable private fun Written(diary: Diary) = Frame(Tab.DIARY, {}, {}) {
+        DiaryScreen(DiaryState(date, date.plusDays(1), diary), DiaryActions(thumbnail = { uri ->
+            Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(uri.toString().toLong().toInt()) }
+        }))
+    }
+
+    private fun extras(allowed: Boolean) = listOf(
+        "外出・移動・帰宅" to "「常に許可」を選んでください。サーバーへ送るのは場所の名前だけで、座標は送りません。",
+        "予定・睡眠・PC" to "スマホに同期しているカレンダーから読みます。", "歩数と移動手段" to "Androidが数えた値を読みます。",
+        "写真" to "その日に撮った写真を並べます。送りません。", "通話" to "30秒以上の通話の相手と長さです。送りません。",
+    ).map { (name, why) -> Extra(name, why, allowed) {} }
+
+    private fun diary(): Diary {
+        fun at(hhmm: Int) = start + (hhmm / 100 * 60 + hhmm % 100) * 60_000L
+        val home = Place(1, "家", 0.0, 0.0, home = true)
+        val campus = Place(2, "大学", 1.0, 1.0)
+        val colours = listOf(0xFF8FA7B8, 0xFFC98F6B, 0xFF6F8B6A, 0xFFD8C39A)
+        return diaryOf(date, start, start + 86_400_000L, Traces(
+            calendar = listOf(
+                CalendarEntry("Sleep", at(150), at(912), description = "Asleep: 6h 58m"),
+                CalendarEntry("研究室ミーティング", at(1300), at(1400))),
+            moves = listOf(
+                Move(start - 9_000_000, true, home), Move(at(1142), false, home), Move(at(1231), true, campus),
+                Move(at(1805), false, campus), Move(at(1858), true, home)),
+            modes = listOf(ModeChange(at(1142), Mode.WALK), ModeChange(at(1155), Mode.VEHICLE), ModeChange(at(1223), Mode.WALK)),
+            notes = listOf(
+                Note(1, at(1010), NoteKind.DID, "朝食。時間がなくて軽く"),
+                Note(2, at(1430), NoteKind.GOOD, "先に結論から話したら、10分早く終わった"),
+                Note(3, at(1640), NoteKind.FIX, "通知を見たあと、戻るのに20分かかった"),
+                Note(4, at(2130), NoteKind.FEEL, "帰り道の空気が冷たくて、頭がすっきりした。歩く日はよく書ける。"),
+                Note(5, at(2140), NoteKind.ASK, "午後の集中を、朝と同じにするには？")),
+            photos = colours.mapIndexed { index, colour -> Photo(at(1818) + index * 60_000L, Uri.parse("$colour")) },
+            plays = listOf(Play("p", "Morning Session", at(900), at(930), false)),
+            steps = 7412, phone = day(1440)))
     }
 }
