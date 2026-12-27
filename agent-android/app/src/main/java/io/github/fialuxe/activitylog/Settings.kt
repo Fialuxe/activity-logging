@@ -20,6 +20,9 @@ class Settings(context: Context) {
     /** Why the last attempt failed, or empty. */
     var lastError by text("last_error")
 
+    /** Setup hints the owner has waved away, by name. */
+    var dismissed by text("dismissed")
+
     val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
 
     private fun text(key: String, default: String = "") = Pref(

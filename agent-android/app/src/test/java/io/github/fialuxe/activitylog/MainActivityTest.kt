@@ -46,6 +46,10 @@ class MainActivityTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             compose.waitUntil(5_000) { compose.onAllNodesWithTextCount("【質問など】") == 1 }
+            // A diary nothing may fill says so, until told not to.
+            compose.onNodeWithText("まだ読めないもの：外出・移動・帰宅、予定・睡眠・PC、歩数と移動手段、写真、通話").assertExists()
+            compose.onNodeWithText("今後は出さない").performClick()
+            compose.waitUntil(5_000) { compose.onAllNodesWithTextCount("許可する") == 0 }
             compose.onNodeWithText("スマホ").performClick()
             compose.waitUntil(5_000) { compose.onAllNodesWithTextCount("スマホを使っていた時間") == 1 }
             compose.onNodeWithText("今日").assertExists()

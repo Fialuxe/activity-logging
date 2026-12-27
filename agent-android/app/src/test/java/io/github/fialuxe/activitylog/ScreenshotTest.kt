@@ -20,6 +20,7 @@ import io.github.fialuxe.activitylog.ui.Frame
 import io.github.fialuxe.activitylog.ui.Notice
 import io.github.fialuxe.activitylog.ui.SettingsScreen
 import io.github.fialuxe.activitylog.ui.SettingsState
+import io.github.fialuxe.activitylog.ui.Setup
 import io.github.fialuxe.activitylog.ui.Tab
 import java.time.LocalDate
 import java.time.ZoneId
@@ -88,15 +89,19 @@ class ScreenshotTest {
 
     @Test fun diaryDark() = shoot("diary-dark", dark = true) { Written(diary()) }
 
-    @Test fun emptyDiary() = shoot("diary-empty") { Written(diaryOf(date, start, start + 86_400_000L, Traces())) }
+    @Test fun emptyDiary() = shoot("diary-empty") { 
+        Written(
+            diaryOf(date, start, start + 86_400_000L, Traces()),
+            Setup("日報を埋めるには、許可が要ります", "まだ読めないもの：外出・移動・帰宅、予定・睡眠・PC、歩数と移動手段、写真、通話", "許可する", {}, {}))
+    }
 
     @Test @Config(qualifiers = "ja-w360dp-h720dp-420dpi", fontScale = 1.3f)
     fun smallDiary() = shoot("diary-small") { Written(diary()) }
 
     @Composable private fun Phone(content: @Composable () -> Unit) = Frame(Tab.PHONE, {}, {}, content)
 
-    @Composable private fun Written(diary: Diary) = Frame(Tab.DIARY, {}, {}) {
-        DiaryScreen(DiaryState(date, date.plusDays(1), diary), DiaryActions(thumbnail = { uri ->
+    @Composable private fun Written(diary: Diary, setup: Setup? = null) = Frame(Tab.DIARY, {}, {}) {
+        DiaryScreen(DiaryState(date, date.plusDays(1), diary, setup = setup), DiaryActions(thumbnail = { uri ->
             Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(uri.toString().toLong().toInt()) }
         }))
     }

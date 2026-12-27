@@ -36,6 +36,7 @@ import io.github.fialuxe.activitylog.ui.Frame
 import io.github.fialuxe.activitylog.ui.Notice
 import io.github.fialuxe.activitylog.ui.SettingsScreen
 import io.github.fialuxe.activitylog.ui.SettingsState
+import io.github.fialuxe.activitylog.ui.Setup
 import io.github.fialuxe.activitylog.ui.Tab
 import java.io.IOException
 import java.time.LocalDate
@@ -64,17 +65,25 @@ class MainActivity : ComponentActivity() {
     private val traces by lazy { TraceReader(applicationContext) }
     private var tab by mutableStateOf(Tab.DIARY)
     private var diary by mutableStateOf<Diary?>(null)
+    private var calendars by mutableStateOf(emptyList<String>())
+    private var home by mutableStateOf<Place?>(null)
     private var copied by mutableStateOf(false)
     private var writing by mutableStateOf(false)
-    private val askOne = registerForActivityResult(ActivityResultContracts.RequestPermission()) { load() }
-    private val askLocation = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        // Android asks for "always" separately, and only after "while in use".
-        if (allowed(permission.ACCESS_FINE_LOCATION)) askAlways.launch(permission.ACCESS_BACKGROUND_LOCATION)
+    private val ask = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { answers ->
+        load()
+        when {
+            // Android asks for "always" separately, and only after "while in use".
+            answers[permission.ACCESS_FINE_LOCATION] == true -> askAlways.launch(permission.ACCESS_BACKGROUND_LOCATION)
+            // Refused before, Android no longer shows its question: only the app's own page can change it.
+            answers.isNotEmpty() && answers.none { it.value || shouldShowRequestPermissionRationale(it.key) } -> openAppInfo()
+        }
     }
     private val askAlways = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) lifecycleScope.launch {
             withContext(Dispatchers.IO) { PlaceWatch.get(applicationContext).refresh() }
             load()
+        } else if (!shouldShowRequestPermissionRationale(permission.ACCESS_BACKGROUND_LOCATION)) {
+            openAppInfo()
         }
     }
 
@@ -97,7 +106,7 @@ class MainActivity : ComponentActivity() {
                     Frame(tab, onTab = ::show, onSettings = { inSettings = true }) {
                         when (tab) {
                             Tab.DIARY -> DiaryScreen(
-                                DiaryState(date, LocalDate.now(), diary, notice(), copied), actions, focusNote = writing)
+                                DiaryState(date, LocalDate.now(), diary, notice(others = false), setup(), copied), actions, focusNote = writing)
                             Tab.PHONE -> DayScreen(dayState(), onDate = ::go, onSend = ::send)
                         }
                     }
@@ -202,20 +211,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun askForLocation() =
-        askLocation.launch(arrayOf(permission.ACCESS_FINE_LOCATION, permission.ACCESS_COARSE_LOCATION))
+        ask.launch(arrayOf(permission.ACCESS_FINE_LOCATION, permission.ACCESS_COARSE_LOCATION))
 
     private fun extras(): List<Extra> {
         fun one(name: String, why: String, permission: String) =
-            Extra(name, why, allowed(permission)) { if (allowed(permission)) openAppInfo() else askOne.launch(permission) }
+            Extra(name, why, allowed(permission)) { if (allowed(permission)) openAppInfo() else ask.launch(arrayOf(permission)) }
         return listOf(
             Extra(
                 "外出・移動・帰宅", "「常に許可」を選んでください。サーバーへ送るのは場所の名前だけで、座標は送りません。",
                 PlaceWatch.get(this).canWatch(),
             ) { if (PlaceWatch.get(this).canWatch()) openAppInfo() else askForLocation() },
-            one("予定・睡眠・PC", "スマホに同期しているカレンダーから読みます。", permission.READ_CALENDAR),
+            one("予定・睡眠・PC", if (calendars.isEmpty()) "スマホに同期しているカレンダーから読みます。" else
+                "読めているカレンダー：${calendars.joinToString("、")}", permission.READ_CALENDAR),
             one("歩数と移動手段", "Androidが数えた値を読みます。", permission.ACTIVITY_RECOGNITION),
             one("写真", "その日に撮った写真を並べます。送りません。", TraceReader.PHOTOS),
             one("通話", "30秒以上の通話の相手と長さです。送りません。", permission.READ_CALL_LOG))
+    }
+
+    /** Without these the diary stays almost empty, and nothing else would say why. */
+    private fun setup(): Setup? {
+        if (nowMs == 0L) return null
+        fun dismiss(hint: String) = { settings.dismissed += " $hint"; load() }
+        val missing = if ("permissions" in settings.dismissed) emptyList() else extras().filterNot { it.allowed }
+        if (missing.isNotEmpty()) return Setup(
+            "日報を埋めるには、許可が要ります", "まだ読めないもの：${missing.joinToString("、") { it.name }}",
+            "許可する", ::askForMissing, dismiss("permissions"))
+        if (home == null && PlaceWatch.get(this).canWatch() && "home" !in settings.dismissed) return Setup(
+            "家の場所を教えてください", "家にいるときに押すと、外出と帰宅の記録が始まります。", "ここを家にする", ::setHome, dismiss("home"))
+        return null
+    }
+
+    private fun askForMissing() {
+        val missing = listOf(
+            permission.READ_CALENDAR, permission.ACTIVITY_RECOGNITION, TraceReader.PHOTOS, permission.READ_CALL_LOG,
+            permission.ACCESS_FINE_LOCATION, permission.ACCESS_COARSE_LOCATION).filterNot(::allowed)
+        if (missing.isNotEmpty()) ask.launch(missing.toTypedArray()) else askForLocation()
     }
 
     private fun openAppInfo() = open(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, ownPackage())
@@ -235,7 +265,11 @@ class MainActivity : ComponentActivity() {
                 night = dayOf(events, start - LOOKBACK_MS, end, nowMs, ::labelOf).sessions
                 dayOf(events, start, end, nowMs, ::labelOf)
             }
-            diary = withContext(Dispatchers.IO) { writeDiary(target, day, night) }
+            diary = withContext(Dispatchers.IO) {
+                calendars = traces.calendarNames()
+                home = store.places().firstOrNull { it.home }
+                writeDiary(target, day, night)
+            }
         }
     }
 
@@ -304,10 +338,11 @@ class MainActivity : ComponentActivity() {
 
     private fun dayState() = DayState(
         date = date, today = LocalDate.now(), nowMs = nowMs, day = day,
-        lastSentMs = settings.lastSuccessMs, sending = sending, notice = notice())
+        lastSentMs = settings.lastSuccessMs, sending = sending, notice = notice(others = true))
 
-    private fun notice(): Notice? {
-        val silent = status?.silentDevices.orEmpty() - settings.device
+    /** [others]: whether to speak of devices other than this phone. */
+    private fun notice(others: Boolean): Notice? {
+        val silent = if (!others) emptyList() else status?.silentDevices.orEmpty() - settings.device
         return when {
             sending -> null
             !usage.hasAccess() -> Notice("使ったアプリを読む許可がありません", "設定") { inSettings = true }
@@ -324,7 +359,7 @@ class MainActivity : ComponentActivity() {
         titlesAllowed = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(ComponentName(this, PlaybackListener::class.java)),
         extras = if (nowMs > 0) extras() else emptyList(),
-        home = store.places().firstOrNull { it.home }?.let { "設定済み。引っ越したら、新しい家で押してください。" },
+        home = home?.let { "設定済み。引っ越したら、新しい家で押してください。" },
         endpoint = settings.endpoint, device = settings.device, hasToken = settings.token.isNotEmpty(),
         checking = checking, result = saved)
 

@@ -70,11 +70,15 @@ import io.github.fialuxe.activitylog.Where
 import io.github.fialuxe.activitylog.hhmm
 import java.time.LocalDate
 
+/** What still keeps the diary from filling itself in. */
+data class Setup(val title: String, val text: String, val action: String, val onAction: () -> Unit, val onDismiss: () -> Unit)
+
 data class DiaryState(
     val date: LocalDate,
     val today: LocalDate,
     val diary: Diary?,
     val notice: Notice? = null,
+    val setup: Setup? = null,
     val copied: Boolean = false,
 )
 
@@ -104,6 +108,7 @@ fun DiaryScreen(state: DiaryState, actions: DiaryActions, focusNote: Boolean = f
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             DateBar(state.date, state.today, DIARY_DAYS, actions.onDate)
             state.notice?.let { NoticeBar(it) }
+            state.setup?.let { SetupCard(it) }
             val diary = state.diary
             if (diary != null) {
                 for (event in diary.allDay) {
@@ -143,6 +148,26 @@ fun DiaryScreen(state: DiaryState, actions: DiaryActions, focusNote: Boolean = f
         Edit(
             "この場所の名前", place.name, remove = null,
             save = { actions.onRename(place, it); naming = null }, close = { naming = null })
+    }
+}
+
+@Composable
+private fun SetupCard(setup: Setup) {
+    Column(
+        Modifier.fillMaxWidth().padding(top = 4.dp).clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp),
+    ) {
+        Text(setup.title, fontSize = 17.sp, lineHeight = 25.sp)
+        Text(
+            setup.text, Modifier.padding(top = 4.dp, bottom = 8.dp), fontSize = 14.sp, lineHeight = 21.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(setup.onAction, Modifier.heightIn(min = 48.dp)) { Text(setup.action) }
+            TextButton(setup.onDismiss, Modifier.padding(start = 8.dp)) {
+                Text("今後は出さない", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 

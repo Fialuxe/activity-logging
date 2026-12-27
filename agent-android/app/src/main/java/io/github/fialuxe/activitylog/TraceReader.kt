@@ -48,6 +48,15 @@ class TraceReader(private val context: Context) {
         }.filter { !it.allDay || it.covers(startMs) }
     }
 
+    /** Names of the calendars this phone keeps in sync: the only ones readable here. */
+    fun calendarNames(): List<String> {
+        if (!context.allowed(READ_CALENDAR)) return emptyList()
+        return rows(
+            Calendars.CONTENT_URI, arrayOf(Calendars.CALENDAR_DISPLAY_NAME), "${Calendars.SYNC_EVENTS} = 1",
+            order = Calendars.CALENDAR_DISPLAY_NAME,
+        ) { it.getString(0).orEmpty() }.filter { it.isNotBlank() }.distinct()
+    }
+
     /** All-day events are kept in UTC, so yesterday's reaches into a Japanese morning. */
     private fun CalendarEntry.covers(startMs: Long): Boolean {
         val date = Instant.ofEpochMilli(startMs).atZone(ZoneId.systemDefault()).toLocalDate()
