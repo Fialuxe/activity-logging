@@ -139,7 +139,7 @@ Recording everything only works because the data is yours:
 
 | Layer | Component | Role |
 |---|---|---|
-| Base+Detail | ScreenTime Bridge (Android) | Phone app sessions, same-day and daily, plus heartbeat; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
+| Base+Detail | [`agent-android/`](agent-android/README.md) | Phone app use read from Android's own history every three hours, nothing resident; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
 | Base | [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, window title, idle, lock; launchd |
 | Base | [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app, window title, idle; autostart |
 | Detail | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3: domains, audible flag, exclusion list |
@@ -167,7 +167,7 @@ npx wrangler deploy
 # 2. Base layer, one agent per device (config in each README):
 #    macOS:   agent-mac/README.md
 #    Windows: agent-windows/README.md
-#    Android: ScreenTime Bridge
+#    Android: agent-android/README.md
 
 # 3. Detail layer, where you want it:
 #    browser-extension/README.md · claude-hooks/README.md
@@ -201,6 +201,7 @@ and ambient sound on the same timeline as everything else.
 - Component READMEs: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
   [agent-mac](agent-mac/README.md) ·
+  [agent-android](agent-android/README.md) ·
   [browser-extension](browser-extension/README.md) ·
   [claude-hooks](claude-hooks/README.md)
 
@@ -214,6 +215,7 @@ before submitting:
 - `node --test` in `worker/` and in `browser-extension/`
 - `go test ./...` in `agent-windows/`
 - `swift test` in `agent-mac/`
+- `./gradlew :app:testDebugUnitTest` in `agent-android/`
 - `python3 -m unittest` in `claude-hooks/` and in `prototype/`
 
 ## License

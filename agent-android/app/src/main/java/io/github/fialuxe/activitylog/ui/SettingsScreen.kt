@@ -1,0 +1,129 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
+package io.github.fialuxe.activitylog.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+data class SettingsState(
+    val usageAllowed: Boolean,
+    val titlesAllowed: Boolean,
+    val endpoint: String,
+    val device: String,
+    val hasToken: Boolean,
+    val checking: Boolean = false,
+    /** Result of the last save: what happened, and whether it worked. */
+    val result: Pair<String, Boolean>? = null,
+)
+
+@Composable
+fun SettingsScreen(
+    state: SettingsState,
+    onUsage: () -> Unit,
+    onTitles: () -> Unit,
+    onAppInfo: () -> Unit,
+    onSave: (endpoint: String, device: String, token: String) -> Unit,
+    onBack: () -> Unit,
+) {
+    var endpoint by rememberSaveable { mutableStateOf(state.endpoint) }
+    var device by rememberSaveable { mutableStateOf(state.device) }
+    var token by rememberSaveable { mutableStateOf("") }
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .safeDrawingPadding()
+            .padding(horizontal = 20.dp),
+    ) {
+        TextButton(onBack, Modifier.padding(top = 4.dp).offset(x = (-12).dp)) { Text("‹ 戻る") }
+        Heading("記録")
+        Permission("使ったアプリと時間", "記録に必要です。", state.usageAllowed, onUsage)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Permission(
+            "再生中のタイトル", "動画や音楽の題名を残します。許可の名前は「通知へのアクセス」ですが、通知は受け取りません。",
+            state.titlesAllowed, onTitles)
+        if (!state.usageAllowed || !state.titlesAllowed) {
+            Text(
+                "スイッチが押せないときは、アプリ情報を開き、右上のメニューから「制限付き設定を許可」を選んでください。",
+                Modifier.padding(top = 4.dp), fontSize = 13.sp, lineHeight = 19.sp, color = quiet)
+            TextButton(onAppInfo, Modifier.offset(x = (-12).dp)) { Text("アプリ情報を開く") }
+        }
+
+        Heading("送り先")
+        OutlinedTextField(
+            endpoint, { endpoint = it }, Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("サーバーのURL") }, placeholder = { Text("activity-log.○○.workers.dev") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            device, { device = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("この端末の名前") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            token, { token = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("書き込みトークン") },
+            placeholder = { Text(if (state.hasToken) "保存済み（変えるときだけ入力）" else "") },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false))
+        Button(
+            { onSave(endpoint, device, token) }, Modifier.fillMaxWidth().padding(top = 16.dp).height(48.dp),
+            enabled = !state.checking && endpoint.isNotBlank() && device.isNotBlank() &&
+                (state.hasToken || token.isNotBlank()),
+        ) { Text(if (state.checking) "確かめています" else "保存してつなぐ") }
+        state.result?.let { (text, ok) ->
+            Text(
+                if (ok) "✓ $text" else "! $text", Modifier.padding(top = 12.dp), fontSize = 14.sp,
+                color = if (ok) MaterialTheme.colorScheme.onSurface else LocalInks.current.attention)
+        }
+
+        Text(
+            "送信は約3時間おきです。その間このアプリは動きません。アプリの利用はAndroidが覚えていて、送るときにまとめて読みます。",
+            Modifier.padding(vertical = 28.dp), fontSize = 13.sp, lineHeight = 20.sp, color = quiet)
+    }
+}
+
+@Composable
+private fun Heading(text: String) =
+    Text(text, Modifier.padding(top = 20.dp, bottom = 10.dp), fontSize = 22.sp, fontWeight = FontWeight.Bold)
+
+@Composable
+private fun Permission(name: String, why: String, allowed: Boolean, onOpen: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(name, fontSize = 16.sp)
+            Text(why, fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onOpen, Modifier.offset(x = 12.dp)) { Text(if (allowed) "✓ 許可済み" else "許可する") }
+    }
+}

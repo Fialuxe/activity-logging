@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Four hours of a day: threads where the phone was in use. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#7C93FF" android:pathData="M32,37h20v6h-20z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M57,37h19v6h-19z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M32,47h8v6h-8z" />
+    <path android:fillColor="#3FB37F" android:pathData="M45,57h31v6h-31z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M32,67h26v6h-26z" />
+    <path android:fillColor="#F28B82" android:pathData="M63,67h13v6h-13z" />
+</vector>

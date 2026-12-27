@@ -902,3 +902,43 @@ test('catch-up: records that arrive after their day was written are ' +
   assert.equal(caughtUp.devices['win-home'].block_count, 2);
   assert.equal((await at('2026-12-18T12:45:00+09:00')).date, '2026-12-18');
 });
+
+test('records of the Android agent become one phone day', async () => {
+  // Field for field what agent-android's Server.kt sends.
+  const env = makeEnv();
+  const t0 = Date.parse('2026-12-17T21:00:00+09:00');
+  const event = (min, type, pkg, app, genre) => ({
+    source: 'screentime-bridge', kind: 'event',
+    start_ms: t0 + min * MIN, end_ms: t0 + min * MIN,
+    ...(app ? {app} : {}), ...(pkg ? {title: pkg} : {}),
+    idempotency_key: `android:${t0 + min * MIN}:${type}:${pkg || ''}`,
+    meta: {event_type: type, ...(pkg ? {package: pkg} : {}),
+      ...(genre ? {genre} : {})},
+  });
+  const edge = ['com.microsoft.emmx', 'Edge'];
+  const self = ['io.github.fialuxe.activitylog', '活動ログ'];
+  const records = [
+    event(0, 'keyguard_hidden'),
+    event(0, 'activity_resumed', ...edge),
+    event(40, 'activity_paused', ...edge),
+    event(40, 'activity_resumed', ...self),
+    event(50, 'screen_non_interactive'),
+    {source: 'screentime-bridge', kind: 'foreground',
+      start_ms: t0 + 5 * MIN, end_ms: t0 + 30 * MIN, app: 'Edge',
+      title: '動画', passive: true, input_active: false,
+      idempotency_key: `android:${t0 + 5 * MIN}:play:${edge[0]}`,
+      meta: {source: 'media-session', package: edge[0]}},
+  ];
+  const {status, json} = await callJson(env, '/ingest', {
+    method: 'POST', token: ANDROID_TOKEN,
+    body: {device: 'android', sent_at: Date.now(), records},
+  });
+  assert.equal(status, 200);
+  assert.equal(json.inserted, records.length);
+  const {json: day} = await callJson(env,
+      '/blocks?device=android&date=2026-12-17', {token: READ_TOKEN});
+  // The agent itself, left open and untouched, is not use.
+  assert.deepEqual(day.blocks.map((b) => [b.app, b.span_ms / MIN]),
+      [['Edge', 40]]);
+  assert.deepEqual(day.blocks[0].media_titles, ['動画']);
+});

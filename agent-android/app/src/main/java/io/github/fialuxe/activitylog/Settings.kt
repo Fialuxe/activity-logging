@@ -1,0 +1,45 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
+package io.github.fialuxe.activitylog
+
+import android.content.Context
+
+/** Where to send, and how far sending has got. Kept in app-private storage. */
+class Settings(context: Context) {
+    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    var endpoint by text("endpoint")
+    var device by text("device", "android")
+    var token by text("token")
+
+    /** Events before this moment are on the server. */
+    var sentThroughMs by number("sent_through_ms")
+    var lastSuccessMs by number("last_success_ms")
+
+    /** Why the last attempt failed, or empty. */
+    var lastError by text("last_error")
+
+    val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
+
+    private fun text(key: String, default: String = "") = Pref(
+        { prefs.getString(key, default)!! }, { prefs.edit().putString(key, it).apply() })
+
+    private fun number(key: String) = Pref(
+        { prefs.getLong(key, 0) }, { prefs.edit().putLong(key, it).apply() })
+
+    private class Pref<T>(private val read: () -> T, private val write: (T) -> Unit) {
+        operator fun getValue(owner: Any, property: kotlin.reflect.KProperty<*>) = read()
+        operator fun setValue(owner: Any, property: kotlin.reflect.KProperty<*>, value: T) = write(value)
+    }
+
+    companion object {
+        /** Accepts what people paste: spaces, a trailing slash, no scheme. Null if not HTTPS. */
+        fun cleanEndpoint(input: String): String? {
+            val text = input.trim().trimEnd('/')
+            val url = if ("://" in text) text else "https://$text"
+            val host = url.removePrefix("https://")
+            return url.takeIf { it.startsWith("https://") && host.contains('.') && host.none(Char::isWhitespace) }
+        }
+    }
+}

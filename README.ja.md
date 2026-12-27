@@ -129,7 +129,7 @@ D1に残り、ブロック化はサーバー側で再計算される。アルゴ
 
 | 層 | コンポーネント | 役割 |
 |---|---|---|
-| 基盤＋詳細 | ScreenTime Bridge（Android） | スマホのアプリ別セッション。当日分＋日次、heartbeat付き。再生中はメディアセッションのタイトルと再生アプリも記録（通知へのアクセス許可が一回必要。通知自体は読まない） |
+| 基盤＋詳細 | [`agent-android/`](agent-android/README.md) | スマホのアプリ利用。Android自身の履歴を約3時間おきに読み、常駐しない。再生中はメディアセッションのタイトルと再生アプリも記録（通知へのアクセス許可が一回必要。通知自体は読まない） |
 | 基盤 | [`agent-mac/`](agent-mac/README.md) | Swiftエージェント。最前面アプリ、タイトル、idle、ロック。launchd |
 | 基盤 | [`agent-windows/`](agent-windows/README.md) | Go単一exe。前面アプリ、タイトル、idle。自動起動 |
 | 詳細 | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3。ドメイン、再生中フラグ、除外リスト |
@@ -155,7 +155,7 @@ npx wrangler deploy
 # 2. 基盤層を端末ごとに1つ（configは各README参照）:
 #    macOS:   agent-mac/README.md
 #    Windows: agent-windows/README.md
-#    Android: ScreenTime Bridge
+#    Android: agent-android/README.md
 
 # 3. 詳細層を、欲しいところに:
 #    browser-extension/README.md · claude-hooks/README.md
@@ -188,6 +188,7 @@ span/active分離を含むブロック化、カバレッジ、差分Calendar
 - コンポーネントREADME: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
   [agent-mac](agent-mac/README.md) ·
+  [agent-android](agent-android/README.md) ·
   [browser-extension](browser-extension/README.md) ·
   [claude-hooks](claude-hooks/README.md)
 
@@ -200,6 +201,7 @@ Swift、Python）のGoogleスタイルガイドに従い、コメント様式と
 - `worker/` と `browser-extension/` で `node --test`
 - `agent-windows/` で `go test ./...`
 - `agent-mac/` で `swift test`
+- `agent-android/` で `./gradlew :app:testDebugUnitTest`
 - `claude-hooks/` と `prototype/` で `python3 -m unittest`
 
 ## ライセンス

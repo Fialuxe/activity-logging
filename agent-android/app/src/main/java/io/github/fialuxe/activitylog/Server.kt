@@ -1,0 +1,90 @@
+// Copyright 2026 Fialuxe
+// SPDX-License-Identifier: Apache-2.0
+
+package io.github.fialuxe.activitylog
+
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** The server answered, but not with success. */
+class ServerException(val status: Int) : IOException("HTTP $status")
+
+data class ServerStatus(val silentDevices: List<String>, val calendarEnabled: Boolean)
+
+/** The Worker, seen with this phone's write token. */
+class Server(private val endpoint: String, private val device: String, private val token: String) {
+
+    fun ingest(records: List<JSONObject>) {
+        post("/ingest", JSONObject().put("records", JSONArray(records)))
+    }
+
+    fun heartbeat() {
+        post("/heartbeat", JSONObject())
+    }
+
+    fun status(): ServerStatus {
+        val json = call("/status?device=" + URLEncoder.encode(device, "UTF-8"), null)
+        val silent = json.optJSONArray("silent_devices") ?: JSONArray()
+        return ServerStatus(
+            silentDevices = List(silent.length()) { silent.getString(it) },
+            calendarEnabled = json.optJSONObject("calendar")?.optBoolean("enabled") ?: false)
+    }
+
+    private fun post(path: String, body: JSONObject) =
+        call(path, body.put("device", device).put("sent_at", System.currentTimeMillis()))
+
+    private fun call(path: String, body: JSONObject?): JSONObject {
+        val connection = URL(endpoint + path).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 30_000
+        connection.instanceFollowRedirects = false // The token goes to one host only.
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        if (body != null) {
+            val bytes = body.toString().toByteArray()
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setFixedLengthStreamingMode(bytes.size)
+            connection.outputStream.use { it.write(bytes) }
+        }
+        val status = connection.responseCode
+        if (status != 200) {
+            connection.errorStream?.close()
+            throw ServerException(status)
+        }
+        // Reading to the end lets the next request reuse this connection.
+        return JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+    }
+}
+
+private const val SOURCE = "screentime-bridge" // The Worker's name for the phone collector.
+
+fun PhoneEvent.toRecord(device: String, app: AppInfo?): JSONObject = JSONObject()
+    .put("source", SOURCE)
+    .put("kind", "event")
+    .put("start_ms", atMs)
+    .put("end_ms", atMs)
+    .putOpt("app", app?.label)
+    .putOpt("title", packageName)
+    .put("idempotency_key", "$device:$atMs:${type.wireName}:${packageName.orEmpty()}")
+    .put("meta", JSONObject()
+        .put("event_type", type.wireName)
+        .putOpt("package", packageName)
+        // Only an opening app carries it; the Worker reads it there.
+        .putOpt("genre", app?.genre?.takeIf { type == EventType.RESUMED }))
+
+fun Play.toRecord(device: String, app: AppInfo): JSONObject = JSONObject()
+    .put("source", SOURCE)
+    .put("kind", "foreground")
+    .put("start_ms", startMs)
+    .put("end_ms", endMs)
+    .put("app", app.label)
+    .put("title", title)
+    .put("passive", true)
+    .put("input_active", false)
+    // No end time in the key: a later, longer version replaces this one.
+    .put("idempotency_key", "$device:$startMs:play:$packageName")
+    .put("meta", JSONObject().put("source", "media-session").put("package", packageName))

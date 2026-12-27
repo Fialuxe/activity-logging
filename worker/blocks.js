@@ -214,7 +214,8 @@ function isSystemIntrusion(r, opts) {
 }
 
 /**
- * The collector's own app (ScreenTime Bridge): left in the
+ * The collector's own app (agent-android, or ScreenTime Bridge before
+ * it): left in the
  * foreground with the screen on and no interaction, it is not
  * use — it is the measuring instrument sitting there
  * (2026-12-19: 6min block, zero user_interaction events, ended
@@ -226,7 +227,8 @@ function isSystemIntrusion(r, opts) {
 function isIdleSelfApp(r) {
   const pkg = r.meta && typeof r.meta.package === 'string' ?
       r.meta.package : null;
-  if (pkg !== 'jp.mu.screentimebridge' &&
+  if (pkg !== 'io.github.fialuxe.activitylog' &&
+      pkg !== 'jp.mu.screentimebridge' &&
       r.app !== 'ScreenTime Bridge') return false;
   const interactions = (r.meta && r.meta.interactions) || 0;
   return interactions === 0 && r.input_active !== true ||
