@@ -568,7 +568,7 @@ Claude Code records carry meta.context (cwd, substantive prompt heads capped 12,
 
 ## Raw-leaning architecture (2026-12-18)
 
-Takuma approved: send near-raw signals, decide server-side, while
+The owner approved: send near-raw signals, decide server-side, while
 judgement is still moving. ScreenTime Bridge v2.1 sends
 kind="event" point records (activity resumed/paused/stopped,
 screen interactive/non-interactive, keyguard shown/hidden, user
@@ -593,7 +593,7 @@ and reports are kept.
 
 ## 4-calendar paradigm (2026-12-19)
 
-Takuma: balance between aimless and purposeful smartphone use,
+The owner: balance between aimless and purposeful smartphone use,
 without fine detail. At most four calendars: スマホ利用 (long
 generic bars, detail timeline in description), 適切な利用
 (appropriate highlighted), 不適切な利用 (inappropriate marked),
@@ -609,13 +609,13 @@ interaction count does not imply purpose (games interact
 constantly), so it is not a classification input. Appropriate
 defaults: calendar/scheduling, messaging <=60min, docs/idea
 inventory, input/learning (productivity genre). Bumble is not
-decrease and Muse is not appropriate-by-list in Takuma's
+decrease and Muse is not appropriate-by-list in the owner's
 preset; lists are the owner's, changeable quickly from the
 phone because they change quickly.
 
 ## Revert to per-item + cluster colour (2026-12-19)
 
-Takuma: persona/4-calendar duplication reverted. Competitors keep
+The owner: persona/4-calendar duplication reverted. Competitors keep
 one timeline; judgement is colour/score, intervention separate.
 Phone blocks are per-item (per app), active >=3min (media-title
 exempt), single smartphone timeline + PC. Four clusters are a
@@ -660,3 +660,68 @@ erase the alternation:
   (counted in sessionizeEvents) + heartbeat fragments as the
   legacy proxy (rapid unlock-reply-lock). Document apps
   (Drive/Docs/Gmail) are not messaging and get no exception.
+
+## 日の境界・メモ・遅れて届く記録（2026-12-28）
+
+本番のカレンダーを見て直した点と、その判断。
+
+- 日付をまたぐブロックは0時で分ける。以前は前日と当日の両方に全長
+  で書かれ、同じ予定が2件並んでいた（23:41–00:07など）。
+- 前夜から続く画面OFFは、翌日の既知の空白として引き継ぐ。
+- 予定の枠は題名の時刻と一致させる。どちらも秒を切り捨てる。
+- 同じ再生の途切れが5分以内なら、説明では1行にする。
+- メモは消さない。ブロックが動けば一緒に移し、統合されれば追記し、
+  行き先がなければ予定ごと残す。
+- 除外に一致した区間は中身を捨てて時間だけ残す。除外リストが壊れて
+  いるときは保存しない。
+- 確定後に届いた記録は、12:30と12:45の実行が7日前まで拾い直す。
+- idempotency_keyは端末ごとに閉じる。他端末の記録は上書きできない。
+- 外出と予定場所からの離席は、端末の利用時間に数えない。
+
+## Androidエージェントを作り直す（2026-12-28）
+
+ScreenTime Bridgeのソースが見つからず、電池と画面にも不満があったため、
+`agent-android/` をゼロから作った。レコードのsourceは互換のため
+`screentime-bridge` のままである。
+
+- 履歴の保管はAndroidに任せ、アプリは前回送信分の続きだけを約3時間おきに
+  読む。常駐サービス、ポーリング、WakeLockは持たない。遅れて届いた分は
+  12:30と12:45の実行が拾うので、頻繁に送る必要がない。
+- 判定はサーバーに置いたまま。アプリの画面は同じイベントから前景の規則
+  だけを使って描くので、カレンダーと数分ずれることがある。
+- 流したまま眠った再生も、スマホを使っていた時間に数える（所有者の判断）。
+
+## 場所と日報（2026-12-28）
+
+家を出たら外出、目的地に着いたらそこまでを移動、家の範囲に入ったら帰宅、
+という所有者の決まりを実装した。
+
+- 端末は「場所に居る」「移動中」の2状態だけを持ち、出入りの時刻と場所の名前を
+  点の記録（source `place`）で送る。区間への組み立てはWorkerが行う。
+  外出中と移動は同じアプリ名「移動」にし、着いたあとに同じ予定を書き換える。
+- 家に居る時間は予定にしない。滞在と移動は、端末の利用時間にも記録率にも
+  数えない。スマホの1列表示からも外し、利用の予定で短く切られないようにした。
+- 日報は端末の中だけで組み立てる。書式は所有者が使っているもの（`HHMM 内容`、
+  【思ったこと・感じたこと】、【質問など】）に合わせた。機械が拾った事実は
+  薄く、本人の言葉は濃く描く。
+- ひとことはsource `note` としてWorkerにも残すが、予定は作らない。
+- カレンダーへの反映は1日2回では遅く、記録が届いていないように見えた。毎時20分に、
+  新しい記録が届いているときだけその日の分を書く（2026-12-28）。
+- 日報に使うカレンダーは所有者が選ぶ。初期値はカレンダーアプリで
+  表示しているものと、睡眠・PCの記録が入ったもの。
+- 日報の画面はそのまま原稿にする。行の修正・削除・追加はキーボードだけで行い、
+  入力欄や種類の選択、ダイアログは置かない。直した行は端末の `edits` に残り、
+  元の記録もカレンダーも変えない。場所の名前だけを直したときは場所の改名とみなす。
+- 予定はGoogle Calendar APIから読む（2026-12-28）。スマホの中の写しは、同期がオンでも
+  空のことがあった。認証は書き込みと同じものを使い、Workerの `POST /calendar` が
+  その場で読んで返し、保存しない。読めるのはスマホのトークンだけ。scopeの都合で
+  持ち主でないカレンダーは読めず、そこだけスマホの写しを使う。
+- Claude Codeは、日報では作業のまとまりごとに1行にする。同じ作業が続くあいだは1行、
+  作業が変わるか1時間以上空いたら次の行。題名の指示文は出さない。1日1行の合計では
+  いつ何をしていたかが消えた。カレンダーの予定はそのまま。
+- Claude Codeの行には、最後の返答の最初の1文（60字まで）を結果として添える。
+  AIに日報を書かせず、すでに書いた返答からhookが拾うので、トークンも人の手間も
+  増えない。返答のほかの部分は記録しない。
+- クラウドのClaude Codeにはhookを入れず、pushされたコミットから読む。環境ごとの
+  設定が要らず、件名がそのまま結果になる。1時間以内に続くコミットの間だけを
+  作業時間とし、コミットにならなかった作業は推測しない。

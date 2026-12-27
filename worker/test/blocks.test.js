@@ -10,8 +10,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
+import {eventBodyForBlock} from '../calendar.js';
 import {
-  makeBlocks, computeCoverage, phoneCalendarViews, isTrivialTitle,
+  makeBlocks, computeCoverage, isTrivialTitle,
 } from '../blocks.js';
 
 const MIN = 60_000;
@@ -988,37 +989,20 @@ test('phone single line: overlapping apps never parallel', () => {
   }
 });
 
-test('persona reverted: per-item >=3min, cluster attribute, single view', () => {
-  const persona = {enabled: true, observed: ['Slack', 'LINE'],
-    appropriate: [], decrease: ['勉強より、パパ活。']};
+test('phone blocks: per-item >=3min, cluster is an attribute', () => {
   const {blocks} = makeBlocks([
     rec(0, 5, 'Edge'), rec(6, 2, 'Gmail'), rec(9, 5, 'Slack'),
     rec(15, 5, 'LINE'), rec(21, 5, 'Mercari'),
     rec(27, 30, '勉強より、パパ活。'),
-  ], {deviceType: 'phone', persona,
-    windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
-  // Gmail 2min is below the several-minutes threshold; no
-  // persona tags, no generic bar, cluster is colour attribute.
-  assert.deepEqual(blocks.map((b) => [b.app, b.cluster, b.persona]), [
-    ['Edge', 'Internet Browsing', null],
-    ['Slack', 'Social・Work', null],
-    ['LINE', 'Personal', null],
-    ['Mercari', 'Economy', null],
-    ['勉強より、パパ活。', 'Personal', null],
+  ], {deviceType: 'phone', windowStartMs: T0, windowEndMs: T0 + 90 * MIN});
+  // Gmail 2min is below the several-minutes threshold.
+  assert.deepEqual(blocks.map((b) => [b.app, b.cluster]), [
+    ['Edge', 'Internet Browsing'],
+    ['Slack', 'Social・Work'],
+    ['LINE', 'Personal'],
+    ['Mercari', 'Economy'],
+    ['勉強より、パパ活。', 'Personal'],
   ]);
-  const views = phoneCalendarViews(blocks, persona);
-  assert.equal(views.smartphone.length, blocks.length);
-  assert.deepEqual(views.appropriate, []);
-  assert.deepEqual(views.inappropriate, []);
-});
-
-test('persona mode off by default: behaviour unchanged', () => {
-  const {blocks} = makeBlocks([
-    rec(0, 5, 'Google'), rec(6, 5, 'Settings'),
-  ], {deviceType: 'phone', windowStartMs: T0,
-    windowEndMs: T0 + 30 * MIN});
-  assert.ok(blocks.every((b) => b.persona === null));
-  assert.ok(!blocks.some((b) => b.app === 'スマホ利用'));
 });
 
 test('round-trip: Muse ⇄ Calendar alternation is one episode, ' +
@@ -1168,7 +1152,7 @@ test('audio segment attaches to activity, own block when alone', () => {
       meta: {scene: '会話', transcript: '相談', labels: []}},
     {start_ms: T0 + 60 * MIN, end_ms: T0 + 95 * MIN, app: '電車',
       title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
-      meta: {scene: '電車', transcript: '次は調布', labels: []}},
+      meta: {scene: '電車', transcript: '次は青葉町', labels: []}},
   ], {deviceType: 'phone', windowStartMs: T0,
     windowEndMs: T0 + 120 * MIN});
   assert.deepEqual(blocks.map((b) => b.app), ['Slack', '電車']);
@@ -1182,16 +1166,16 @@ test('audio v3.8 label events and transcript lines pass through', () => {
   const {blocks} = makeBlocks([
     {start_ms: T0, end_ms: T0 + 35 * MIN, app: '電車',
       title: 'アナウンス', kind: 'audio', passive: true, source: 'audio',
-      meta: {scene: '電車', transcript: '次は調布', labels: [],
+      meta: {scene: '電車', transcript: '次は青葉町', labels: [],
         speech_seconds: 12.5,
         label_events: [{start_offset_sec: 60, end_offset_sec: 300,
           label: 'Train', score: 0.9}],
-        transcript_lines: [{offset_sec: 65, text: '次は調布'}]}},
+        transcript_lines: [{offset_sec: 65, text: '次は青葉町'}]}},
   ], {deviceType: 'phone', windowStartMs: T0,
     windowEndMs: T0 + 120 * MIN});
   const audio = blocks[0].audio_segments[0];
   assert.equal(audio.label_events[0].label, 'Train');
-  assert.equal(audio.transcript_lines[0].text, '次は調布');
+  assert.equal(audio.transcript_lines[0].text, '次は青葉町');
   assert.equal(audio.speech_seconds, 12.5);
 });
 
@@ -1391,4 +1375,143 @@ test('calendar-presence never fragments: wrong kind, unknown ' +
   assert.ok(!JSON.stringify(blocks).includes('35.681236') &&
       !JSON.stringify(blocks).includes('139.767125'),
       'coordinates must not reach blocks');
+});
+
+const DAY = Date.parse('2026-12-18T00:00:00+09:00');
+const HOUR = 60 * MIN;
+const phoneEvent = (hour, type, pkg = null, app = null) => ({
+  device: 'android', source: 'screentime-bridge', kind: 'event',
+  start_ms: DAY + hour * HOUR, end_ms: DAY + hour * HOUR,
+  app, title: pkg, meta: {event_type: type, package: pkg},
+});
+
+test('a night that began before midnight is known screen-off time, ' +
+    'not an unknown blank', () => {
+  const {blocks, coverage} = makeBlocks([
+    phoneEvent(-2, 'activity_resumed', 'com.muse', 'Muse'),
+    phoneEvent(-1, 'screen_non_interactive'),
+    phoneEvent(7, 'screen_interactive'),
+    phoneEvent(7, 'activity_resumed', 'com.muse', 'Muse'),
+    phoneEvent(8, 'activity_paused', 'com.muse', 'Muse'),
+  ], {deviceType: 'phone', windowStartMs: DAY, windowEndMs: DAY + 8 * HOUR});
+  assert.equal(coverage.known_gap_ms, 7 * HOUR);
+  assert.equal(coverage.unknown_gap_ms, 0);
+  assert.equal(coverage.coverage, 1);
+  // The 22:00-23:00 use belongs to yesterday.
+  assert.deepEqual(blocks.map((b) => b.start_ms), [DAY + 7 * HOUR]);
+});
+
+test('an interval across midnight is split between the two days', () => {
+  const records = [{device: 'win-home', source: 'pc-agent',
+    kind: 'foreground', app: 'Unity.exe', input_active: true,
+    start_ms: DAY - HOUR / 2, end_ms: DAY + HOUR}];
+  const day = (startMs) => makeBlocks(records, {
+    windowStartMs: startMs, windowEndMs: startMs + 24 * HOUR}).blocks;
+  assert.deepEqual(day(DAY - 24 * HOUR).map((b) => [b.start_ms, b.end_ms]),
+      [[DAY - HOUR / 2, DAY]]);
+  assert.deepEqual(day(DAY).map((b) => [b.start_ms, b.end_ms]),
+      [[DAY, DAY + HOUR]]);
+});
+
+test('away time is not counted as device use; an unreturned leave is ' +
+    'not carried into the next day', () => {
+  const home = (hour, type) => ({device: 'android', source: 'home-presence',
+    kind: 'event', app: 'home', start_ms: DAY + hour * HOUR,
+    end_ms: DAY + hour * HOUR, meta: {event_type: type}});
+  const window = {deviceType: 'phone', windowStartMs: DAY,
+    windowEndMs: DAY + 24 * HOUR};
+  const overnight = makeBlocks([home(-3, 'home_leave'),
+    home(2, 'home_return')], window);
+  assert.deepEqual(overnight.blocks.map((b) => [b.start_ms, b.end_ms]),
+      [[DAY, DAY + 2 * HOUR]]);
+  assert.equal(overnight.coverage.active_ms, 0);
+  assert.equal(makeBlocks([home(-3, 'home_leave')], window).blocks.length, 0);
+});
+
+test('coverage does not count a gap inside a block twice', () => {
+  const {coverage} = makeBlocks([
+    rec(0, 20, 'Unity'),
+    {...rec(20, 8, null), kind: 'afk', app: null},
+    rec(28, 20, 'Unity'),
+  ], {windowStartMs: T0, windowEndMs: T0 + 96 * MIN});
+  // One 48min block, 48min unknown: half the window.
+  assert.equal(coverage.coverage, 0.5);
+});
+
+test('collector names become reading names; bare desktop is no block',
+    () => {
+      const names = ['Unity.exe', 'Code.exe', 'msedge.exe', 'excluded'];
+      const {blocks} = makeBlocks([
+        ...names.map((app, i) => rec(i * 30, 10, app)),
+        rec(130, 10, '(none)'),
+      ]);
+      assert.deepEqual(blocks.map((b) => b.app),
+          ['Unity', 'Visual Studio Code', 'Microsoft Edge', '記録除外']);
+    });
+
+test('places: leaving opens a journey, arriving closes it, home is no block', () => {
+  const at = (min, type, title, meta = {}) => ({start_ms: T0 + min * MIN,
+    end_ms: T0 + min * MIN, kind: 'event', source: 'place', title,
+    meta: {event_type: type, ...meta}});
+  const window = {deviceType: 'phone', windowStartMs: T0,
+    windowEndMs: T0 + 1440 * MIN};
+  const summary = (events, options = window) =>
+    makeBlocks(events, options).blocks.map((b) =>
+      [(b.start_ms - T0) / MIN, (b.end_ms - T0) / MIN, b.app, b.title]);
+  const home = {home: true};
+  const day = [
+    at(730, 'place_leave', '家', home),
+    at(775, 'place_arrive', '大学', {transport: '乗り物30分・徒歩12分'}),
+    at(1090, 'place_leave', '大学'), at(1140, 'place_arrive', '家', home),
+    at(1200, 'place_leave', '家', home), at(1225, 'place_arrive', '家', home),
+  ];
+  assert.deepEqual(summary(day), [
+    [730, 775, '移動', '家 → 大学'], [775, 1090, '滞在', '大学'],
+    [1090, 1140, '移動', '大学 → 家'], [1200, 1225, '移動', '外出'],
+  ]);
+  // Still out: 外出中 until the run, and the same calendar key later.
+  assert.deepEqual(summary(day.slice(0, 1), {...window, nowMs: T0 + 760 * MIN,
+    windowEndMs: T0 + 760 * MIN}), [[730, 760, '移動', '外出中']]);
+  // Out overnight: the stay is shared by the two days.
+  assert.deepEqual(summary([at(-90, 'place_arrive', '宿'),
+    at(600, 'place_leave', '宿')]).slice(0, 1), [[0, 600, '滞在', '宿']]);
+  // A leave seen first still says where the day began.
+  assert.deepEqual(summary([at(600, 'place_leave', '宿')])[0],
+      [0, 600, '滞在', '宿']);
+  // Being out is neither phone use nor proof of recording.
+  const {coverage} = makeBlocks(day, window);
+  assert.equal(coverage.active_ms, 0);
+  assert.equal(coverage.recorded_span_ms, 0);
+});
+
+test('places and notes leave the phone\'s own blocks alone', () => {
+  const use = {source: 'pc-agent', kind: 'foreground', app: 'Edge',
+    start_ms: T0, end_ms: T0 + 30 * MIN, input_active: true};
+  const {blocks} = makeBlocks([use, {source: 'note', kind: 'event',
+    title: '感じたこと', start_ms: T0 + MIN, end_ms: T0 + MIN, meta: {}}],
+  {windowStartMs: T0, windowEndMs: T0 + 60 * MIN});
+  assert.deepEqual(blocks.map((b) => b.app), ['Edge']);
+});
+
+test('a Claude Code block tells the latest result, not the first', () => {
+  const base = Date.parse('2026-12-17T09:00:00+09:00');
+  const session = (from, to, result) => ({
+    device: 'mac-home', source: 'claude-hook', kind: 'session',
+    start_ms: base + from * 60_000, end_ms: base + to * 60_000,
+    app: 'Claude Code',
+    title: '地図を直して', project: '地図', input_active: false, passive: true,
+    meta: {context: {cwd: '/Users/u/地図', prompts: ['地図を直して'],
+      ...(result ? {result} : {})}},
+  });
+  const {blocks} = makeBlocks([
+    session(0, 10, '調べました'),
+    session(11, 20, '矢印の向きを直しました'),
+    session(21, 25),
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].context.result, '矢印の向きを直しました');
+  const {description, summary} = eventBodyForBlock(
+      'mac-home', '2026-12-17', blocks[0]);
+  assert.match(description, /^09:20 結果：矢印の向きを直しました$/m);
+  assert.doesNotMatch(summary, /矢印/);
 });

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:icon="@drawable/ic_note"
+        android:shortcutId="note"
+        android:shortcutShortLabel="@string/note">
+        <intent
+            android:action="io.github.fialuxe.activitylog.NOTE"
+            android:targetClass="io.github.fialuxe.activitylog.MainActivity"
+            android:targetPackage="io.github.fialuxe.activitylog" />
+    </shortcut>
+</shortcuts>

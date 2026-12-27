@@ -1,6 +1,6 @@
 # Privacy Policy — Activity Logging Base
 
-Last updated: 2026-12-18
+Last updated: 2026-12-28
 
 [日本語](PRIVACY.ja.md)
 
@@ -20,7 +20,11 @@ metadata from your own devices:
 - idle/AFK state, lock/unlock and heartbeat (device liveness) signals;
 - project names derived from working directories, and Claude Code
   session timing (prompt timestamps and running intervals), plus
-  the first line of each prompt as the session label;
+  the first line of each prompt as the session label and the first
+  sentence (60 characters) of the last reply as its result;
+- with the Android app, if you allow it: the names of places, when you
+  arrived and left, how you travelled, and the notes you write. Your
+  coordinates are never uploaded with them;
 - the fact and duration of incognito/private window use, recorded
   as an "Incognito" interval — only when you allow the browser
   extension in incognito. No title, domain, or URL from inside an
@@ -31,7 +35,10 @@ metadata from your own devices:
 - keystrokes;
 - screenshots;
 - page body text or form input;
-- Claude Code prompt/response content beyond the first prompt line;
+- (only with `GITHUB_TOKEN` set) anything of your GitHub repositories
+  beyond the time, repository name and subject (60 characters) of
+  commits made by Claude Code cloud sessions;
+- Claude Code prompt/response content beyond those two;
 - anything viewed inside incognito/private windows (title, domain,
   URL, page content).
 
@@ -45,13 +52,23 @@ Records are stored only in:
 
 - your own Cloudflare account (Workers + D1), which you deploy and
   control; and
-- your own Google Calendar, as activity blocks (application name,
-  active time, and detour notes; window/tab title text stays in your
-  database).
+- your own Google Calendar, as activity blocks. An event can contain
+  application and site names, project names, the first line of a
+  Claude Code prompt, media titles, text derived from a window or tab
+  title, and audio labels or transcripts if you send them. Anyone you
+  share that calendar with can read these, so keep it unshared.
 
-No data is sent to the project author or to any third-party server.
+The Android app also reads your calendar, sleep, photos, calls and steps
+to show a daily report. Photos, calls and steps are read on the phone and
+never uploaded. Calendar and sleep events are read from Google Calendar
+through your own Worker, which does not store them; the phone sends it the
+calendars' ids.
+
+No data is sent to the project author or to any third-party server, with
+one exception: to name a new place, the Android app sends its coordinates
+once to Android's address lookup, run by Google.
 The Google Calendar integration uses OAuth with the
-`calendar.events.owned` scope to write to calendars you own; the
+`calendar.events.owned` scope to read and write calendars you own; the
 refresh token is stored as a secret in your own Cloudflare Worker.
 
 ## Sharing and sale
@@ -63,10 +80,11 @@ and Google) under their own policies.
 ## Access control and retention
 
 Each device uses a write-only token; a leaked device token can inject
-fake data for that device but cannot read history. A separate read
+fake data for that device but cannot read history. A phone's
+token can also read events of the calendars you own. A separate read
 token controls reading records back. You control retention: raw
 records live in your D1 database and can be deleted by you at any
-time, and calendar blocks can be deleted from your Google Calendar.
+time (raw phone events are pruned automatically after 180 days), and calendar blocks can be deleted from your Google Calendar.
 
 ## Changes
 

@@ -13,13 +13,16 @@
 朝Google Calendarを開くと、昨日がもうそこにある。ブロックとして。
 
 ```text
-00:00–08:00  睡眠
-09:00–12:00  Unity — プロジェクト作業   （中にClaude Codeセッション）
-12:20–13:00  昼食
-13:10–16:00  Unity — プロジェクト作業   （横道12分: ショッピングサイト）
-17:40–18:25  Discord
-23:10–23:40  スマホ — メルカリ、その後読書
+09:00–11:52（172分）Claude Code / my-app — 検索画面の並び順を直す
+11:55–12:20（25分）YouTube
+13:10–15:40（150分）Unity / my-game
+15:40–15:52（12分）Gmail ⇄ Slack
+23:10–23:31（21分）Edge
 ```
+
+予定を開くと、中で何をしていたかが時刻順に並び、直前の空白の理由
+も書いてある。末尾はメモ欄で、そこに書いたことは後から再計算が
+走っても消えない。
 
 誰も書き写していない。記憶から再構成もしていない。1日が進む間に、
 いつものスマホとパソコンの上で勝手に積もったものである。そして
@@ -116,8 +119,9 @@ D1に残り、ブロック化はサーバー側で再計算される。アルゴ
   捉えない。Incognito/Privateの中身は私的なままで、記録される
   のは使った事実と長さだけ。それも拡張をIncognitoで許可した場合
   のみである。URLは既定でドメインまでに落とす。
-- 除外リストに一致するレコードはingestで落ちる。除外区間は時間の
-  区間だけが残り、カバレッジは正直に保たれる。
+- 除外リストに一致したレコードは、ingestで時間の区間だけを残して
+  中身を捨てる。カレンダーには「記録除外」と出て、カバレッジは
+  正直に保たれる。リスト自体が壊れている間は何も保存しない。
 - 端末ごとに書き込み専用トークン。漏れても被害はその端末の偽
   データ注入までで、履歴は読めない。失効はsecret差し替えのみ。
 
@@ -125,7 +129,7 @@ D1に残り、ブロック化はサーバー側で再計算される。アルゴ
 
 | 層 | コンポーネント | 役割 |
 |---|---|---|
-| 基盤＋詳細 | ScreenTime Bridge（Android） | スマホのアプリ別セッション。当日分＋日次、heartbeat付き。再生中はメディアセッションのタイトルと再生アプリも記録（通知へのアクセス許可が一回必要。通知自体は読まない） |
+| 基盤＋詳細 | [`agent-android/`](agent-android/README.md) | 自動で埋まる日報（睡眠・外出・予定・写真）と自分のひとこと。スマホのアプリ利用は、Android自身の履歴を約3時間おきに読み、常駐しない。再生中はメディアセッションのタイトルと再生アプリも記録（通知へのアクセス許可が一回必要。通知自体は読まない） |
 | 基盤 | [`agent-mac/`](agent-mac/README.md) | Swiftエージェント。最前面アプリ、タイトル、idle、ロック。launchd |
 | 基盤 | [`agent-windows/`](agent-windows/README.md) | Go単一exe。前面アプリ、タイトル、idle。自動起動 |
 | 詳細 | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3。ドメイン、再生中フラグ、除外リスト |
@@ -151,7 +155,7 @@ npx wrangler deploy
 # 2. 基盤層を端末ごとに1つ（configは各README参照）:
 #    macOS:   agent-mac/README.md
 #    Windows: agent-windows/README.md
-#    Android: ScreenTime Bridge
+#    Android: agent-android/README.md
 
 # 3. 詳細層を、欲しいところに:
 #    browser-extension/README.md · claude-hooks/README.md
@@ -163,41 +167,6 @@ heartbeatが確認でき、ブロックは専用カレンダーに現れる。OA
 失効するのを避けるためである（手順は
 [`worker/README.md`](worker/README.md)）。
 
-## ペルソナモード: 4カレンダー（任意）
-
-既定ではアプリごとにブロックが出ます。ペルソナモードでは
-スマホの1日を最大4つのカレンダーで読みます。スマホ利用
-（長い汎用バー、詳細は説明のタイムライン）、適切な利用
-（ハイライト）、不適切な利用（マーク）、PCです。それぞれ
-目的ごとに表示を切り替えられます。分類は単純で、判定は
-システムではなく自分の設定です。アプリごとに適切・観察
-する・減らすの3択と、時間の長さが問題になる場合だけ上限
-（既定: 動画60分超、ゲーム20分超、目的不明のスマホ利用
-120分超。調整可能）を設定します。ジャンルはスマホ側が送る
-属性（ApplicationInfo.category）で、表示区分ではありません。
-既定で適切なのは、カレンダー・予定調整、1時間以内の連絡、
-文書・棚卸し、インプット・学習です。不適切なのは、上限を
-超えた減らす対象、長時間の動画・ゲーム、適切なものを含ま
-ない目的不明の長いスマホ利用です。
-
-適切な利用・不適切な利用カレンダーを作り、そのIDを
-`CALENDAR_IDS` の `appropriate` / `inappropriate` に
-`smartphone` / `pc` と並べて入れます。IDのないビューは
-書かずに飛ばします。`persona.example.json` をコピーして
-リストを編集し、Workerの環境変数 `PERSONA_CONFIG` に設定
-します。同梱の例は Slack と LINE を観察し、適切リストは
-空で、減らすのはゲーム1つだけです。Bumble や Muse は
-汎用のスマホ利用です。環境変数を外せば既定に戻ります。
-
-スマホからのクイック変更: ScreenTime Bridge（v2.3以降）の
-ペルソナ編集画面で、アプリを適切・観察する・減らすの
-どれかに入れ、3つの上限を調整して保存します。保存は
-`PUT /persona?device=android` で D1（`persona_configs`）に
-入り、次回のブロック計算から反映されます。端末リストが
-`PERSONA_CONFIG` より優先されます。`GET /persona` は今日の
-午後の集中（適切＋観察するアプリと12:00から今までの
-実利用）も返します。
-
 ## 現在地と、次
 
 基盤はできていて、サーバーは稼働している。ingest、死活監視、
@@ -207,7 +176,7 @@ span/active分離を含むブロック化、カバレッジ、差分Calendar
 できる状態にある。
 
 次はこの順である。最初の数日がカレンダーに残るのを見る。Unity/OS
-ログの後追い補完。分類ルールの棚卸しと保持期間プルーニング。
+ログの後追い補完。分類ルールの棚卸し。
 そして音声。声も、会話も、環境音も、他のすべてと同じタイム
 ラインの上に置いて、絵を完成させる。
 
@@ -219,6 +188,7 @@ span/active分離を含むブロック化、カバレッジ、差分Calendar
 - コンポーネントREADME: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
   [agent-mac](agent-mac/README.md) ·
+  [agent-android](agent-android/README.md) ·
   [browser-extension](browser-extension/README.md) ·
   [claude-hooks](claude-hooks/README.md)
 
@@ -231,6 +201,7 @@ Swift、Python）のGoogleスタイルガイドに従い、コメント様式と
 - `worker/` と `browser-extension/` で `node --test`
 - `agent-windows/` で `go test ./...`
 - `agent-mac/` で `swift test`
+- `agent-android/` で `./gradlew :app:testDebugUnitTest`
 - `claude-hooks/` と `prototype/` で `python3 -m unittest`
 
 ## ライセンス

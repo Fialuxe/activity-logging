@@ -1,0 +1,85 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [worker, browser-extension]
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test
+
+  windows-agent:
+    # The Win32 calls only compile and run on Windows.
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: agent-windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-windows/go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build ./...
+
+  mac-agent:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: agent-mac
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+
+  android-agent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: agent-android/app/build/screens
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [claude-hooks, scripts, prototype]
+    defaults:
+      run:
+        working-directory: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest

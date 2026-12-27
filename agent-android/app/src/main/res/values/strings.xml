@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">活動ログ</string>
+    <string name="listener_name">再生中のタイトル（通知は読みません）</string>
+    <string name="note">ひとこと</string>
+</resources>

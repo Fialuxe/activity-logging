@@ -62,7 +62,7 @@ export const DEFAULT_OPTIONS = {
   // stretches fold/merge as before. 5min matches the AFK/absorb
   // threshold already used in this pipeline.
   edgeIndependentMs: 5 * 60_000,
-  // Foreground shorter than this is not something Takuma did;
+  // Foreground shorter than this is not something the owner did;
   // it is not recorded as a block at all (2026-12-18).
   minForegroundMs: 10_000,
   // A sequence of short (< 3min each) search/browser stretches
@@ -142,6 +142,9 @@ export const DEFAULT_LAUNCHER_PACKAGES = [
 export const DEFAULT_LAUNCHER_APPS = [
   'Smart Launcher', 'Pixel Launcher', 'One UI Home', 'MIUI Home',
   'Nova Launcher', 'Lawnchair', 'Microsoft Launcher', 'Home',
+  // PC agents' marker for "no foreground window": the bare desktop is
+  // the PC's home screen, not an app called "(none)".
+  '(none)',
 ];
 
 /**
@@ -211,7 +214,8 @@ function isSystemIntrusion(r, opts) {
 }
 
 /**
- * The collector's own app (ScreenTime Bridge): left in the
+ * The collector's own app (agent-android, or ScreenTime Bridge before
+ * it): left in the
  * foreground with the screen on and no interaction, it is not
  * use — it is the measuring instrument sitting there
  * (2026-12-19: 6min block, zero user_interaction events, ended
@@ -223,7 +227,8 @@ function isSystemIntrusion(r, opts) {
 function isIdleSelfApp(r) {
   const pkg = r.meta && typeof r.meta.package === 'string' ?
       r.meta.package : null;
-  if (pkg !== 'jp.mu.screentimebridge' &&
+  if (pkg !== 'io.github.fialuxe.activitylog' &&
+      pkg !== 'jp.mu.screentimebridge' &&
       r.app !== 'ScreenTime Bridge') return false;
   const interactions = (r.meta && r.meta.interactions) || 0;
   return interactions === 0 && r.input_active !== true ||
@@ -304,6 +309,55 @@ export function isTrivialTitle(title) {
 }
 
 /**
+ * Windows executables whose file name is not the name people use.
+ * Agents send the raw exe name on purpose (section 3: names may arrive
+ * un-normalized), so the reading name is decided here and applies to
+ * stored history too. Anything unlisted just loses its ".exe".
+ */
+const EXE_NAMES = {
+  'applicationframehost': 'Windowsアプリ',
+  'chrome': 'Google Chrome',
+  'cmd': 'コマンドプロンプト',
+  'code': 'Visual Studio Code',
+  'devenv': 'Visual Studio',
+  'excel': 'Excel',
+  'explorer': 'エクスプローラー',
+  'firefox': 'Firefox',
+  'idea64': 'IntelliJ IDEA',
+  'line': 'LINE',
+  'ms-teams': 'Microsoft Teams',
+  'msedge': 'Microsoft Edge',
+  'notepad': 'メモ帳',
+  'olk': 'Outlook',
+  'outlook': 'Outlook',
+  'powerpnt': 'PowerPoint',
+  'powershell': 'PowerShell',
+  'pycharm64': 'PyCharm',
+  'rider64': 'Rider',
+  'slack': 'Slack',
+  'studio64': 'Android Studio',
+  'teams': 'Microsoft Teams',
+  'windowsterminal': 'Windows Terminal',
+  'winword': 'Word',
+};
+
+/** Reading name for time whose content the owner chose not to keep. */
+export const EXCLUDED_LABEL = '記録除外';
+
+/**
+ * Reading name for a collector's raw app name.
+ * @param {string} app
+ * @return {string}
+ */
+export function displayAppName(app) {
+  if (app === 'excluded') return EXCLUDED_LABEL;
+  const exe = app.match(/^(.+)\.exe$/i);
+  if (!exe) return app;
+  const name = exe[1].toLowerCase();
+  return Object.hasOwn(EXE_NAMES, name) ? EXE_NAMES[name] : exe[1];
+}
+
+/**
  * Normalizes one raw record, or returns null when unusable.
  * @param {!Object} r Raw record (section 3 schema).
  * @return {?Object}
@@ -326,7 +380,7 @@ function normalizeRecord(r) {
     kind: typeof r.kind === 'string' && r.kind ? r.kind : 'foreground',
     start_ms: startMs,
     end_ms: endMs,
-    app: typeof r.app === 'string' && r.app ? r.app : null,
+    app: typeof r.app === 'string' && r.app ? displayAppName(r.app) : null,
     // Trivial Claude prompt heads never reach titles/detours.
     title: typeof r.title === 'string' && r.title &&
         !(r.app === 'Claude Code' && isTrivialTitle(r.title)) ?
@@ -432,9 +486,10 @@ function mergeAllowed(gapMs, gapKind, opts) {
  * heads, files), validated and capped. Legacy tools/commands in
  * stored records are dropped here and never displayed.
  * @param {!Object} meta
+ * @param {number=} endMs When the record ended.
  * @return {?Object}
  */
-function contextFromMeta(meta) {
+function contextFromMeta(meta, endMs = 0) {
   const c = meta && meta.context;
   if (!c || typeof c !== 'object') return null;
   const strings = (v, cap) => Array.isArray(v) ?
@@ -450,8 +505,13 @@ function contextFromMeta(meta) {
         c.prompt_count : null,
     files: strings(c.files, 20),
   };
+  // What came of it: the first sentence of Claude's last reply.
+  if (typeof c.result === 'string' && c.result) {
+    context.result = c.result.slice(0, 80);
+    context.result_ms = endMs;
+  }
   return (context.cwd || context.prompts.length ||
-      context.files.length) ?
+      context.files.length || context.result) ?
       context : null;
 }
 
@@ -460,6 +520,10 @@ function mergeContext(dst, src) {
   if (!src) return dst;
   if (!dst) return src;
   if (!dst.cwd) dst.cwd = src.cwd;
+  if (src.result && !(dst.result_ms > src.result_ms)) {
+    dst.result = src.result;
+    dst.result_ms = src.result_ms;
+  }
   for (const key of ['prompts', 'files']) {
     for (const item of src[key] || []) {
       if (!dst[key].includes(item)) dst[key].push(item);
@@ -521,7 +585,7 @@ function segmentFrom(r) {
     passive: r.passive || r.app === 'Claude Code',
     meta: r.meta,
     genre: genreFromMeta(r.meta),
-    context: contextFromMeta(r.meta),
+    context: contextFromMeta(r.meta, r.end_ms),
     intervals: [[r.start_ms, r.end_ms]],
     flood_ms: 0,
     detours: [],
@@ -1669,7 +1733,7 @@ function timelineFor(seg) {
 
 
 /**
- * Four display clusters (2026-12-19, Takuma): Internet Browsing,
+ * Four display clusters (2026-12-19, the owner): Internet Browsing,
  * Social・Work, Personal (LINE/Bumble...), Economy. Cluster is a
  * colour/attribute only — blocks stay per-item (per app), titles
  * stay app names. Simulation on 2026-12-17/18 vs 15-minute
@@ -1679,7 +1743,7 @@ function timelineFor(seg) {
  */
 export const CLUSTERS = [
   ['Economy', /mercari|amazon|paypay|bank|money|rakuten|shopping|wallet|finance|証券|銀行|メルカリ/i],
-  ['Personal', /line|bumble|messenger|instagram|whatsapp|telegram|勉強より|game|ゲーム|spotify|youtube|netflix|twitch/i],
+  ['Personal', /\bline\b|bumble|messenger|instagram|whatsapp|telegram|勉強より|game|ゲーム|spotify|youtube|netflix|twitch/i],
   ['Social・Work', /slack|gmail|docs|drive|calendar|discord|teams|zoom|muse|claude|notion|outlook|mail|カレンダー/i],
   ['Internet Browsing', /edge|chrome|google|firefox|browser|search|safari/i],
 ];
@@ -1691,33 +1755,6 @@ export function clusterFor(seg) {
   }
   return 'Other';
 }
-
-/**
- * Persona / 4-calendar paradigm (REVERTED 2026-12-19: persona
- * mode and 4-calendar duplication removed at Takuma's direction;
- * classification below is retained only for afternoon-focus
- * compatibility and no longer affects calendar blocks.
- *
- * Former paradigm: (2026-12-19, opt-in): the phone
- * day is written to up to three calendars plus PC — スマホ利用
- * (long generic bars, detail timeline inside), 適切な利用
- * (appropriate actions highlighted), 不適切な利用 (inappropriate
- * use marked), PC (existing). Classification is simple and the
- * owner's own setting, not a system judgement: per app/genre a
- * 3-choice list (適切 appropriate / 観察 observed / 減らしたい
- * decrease; legacy increase = appropriate) plus a duration
- * threshold only where duration is the problem (video >60min,
- * game >20min by default, adjustable). Appropriate by default:
- * calendar/scheduling, messaging within an hour, docs/idea
- * inventory, input/learning. Inappropriate: decrease-list use
- * past its genre threshold, long video/game past threshold, and
- * aimless long スマホ利用 stretches with nothing appropriate
- * inside. Lists come from PERSONA_CONFIG JSON (Worker env), the
- * device's stored config, or options.persona. Disabled unless
- * enabled:true, so default behaviour is unchanged.
- */
-export const DEFAULT_THRESHOLDS = {videoMin: 60, gameMin: 20,
-  genericMin: 120};
 
 const GENRE_HEURISTICS = [
   [/youtube|netflix|prime video|twitch|hulu|disney|動画/i, 'video'],
@@ -1744,146 +1781,6 @@ export function genreFor(seg) {
   }
   if ((seg.media_titles || []).length) return 'video';
   return null;
-}
-
-function personaHit(seg, list) {
-  const names = [seg.app, ...(seg.apps || [])]
-      .filter(Boolean).map((n) => n.toLowerCase());
-  return (list || []).some((entry) =>
-    names.some((n) => n.includes(String(entry).toLowerCase())));
-}
-
-function thresholdsFor(persona) {
-  return {...DEFAULT_THRESHOLDS, ...((persona && persona.thresholds) || {})};
-}
-
-/**
- * Classifies one phone block: 'appropriate' | 'inappropriate' |
- * 'observed' | 'generic' (neutral), or null when persona is off.
- * @param {!Object} seg Segment or block (active_ms or intervals).
- * @param {?Object} persona
- * @return {?string}
- */
-export function personaTagFor(seg, persona) {
-  if (!persona || !persona.enabled) return null;
-  const active = seg.active_ms ?? activeMs(seg);
-  const genre = genreFor(seg);
-  const th = thresholdsFor(persona);
-  const appropriateList = persona.appropriate || persona.increase;
-  if (personaHit(seg, appropriateList)) return 'appropriate';
-  const overGenre = (genre === 'video' && active > th.videoMin * 60_000) ||
-      (genre === 'game' && active > th.gameMin * 60_000);
-  if (personaHit(seg, persona.decrease)) {
-    // Duration is the problem for decrease apps with a genre
-    // threshold: a short game is observed, a long one marked.
-    if ((genre === 'video' || genre === 'game') && !overGenre) {
-      return 'observed';
-    }
-    return 'inappropriate';
-  }
-  if (overGenre) return 'inappropriate';
-  if (personaHit(seg, persona.observed)) return 'observed';
-  // Appropriate defaults: scheduling, docs/idea inventory,
-  // input/learning, and messaging of appropriate duration.
-  if (genre === 'productivity') return 'appropriate';
-  if (genre === 'social' && active <= 60 * 60_000) return 'appropriate';
-  return 'generic';
-}
-
-function applyPersona(blocks, opts) {
-  // Reverted 2026-12-19: persona never tags calendar blocks.
-  for (const block of blocks) block.persona = null;
-  return blocks;
-}
-
-/**
- * The three phone calendar views of the 4-calendar paradigm.
- * smartphone: every phone block merged into long スマホ利用 bars
- * across short gaps, constituents as the detail timeline.
- * appropriate / inappropriate: the classified subsets, kept as
- * their own highlighted/marked blocks. An aimless long bar
- * (active >= genericMin with nothing appropriate or already
- * marked inside) is also marked inappropriate as a whole.
- * @param {!Array<!Object>} blocks Final blocks (toBlock shape).
- * @param {?Object} persona
- * @return {{smartphone: !Array<!Object>, appropriate: !Array<!Object>,
- *     inappropriate: !Array<!Object>}}
- */
-export function phoneCalendarViews(blocks, persona) {
-  const sorted = [...blocks].sort((a, b) => a.start_ms - b.start_ms);
-  // Reverted 2026-12-19: single smartphone timeline, no views.
-  if (true) {
-    return {smartphone: sorted, appropriate: [], inappropriate: []};
-  }
-  const gapMs = persona.genericGapMs ?? 15 * 60_000;
-  const label = persona.genericLabel || 'スマホ利用';
-  const th = thresholdsFor(persona);
-  const bars = [];
-  for (const block of sorted) {
-    const prev = bars[bars.length - 1];
-    if (prev && block.start_ms - prev.end_ms <= gapMs) {
-      prev.end_ms = Math.max(prev.end_ms, block.end_ms);
-      prev.span_ms = prev.end_ms - prev.start_ms;
-      prev.active_ms += block.active_ms;
-      prev.detours.push(...timelineEntriesOf(block));
-      prev.apps = [...new Set([...prev.apps,
-        ...(block.apps || [block.app])].filter(Boolean))];
-      prev._tags.push(block.persona);
-      prev._appropriateMs += block.persona === 'appropriate' ?
-          block.active_ms : 0;
-    } else {
-      bars.push({
-        ...block,
-        app: label,
-        apps: block.apps || [block.app],
-        persona: 'generic',
-        genre: null,
-        title: null,
-        titles: [],
-        media_titles: [],
-        detours: timelineEntriesOf(block),
-        timeline: [],
-        _tags: [block.persona],
-        _appropriateMs: block.persona === 'appropriate' ?
-            block.active_ms : 0,
-      });
-    }
-  }
-  const appropriate = sorted.filter((b) => b.persona === 'appropriate');
-  const inappropriate = sorted.filter(
-      (b) => b.persona === 'inappropriate');
-  for (const bar of bars) {
-    bar.timeline = bar.detours
-        .sort((a, b) => (a.start_ms ?? 0) - (b.start_ms ?? 0))
-        .slice(0, 60);
-    bar.detours = [];
-    const aimless = bar.active_ms >= th.genericMin * 60_000 &&
-        bar._appropriateMs === 0 &&
-        !bar._tags.includes('inappropriate');
-    delete bar._tags;
-    delete bar._appropriateMs;
-    if (aimless) {
-      inappropriate.push({...bar, persona: 'inappropriate'});
-    }
-  }
-  inappropriate.sort((a, b) => a.start_ms - b.start_ms);
-  return {smartphone: bars, appropriate, inappropriate};
-}
-
-/** Timeline entries representing one block inside a long bar. */
-function timelineEntriesOf(block) {
-  if (block.timeline && block.timeline.length) {
-    return block.timeline.map((e) => ({...e}));
-  }
-  return [{
-    app: block.domain || block.app || '不明',
-    title: (block.media_titles || [])[0] || null,
-    start_ms: block.start_ms,
-    end_ms: block.end_ms,
-    active_ms: block.active_ms,
-    detour: false,
-    detour_candidate: false,
-  }];
 }
 
 /**
@@ -1923,7 +1820,6 @@ function toBlock(seg) {
     is_session_start: Boolean(seg.is_session_start),
     is_sphere_start: Boolean(seg.is_sphere_start),
     detour_candidate: Boolean(seg.detour_candidate),
-    persona: null,
     pattern: seg.pattern || null,
     connected_gaps: seg.connected_gaps || [],
     parallel_media: seg.parallel_media || [],
@@ -1935,9 +1831,86 @@ function toBlock(seg) {
 }
 
 /**
+ * Pairs the phone's place events into journeys and stays (source
+ * 'place': kind 'event', title = place name, meta {event_type:
+ * 'place_leave' | 'place_arrive', home, transport}). Leaving opens a
+ * journey, 外出中 until the phone settles somewhere; arriving makes it
+ * 移動. Time at home is the normal state and forms no block. No
+ * coordinates ever arrive.
+ * @param {!Array<!Object>} events Sorted; may start before the window.
+ * @param {number} windowStartMs
+ * @param {number} windowEndMs
+ * @return {!Array<!Object>} Blocks inside the window.
+ */
+function placeBlocks(events, windowStartMs, windowEndMs) {
+  const found = [];
+  const add = (startMs, endMs, title, place) => {
+    const start = Math.max(startMs, windowStartMs);
+    const end = Math.min(endMs, windowEndMs);
+    if (end - start < 60_000) return;
+    found.push({
+      app: place.state === 'move' ? '移動' : '滞在', title,
+      start_ms: start, end_ms: end, span_ms: end - start,
+      active_ms: end - start, place, cluster: 'Other',
+    });
+  };
+  // What the last event left open: a journey or a stay.
+  let open = null;
+  for (const event of events) {
+    const at = event.start_ms;
+    const name = event.title || '名前のない場所';
+    // 家 is what the app names the home, also when it was set later.
+    const home = Boolean(event.meta.home) || name === '家';
+    const type = event.meta.event_type;
+    if (type === 'place_leave') {
+      // Before the first event nothing says since when; the leave itself
+      // says the person was there.
+      const since = open?.state === 'stay' ? open.at_ms : windowStartMs;
+      if (!home && open?.state !== 'move') {
+        add(since, at, name, {state: 'stay',
+          arrive_ms: open ? open.at_ms : null, leave_ms: at});
+      }
+      open = {state: 'move', at_ms: at, name, home};
+    } else if (type === 'place_arrive') {
+      if (open?.state === 'move') {
+        const round = open.name === name;
+        add(open.at_ms, at, round ? '外出' : `${open.name} → ${name}`, {
+          state: 'move', from: open.name, to: name, from_home: open.home,
+          to_home: home, leave_ms: open.at_ms, arrive_ms: at,
+          ...(event.meta.transport ?
+            {transport: String(event.meta.transport).slice(0, 60)} : {}),
+        });
+      }
+      open = {state: 'stay', at_ms: at, name, home};
+    }
+  }
+  if (open?.state === 'move' && open.at_ms >= windowStartMs) {
+    // As with home-presence: never carried into a new day unconfirmed.
+    add(open.at_ms, windowEndMs, '外出中', {state: 'move',
+      from: open.name, to: null, from_home: open.home,
+      leave_ms: open.at_ms, arrive_ms: null});
+  } else if (open?.state === 'stay' && !open.home) {
+    add(open.at_ms, windowEndMs, open.name, {state: 'stay',
+      arrive_ms: open.at_ms, leave_ms: null});
+  }
+  return found;
+}
+
+/**
+ * Whether a block states where the person was (外出中, 予定場所 · 離席)
+ * rather than what they were using. Its length is not device use.
+ * @param {!Object} block
+ * @return {boolean}
+ */
+export function isPresenceBlock(block) {
+  return Boolean(block.home_events || block.calendar_presence ||
+      block.place);
+}
+
+/**
  * Coverage metric (section 14-1): recorded span / awake estimate.
  * The awake estimate is the window minus known sleep/afk/screen-off
- * time; gaps covered by neither blocks nor known markers are the
+ * time outside blocks; gaps covered by neither blocks nor known markers are the
  * unknown gaps whose reduction defines "all recorded".
  * @param {!Array<!Object>} blocks Final blocks (toBlock shape).
  * @param {!Array<!Object>} records Raw records (for gap markers).
@@ -1966,7 +1939,6 @@ export function computeCoverage(
   const recordedMs = unionMs(blockIntervals);
   const knownGapMs = unionMs(knownIntervals);
   const windowMs = Math.max(0, windowEndMs - windowStartMs);
-  const awakeMs = Math.max(0, windowMs - knownGapMs);
   const covered = [...blockIntervals, ...knownIntervals]
       .sort((a, b) => a[0] - b[0]);
   const gaps = [];
@@ -1982,6 +1954,11 @@ export function computeCoverage(
   }
   const unknownGapMs = gaps.reduce(
       (sum, g) => sum + (g.end_ms - g.start_ms), 0);
+  // The window is exactly recorded + known-only + unknown. A block may
+  // span a known gap (same-app merge across a short screen-off), so
+  // subtracting all known time would count that overlap twice and
+  // report better coverage than was achieved.
+  const awakeMs = recordedMs + unknownGapMs;
   const knownGaps = markers
       .map((m) => {
         const [s, e] = clip(m.start_ms, m.end_ms);
@@ -1993,7 +1970,8 @@ export function computeCoverage(
     window_end_ms: windowEndMs,
     window_ms: windowMs,
     recorded_span_ms: recordedMs,
-    active_ms: blocks.reduce((sum, b) => sum + b.active_ms, 0),
+    active_ms: blocks.filter((b) => !isPresenceBlock(b))
+        .reduce((sum, b) => sum + b.active_ms, 0),
     known_gap_ms: knownGapMs,
     awake_estimate_ms: awakeMs,
     coverage: awakeMs > 0 ? Math.min(1, recordedMs / awakeMs) : null,
@@ -2005,7 +1983,7 @@ export function computeCoverage(
 }
 
 /**
- * Raw-event sessionization (2026-12-18, Takuma approved raw-leaning
+ * Raw-event sessionization (2026-12-18, the owner approved raw-leaning
  * architecture: send near-raw signals, decide server-side).
  * Collectors may send kind='event' point records with
  * meta.event_type instead of pre-judged intervals; the server pairs
@@ -2350,7 +2328,6 @@ function calendarAbsenceBlock(leave, ret, endMs, endSource) {
     is_session_start: false,
     is_sphere_start: false,
     detour_candidate: false,
-    persona: null,
     pattern: null,
     connected_gaps: [],
     parallel_media: [],
@@ -2525,6 +2502,7 @@ function annotateClaudePoints(activity) {
         ...(merged.prompt_count ?
           {prompt_count: merged.prompt_count} : {}),
         files: merged.files,
+        ...(merged.result ? {result: merged.result} : {}),
       }};
     }
   }
@@ -2576,7 +2554,10 @@ export function makeBlocks(records, options = {}) {
   // by applyRawEvents/sessionizeEvents, so capture them first.
   const calendarEventsEarly = deduped.filter(
       (r) => r.source === 'calendar-presence');
-  const sessionized = [...applyRawEvents(deduped, rawWindowEnd)];
+  // Places say where, notes say what the owner thought; neither is use.
+  const placeEvents = deduped.filter((r) => r.source === 'place');
+  const sessionized = [...applyRawEvents(deduped.filter(
+      (r) => r.source !== 'place' && r.source !== 'note'), rawWindowEnd)];
   deduped.length = 0;
   deduped.push(...sessionized.sort((a, b) =>
     a.start_ms - b.start_ms || a.end_ms - b.end_ms));
@@ -2630,6 +2611,20 @@ export function makeBlocks(records, options = {}) {
     }
     lastForegroundBySource.set(r.source, r);
   }
+  // One block belongs to one day: an interval crossing midnight is cut
+  // at the window edge, so the two days share it instead of both
+  // showing it in full. Runs after sessionization because the state
+  // that opens a day (screen off since 23:10) is known only from
+  // events before it.
+  const clipStartMs = options.windowStartMs ?? -Infinity;
+  const clipEndMs = options.windowEndMs ?? Infinity;
+  const clipped = deduped.filter((r) => r.end_ms > r.start_ms ?
+      r.end_ms > clipStartMs && r.start_ms < clipEndMs :
+      r.start_ms >= clipStartMs && r.start_ms <= clipEndMs)
+      .map((r) => ({...r, start_ms: Math.max(r.start_ms, clipStartMs),
+        end_ms: Math.min(r.end_ms, clipEndMs)}));
+  deduped.length = 0;
+  deduped.push(...clipped);
   // Launcher = base layer: reclassify as 'home' gap markers so they
   // form no block, gaps read as home (not unknown), and merges
   // across them obey the distance cap.
@@ -2713,7 +2708,6 @@ export function makeBlocks(records, options = {}) {
       (seg.media_titles || []).length > 0 || seg.pattern ||
       seg.action_exception ||
       (seg.parallel_media || []).some((m) => m.in_title));
-    segments = applyPersona(segments, opts);
   }
   segments.sort((a, b) => a.start_ms - b.start_ms);
   segments = mergeConnectable(segments, gapMarkers, opts, activity);
@@ -2785,12 +2779,15 @@ export function makeBlocks(records, options = {}) {
       if (type === 'home_leave' && leaveMs === null) {
         leaveMs = ev.start_ms;
       } else if (type === 'home_return') {
-        away.push({start_ms: leaveMs ?? windowStart, end_ms: ev.start_ms,
+        away.push({start_ms: Math.max(leaveMs ?? windowStart, windowStart),
+          end_ms: ev.start_ms,
           leave_ms: leaveMs, return_ms: ev.start_ms});
         leaveMs = null;
       }
     }
-    if (leaveMs !== null) {
+    // A leave from before the window with no return is not carried into
+    // this day: the return may simply have been missed.
+    if (leaveMs !== null && leaveMs >= windowStart) {
       away.push({start_ms: leaveMs, end_ms: windowEnd,
         leave_ms: leaveMs, return_ms: null});
     }
@@ -2821,7 +2818,18 @@ export function makeBlocks(records, options = {}) {
     const presenceWindowEnd = options.windowEndMs ?? rawWindowEnd;
     const presence = calendarPresenceBlocks(
         calendarEventsEarly, presenceWindowEnd, opts);
-    blocks.push(...presence.blocks);
+    const inWindow = presence.blocks.filter((b) =>
+      b.end_ms > clipStartMs && b.start_ms < clipEndMs &&
+      // As with home: never extend an unreturned leave into a new day.
+      !(b.start_ms < clipStartMs &&
+        b.calendar_presence.end_source === 'window_end'));
+    for (const b of inWindow) {
+      if (b.start_ms >= clipStartMs) continue;
+      b.start_ms = clipStartMs;
+      b.start = new Date(b.start_ms).toISOString();
+      b.span_ms = b.active_ms = b.end_ms - b.start_ms;
+    }
+    blocks.push(...inWindow);
     for (const ret of presence.unpairedReturns) {
       const overlapping = blocks.filter((b) =>
         b.start_ms <= ret.at_ms && ret.at_ms <= b.end_ms);
@@ -2861,6 +2869,11 @@ export function makeBlocks(records, options = {}) {
         Math.max(...deduped.map((r) => r.end_ms)) : windowStartMs);
   const coverage = computeCoverage(
       blocks, deduped, windowStartMs, windowEndMs, opts);
+  // After coverage: being somewhere does not mean the time was recorded.
+  if (placeEvents.length) {
+    blocks.push(...placeBlocks(placeEvents, windowStartMs, windowEndMs));
+    blocks.sort((a, b) => a.start_ms - b.start_ms);
+  }
   return {blocks, coverage};
 }
 

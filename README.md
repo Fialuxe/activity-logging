@@ -14,13 +14,16 @@ Open Google Calendar in the morning and yesterday is already there,
 as blocks:
 
 ```text
-00:00–08:00  Sleep
-09:00–12:00  Unity — project work        (Claude Code session inside)
-12:20–13:00  Lunch
-13:10–16:00  Unity — project work        (12 min detour: shopping site)
-17:40–18:25  Discord
-23:10–23:40  Phone — Mercari, then reading
+09:00–11:52（172分）Claude Code / my-app — 検索画面の並び順を直す
+11:55–12:20（25分）YouTube
+13:10–15:40（150分）Unity / my-game
+15:40–15:52（12分）Gmail ⇄ Slack
+23:10–23:31（21分）Edge
 ```
+
+Open one and the description says what happened inside, minute by
+minute, and why the time before it is blank. There is a memo section
+at the bottom: what you type there survives every later recalculation.
 
 Nobody wrote that down. Nobody reconstructed it from memory. It
 accumulated while the day happened, on the phone and computers you
@@ -125,8 +128,9 @@ Recording everything only works because the data is yours:
   duration of its use are recorded, and only if you allow the
   extension in incognito. URLs are reduced to their domain by
   default.
-- An exclusion list drops matching records at ingest; excluded
-  intervals keep only their time span, so coverage stays honest.
+- An exclusion list strips matching records at ingest: only the time
+  span is stored, as 記録除外, so coverage stays honest. If the list
+  itself is unreadable, nothing is stored until it is fixed.
 - Per-device write-only tokens: a leaked token can inject fake data
   for that one device, but cannot read history. Revocation is
   replacing one secret.
@@ -135,7 +139,7 @@ Recording everything only works because the data is yours:
 
 | Layer | Component | Role |
 |---|---|---|
-| Base+Detail | ScreenTime Bridge (Android) | Phone app sessions, same-day and daily, plus heartbeat; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
+| Base+Detail | [`agent-android/`](agent-android/README.md) | A daily report that fills itself in (sleep, places, events, photos) plus the owner's words; phone app use read from Android's own history every three hours, nothing resident; media-session title + source app while playing (one-time notification-access grant; notifications themselves are never read) |
 | Base | [`agent-mac/`](agent-mac/README.md) | Swift agent: frontmost app, window title, idle, lock; launchd |
 | Base | [`agent-windows/`](agent-windows/README.md) | Go single exe: foreground app, window title, idle; autostart |
 | Detail | [`browser-extension/`](browser-extension/README.md) | Chrome/Edge MV3: domains, audible flag, exclusion list |
@@ -163,7 +167,7 @@ npx wrangler deploy
 # 2. Base layer, one agent per device (config in each README):
 #    macOS:   agent-mac/README.md
 #    Windows: agent-windows/README.md
-#    Android: ScreenTime Bridge
+#    Android: agent-android/README.md
 
 # 3. Detail layer, where you want it:
 #    browser-extension/README.md · claude-hooks/README.md
@@ -175,45 +179,6 @@ calendars. Publish the OAuth consent screen to production before
 consenting, so the refresh token does not expire after 7 days
 ([`worker/README.md`](worker/README.md) walks through it).
 
-## Persona mode: the 4-calendar paradigm (optional)
-
-By default every app gets its own block. Persona mode reads the
-phone day as at most four calendars, each toggleable for its own
-purpose: スマホ利用 (smartphone use — long generic bars with the
-detailed timeline in the description), 適切な利用 (appropriate
-use, highlighted), 不適切な利用 (inappropriate use, marked), and
-PC. Classification is simple and yours, not a system judgement:
-per app a 3-choice list — 適切 (appropriate) / 観察する
-(observe) / 減らす (decrease) — plus a duration threshold only
-where duration is the problem (video >60min, game >20min,
-aimless smartphone stretch >120min by default; adjustable).
-Genre is an attribute sent by the phone collector
-(ApplicationInfo.category), never a display category.
-Appropriate by default: calendar/scheduling, messaging within
-an hour, docs/idea inventory, input/learning. Inappropriate:
-decrease-list use past its threshold, long video/game, and
-aimless long stretches with nothing appropriate inside.
-
-Create the 適切な利用 / 不適切な利用 calendars and add their ids
-to `CALENDAR_IDS` as `appropriate` / `inappropriate` alongside
-`smartphone` and `pc`; views without an id are skipped, never
-written to a wrong calendar. Copy `persona.example.json`, edit
-the lists, and set it as the Worker env `PERSONA_CONFIG` (JSON
-string). The shipped example observes Slack and LINE, lists
-nothing as appropriate-by-list, and decreases one game; Bumble
-and Muse are generic use. Remove the env var to return to the
-default view; records are untouched either way.
-
-Quick change from the phone: ScreenTime Bridge (v2.3+) has a
-persona editor — pick an installed app, put it in 適切 /
-観察する / 減らす, adjust the three thresholds, and save.
-Saving calls `PUT /persona?device=android` with that device's
-write token and stores the lists in D1 (`persona_configs`),
-effective from the next block computation, no redeploy. The
-stored device lists win over `PERSONA_CONFIG`. `GET /persona`
-also returns today's afternoon focus (appropriate + observed
-apps and their active time from 12:00 JST to now).
-
 ## Where it stands, and what is next
 
 The base is built and the server is live: ingest, heartbeat
@@ -223,8 +188,7 @@ phone, Mac, and Windows agents plus the browser extension and
 Claude Code hooks are ready to install.
 
 Next, in order: watch the first full days land on the calendar;
-Unity/OS log backfill; classification-rule upkeep and retention
-pruning; then audio, completing the picture — voice, conversation,
+Unity/OS log backfill; classification-rule upkeep; then audio, completing the picture — voice, conversation,
 and ambient sound on the same timeline as everything else.
 
 ## Documentation
@@ -237,6 +201,7 @@ and ambient sound on the same timeline as everything else.
 - Component READMEs: [worker](worker/README.md) ·
   [agent-windows](agent-windows/README.md) ·
   [agent-mac](agent-mac/README.md) ·
+  [agent-android](agent-android/README.md) ·
   [browser-extension](browser-extension/README.md) ·
   [claude-hooks](claude-hooks/README.md)
 
@@ -250,6 +215,7 @@ before submitting:
 - `node --test` in `worker/` and in `browser-extension/`
 - `go test ./...` in `agent-windows/`
 - `swift test` in `agent-mac/`
+- `./gradlew :app:testDebugUnitTest` in `agent-android/`
 - `python3 -m unittest` in `claude-hooks/` and in `prototype/`
 
 ## License

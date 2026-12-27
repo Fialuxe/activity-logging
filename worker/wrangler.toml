@@ -22,12 +22,15 @@ database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 # Cron triggers are UTC. Twice daily Asia/Tokyo: 00:00-00:45 JST
 # (15:00-15:45 UTC) finalizes yesterday, and 12:00-12:45 JST
-# (03:00-03:45 UTC) reflects the current morning. Split runs every
-# 15 minutes keep calendar writes at max 40 inserts per run (Workers
-# free-tier subrequest limit, DESIGN.md section 6) and catch late
-# device ingest; the handler also checks the JST time itself.
+# (03:00-03:45 UTC) reflects the current morning; its last two runs
+# go to a recent day with late records when there is one. Every other
+# hour one run at :20 brings today up to date, if records came in; the
+# one at :05 reads cloud work from GitHub (GITHUB_TOKEN). Split runs
+# keep calendar writes within the free-tier subrequest limit
+# (DESIGN.md section 6); the handler also checks the JST time itself.
 [triggers]
-crons = ["0,15,30,45 15 * * *", "0,15,30,45 3 * * *"]
+crons = ["0,15,30,45 15 * * *", "0,15,30,45 3 * * *",
+  "5,20 0-2,4-14,16-23 * * *"]
 
 [vars]
 # Non-secret configuration only. Secrets go through `wrangler secret put`.

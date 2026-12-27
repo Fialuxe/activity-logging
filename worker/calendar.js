@@ -16,14 +16,15 @@
  *   activityLogMarker   = "activity-log:{device}:{date}"
  *   activityLogBlockKey = "{device}:{date}:{start_ms}:{app}"
  * A sync lists existing events by the marker, keeps unchanged ones,
- * deletes stale/changed ones, and inserts missing ones. Re-running
- * (including the 5-minute cron split, max 40 inserts per run for the
- * Workers free-tier subrequest limit, section 6) converges instead
- * of duplicating.
+ * updates changed ones in place, deletes stale ones, and inserts
+ * missing ones. Re-running (including the 15-minute cron split, max 40
+ * inserts per run for the Workers free-tier subrequest limit,
+ * section 6) converges instead of duplicating. A memo the user typed
+ * into an event is never lost; see planCalendarSync.
  *
- * Privacy (section 14-5): the event title is the app name and the
- * description carries active time and detour notes only. Window/tab
- * title text is NOT written by default; it stays in D1.
+ * Privacy (section 14-5): PC window titles are not written; they stay
+ * in D1. What a site block was about IS written, shortened from the
+ * tab title, as are playing media titles and Claude Code prompt heads.
  */
 
 import {isTrivialTitle} from './blocks.js';
@@ -92,30 +93,15 @@ export function calendarConfig(env) {
  * @param {string} device
  * @return {?string}
  */
-export function resolveCalendarId(env, device, view = null) {
+export function resolveCalendarId(env, device) {
   const {calendarIds, deviceGroups} = calendarConfig(env);
   if (!calendarIds) return null;
-  // Phone views of the 4-calendar paradigm resolve by view key
-  // (smartphone / appropriate / inappropriate); absent keys skip
-  // that view rather than writing it to the wrong calendar.
-  if (view && view !== 'pc') {
-    return typeof calendarIds[view] === 'string' ?
-        calendarIds[view] : null;
-  }
   if (typeof calendarIds[device] === 'string') return calendarIds[device];
   const group = deviceGroups[device] ||
       (/android|phone|pixel|iphone/i.test(device) ? 'smartphone' : 'pc');
   return typeof calendarIds[group] === 'string' ? calendarIds[group] : null;
 }
 
-/**
- * Deterministic per-block key, stable across recomputation of the
- * same day so cron split runs and re-runs converge.
- * @param {string} device
- * @param {string} date "YYYY-MM-DD" (JST).
- * @param {!Object} block Block from blocks.js.
- * @return {string}
- */
 /**
  * Adult-game title masking (2026-12-19): an app/title containing
  * one of these keywords displays as ゲーム, never the actual
@@ -170,6 +156,14 @@ export function maskGameTitle(name, keywords) {
   return hit(name) ? 'ゲーム' : name;
 }
 
+/**
+ * Deterministic per-block key, stable across recomputation of the
+ * same day so cron split runs and re-runs converge.
+ * @param {string} device
+ * @param {string} date "YYYY-MM-DD" (JST).
+ * @param {!Object} block Block from blocks.js.
+ * @return {string}
+ */
 export function blockKey(device, date, block) {
   // Google Calendar stores event times at second precision, so the
   // key uses the floored start second: a millisecond-exact key can
@@ -248,12 +242,6 @@ export function withMemo(description, memo) {
   return description + '\n' + MEMO_HEADER + '\n' + (memo || '');
 }
 
-/**
- * Formats a duration as Japanese minutes for descriptions:
- * "45秒", "1分", "1.5分", "62分".
- * @param {number} ms
- * @return {string}
- */
 const TIME_JST = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Tokyo', hour: '2-digit', minute: '2-digit',
   hour12: false,
@@ -268,6 +256,12 @@ export function formatTimeJst(ms) {
   return TIME_JST.format(new Date(ms));
 }
 
+/**
+ * Formats a duration as Japanese minutes for descriptions:
+ * "45秒", "1分", "1.5分", "62分".
+ * @param {number} ms
+ * @return {string}
+ */
 export function formatDurationJa(ms) {
   if (ms < 60_000) return `${Math.round(ms / 1000)}秒`;
   const minutes = ms / 60_000;
@@ -275,17 +269,6 @@ export function formatDurationJa(ms) {
   return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}分`;
 }
 
-/**
- * Builds the Calendar event body for one block. Title = app name,
- * plus the Claude Code prompt head or the media-session playing
- * title when present (owner's choice); description = active time
- * (section 14: span alone misleads), project, detour notes,
- * marker. No other window-title text (14-5).
- * @param {string} device
- * @param {string} date
- * @param {!Object} block
- * @return {!Object}
- */
 /**
  * Google Calendar event colorId per app, so the day reads by
  * colour and does not blend into other calendars (e.g. sleep).
@@ -298,7 +281,7 @@ const APP_COLORS = [
   [/edge|chrome|firefox|safari/i, '7'],
   [/claude code/i, '6'],
   [/\bmuse\b/i, '3'],
-  [/slack|discord|teams|line/i, '10'],
+  [/slack|discord|teams|\bline\b/i, '10'],
   [/gmail|mail/i, '11'],
   [/docs|sheets|slides|drive|notion/i, '9'],
   [/youtube|netflix|prime video|twitch/i, '11'],
@@ -346,7 +329,7 @@ const IMPORTANT_DETOUR =
 /**
  * Working-directory label for the Claude Code title surface:
  * the path after "~/", so "/Users/<name>/work/app" and
- * "~/work/app" both show as "work/app" (2026-12-19, Takuma:
+ * "~/work/app" both show as "work/app" (2026-12-19, the owner:
  * ディレクトリを表面に、~/ 以降). The home directory itself
  * shows as "~". A path outside home is shown as-is.
  * @param {?string} cwd
@@ -406,7 +389,17 @@ export function titleDetailForBlock(block) {
 
 
 /**
- * Display times: rounded to minutes; blocks starting in the same
+ * Drops the seconds, as formatTimeJst does, so an event sits exactly
+ * at the times its own title states.
+ * @param {number} ms
+ * @return {number}
+ */
+function floorToMinute(ms) {
+  return Math.floor(ms / 60_000) * 60_000;
+}
+
+/**
+ * Display times: floored to minutes; blocks starting in the same
  * minute as an earlier block shift by 1-minute increments so
  * overlapping blocks (Slack/LINE at 13:00) stay visible instead
  * of stacking exactly. Deterministic order (start, app) keeps
@@ -419,26 +412,28 @@ export function displayTimes(blocks, options = {}) {
       a.start_ms - b.start_ms || (a.app || '').localeCompare(b.app || ''));
   const usedStarts = new Set();
   const out = sorted.map((block) => {
-    let start = Math.round(block.start_ms / 60_000) * 60_000;
+    let start = floorToMinute(block.start_ms);
     while (usedStarts.has(start)) start += 60_000;
     usedStarts.add(start);
-    let end = Math.round(block.end_ms / 60_000) * 60_000;
+    let end = floorToMinute(block.end_ms);
     if (end <= start) end = start + 60_000;
     return {...block, display_start_ms: start, display_end_ms: end};
   });
   if (options.singleLine) {
     // Smartphone: one column. Display spans never overlap; each
     // ends at or before the next block's display start.
-    for (let i = 0; i + 1 < out.length; i++) {
-      if (out[i].display_end_ms > out[i + 1].display_start_ms) {
-        out[i].display_end_ms = out[i + 1].display_start_ms;
+    // Where the person was runs beside it, in full.
+    const use = out.filter((block) => !block.place);
+    for (let i = 0; i + 1 < use.length; i++) {
+      if (use[i].display_end_ms > use[i + 1].display_start_ms) {
+        use[i].display_end_ms = use[i + 1].display_start_ms;
       }
-      if (out[i].display_end_ms <= out[i].display_start_ms) {
-        out[i].display_end_ms = out[i].display_start_ms + 60_000;
-        out[i + 1].display_start_ms = out[i].display_end_ms;
-        if (out[i + 1].display_end_ms <= out[i + 1].display_start_ms) {
-          out[i + 1].display_end_ms =
-              out[i + 1].display_start_ms + 60_000;
+      if (use[i].display_end_ms <= use[i].display_start_ms) {
+        use[i].display_end_ms = use[i].display_start_ms + 60_000;
+        use[i + 1].display_start_ms = use[i].display_end_ms;
+        if (use[i + 1].display_end_ms <= use[i + 1].display_start_ms) {
+          use[i + 1].display_end_ms =
+              use[i + 1].display_start_ms + 60_000;
         }
       }
     }
@@ -461,7 +456,7 @@ const GAP_LABELS = {
 };
 
 
-/** One-line format (2026-12-19, Takuma): いつ・どこ・何・
+/** One-line format (2026-12-19, the owner): いつ・どこ・何・
  * どのくらい・なぜ. `14:36–14:39（3分）GitHub /
  * activity-logging — 拡張機能の場所確認`. Purpose comes only
  * from existing context (annotation / prompt head); never
@@ -496,6 +491,8 @@ function purposeForBlock(block, allowContext = true) {
     // Tool output / commands are not purpose.
     if (/^(fatal:|error:|warning:|\$ |git |npm |node |curl )/.test(t)) continue;
     if (/^[0-9a-f]{7,}\.\.[0-9a-f]{7,}/.test(t)) continue;
+    // A bare label whose body was on the next line ("document:").
+    if (/^[^\s:：]{1,20}[:：]$/.test(t)) continue;
     return cleanText(t.replace(/^はい[、,]\s*/, ''), 44);
   }
   return null;
@@ -513,6 +510,42 @@ function browserWhat(block) {
   return cleanText(title.split(/\s*[|｜·]\s*/)[0]
       .replace(/\s+-\s+[^-]{2,30}$/, ''), 40);
 }
+
+/**
+ * "HH:MM–HH:MM", or one "HH:MM" when both fall in the same minute.
+ * @param {number} startMs
+ * @param {number} endMs
+ * @return {string}
+ */
+function formatRangeJst(startMs, endMs) {
+  const start = formatTimeJst(startMs);
+  const end = formatTimeJst(endMs);
+  return start === end ? start : `${start}–${end}`;
+}
+
+/** Interruptions shorter than this do not split one playback. */
+const PLAY_JOIN_MS = 5 * 60_000;
+
+/**
+ * Joins stretches of the same playback. Players re-announce a title on
+ * pause, seek and screen changes, which listed one video many times.
+ * @param {!Array<!Object>} plays Sorted by start_ms.
+ * @return {!Array<!Object>}
+ */
+function joinPlays(plays) {
+  const joined = [];
+  for (const play of plays) {
+    const last = joined.findLast((p) => p.title === play.title &&
+        p.app === play.app && p.parallel === play.parallel);
+    if (last && play.start_ms - last.end_ms <= PLAY_JOIN_MS) {
+      last.end_ms = Math.max(last.end_ms, play.end_ms);
+    } else {
+      joined.push({...play});
+    }
+  }
+  return joined;
+}
+
 export function blockLineForBlock(block, mask = (x) => x) {
   const app = mask(block.app || '不明');
   let where = app;
@@ -521,6 +554,10 @@ export function blockLineForBlock(block, mask = (x) => x) {
     // Absence from a scheduled event's place: the title carries
     // it ('<event_title> · 離席'), app stays 予定場所.
     where = block.title || app;
+  } else if (block.place) {
+    where = block.place.state === 'stay' || !block.place.to ||
+        block.place.from === block.place.to ?
+        block.title : `移動 ${block.title}`;
   } else if (block.app === 'Claude Code') {
     // Empty/injected titles still show the project: directory
     // basename first, project field as fallback. A generic
@@ -576,6 +613,16 @@ export function formatConfidence(confidence) {
   return null;
 }
 
+/**
+ * Builds the Calendar event body for one block. The summary is the
+ * one-line format of blockLineForBlock; the description lists what
+ * happened inside in time order, then the marker and the memo section.
+ * @param {string} device
+ * @param {string} date
+ * @param {!Object} block
+ * @param {!Object=} options {gameKeywords}
+ * @return {!Object}
+ */
 export function eventBodyForBlock(device, date, block, options = {}) {
   const gameKeywords = options.gameKeywords;
   const mask = (name) => maskGameTitle(name, gameKeywords);
@@ -592,8 +639,8 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     };
     if (presence.scheduled_start_ms != null &&
         presence.scheduled_end_ms != null) {
-      lines.push(`${formatTimeJst(presence.scheduled_start_ms)}–` +
-          `${formatTimeJst(presence.scheduled_end_ms)} 予定`);
+      lines.push(`${formatRangeJst(presence.scheduled_start_ms, presence.scheduled_end_ms)} ` +
+          `予定`);
     }
     if (presence.leave_ms != null) {
       lines.push(`${formatTimeJst(presence.leave_ms)} たぶん出た` +
@@ -625,41 +672,37 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     const duration = hours >= 1 ?
       `${Math.round(hours * 10) / 10}時間` :
       formatDurationJa(block.gap_before_ms);
-    lines.push(`${formatTimeJst(gapStart)}–` +
-        `${formatTimeJst(block.start_ms)} ` +
+    lines.push(`${formatRangeJst(gapStart, block.start_ms)} ` +
+        `` +
         `${GAP_LABELS[block.gap_before_kind] || '記録なし'}` +
         `（${duration}）`);
   }
   if (block.action_exception) {
-    lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} 操作${block.action_count}回（短いやり取り）`);
+    lines.push(`${formatRangeJst(block.start_ms, block.end_ms)} 操作${block.action_count}回（短いやり取り）`);
   }
   for (const gap of (block.connected_gaps || []).slice(0, 5)) {
-    lines.push(`${formatTimeJst(gap.start_ms)}–` +
-        `${formatTimeJst(gap.end_ms)} ` +
+    lines.push(`${formatRangeJst(gap.start_ms, gap.end_ms)} ` +
+        `` +
         `${GAP_LABELS[gap.kind] || '記録なし'}`);
   }
   if (block.pattern && block.pattern.type === 'round-trip') {
-    lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} ${block.pattern.apps.map(mask).join(' ⇄ ')}` +
+    lines.push(`${formatRangeJst(block.start_ms, block.end_ms)} ${block.pattern.apps.map(mask).join(' ⇄ ')}` +
         `（${block.pattern.switches}回切替）`);
   }
   const plays = [
     ...(block.media_plays || []).map((m) => ({...m, parallel: false})),
     ...(block.parallel_media || []).map((m) => ({...m, parallel: true})),
   ].sort((a, b) => a.start_ms - b.start_ms);
-  const seenPlays = new Set();
-  for (const media of plays) {
-    const key = `${media.start_ms}|${media.title}`;
-    if (seenPlays.has(key)) continue;
-    seenPlays.add(key);
-    lines.push(`${formatTimeJst(media.start_ms)}–` +
-        `${formatTimeJst(media.end_ms)} ` +
+  for (const media of joinPlays(plays)) {
+    lines.push(`${formatRangeJst(media.start_ms, media.end_ms)} ` +
+        `` +
         `${mask(media.app)}「${mask(media.title)}」` +
         (media.parallel ? '（並行）' : ''));
   }
   // Legacy blocks without play times still list titles.
   if (!plays.length) {
     for (const title of block.media_titles || []) {
-      lines.push(`${formatTimeJst(block.start_ms)}–${formatTimeJst(block.end_ms)} 「${mask(title)}」`);
+      lines.push(`${formatRangeJst(block.start_ms, block.end_ms)} 「${mask(title)}」`);
     }
   }
   // Constituents as a chronological mini-timeline (HH:MM App
@@ -689,7 +732,7 @@ export function eventBodyForBlock(device, date, block, options = {}) {
         candidate);
   }
   for (const ann of (block.annotations || []).slice(1)) {
-    lines.push(`${formatTimeJst(ann.start_ms ?? block.start_ms)}–${formatTimeJst(ann.end_ms ?? block.end_ms)} ${mask(ann.title)}`);
+    lines.push(`${formatRangeJst(ann.start_ms ?? block.start_ms, ann.end_ms ?? block.end_ms)} ${mask(ann.title)}`);
   }
   for (const audio of block.audio_segments || []) {
     const at = (offsetSec) =>
@@ -700,8 +743,8 @@ export function eventBodyForBlock(device, date, block, options = {}) {
       `${at(e.start_offset_sec)} ${e.label}`).join(' · ');
     const labels = labelSeq || (audio.labels || []).map((l) =>
       `${l.label} ${l.percent}%`).join(' · ');
-    lines.push(`${formatTimeJst(audio.start_ms)}–` +
-        `${formatTimeJst(audio.end_ms)} ${mask(audio.scene || '音声')}` +
+    lines.push(`${formatRangeJst(audio.start_ms, audio.end_ms)} ` +
+        `${mask(audio.scene || '音声')}` +
         (labels ? `（${labels}）` : ''));
     const transcriptLines = (audio.transcript_lines || []).slice(0, 12);
     if (transcriptLines.length) {
@@ -711,6 +754,23 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     } else if (audio.transcript) {
       lines.push(`${formatTimeJst(audio.start_ms)} ` +
           mask(cleanText(audio.transcript, 80)));
+    }
+  }
+  if (block.place) {
+    const p = block.place;
+    if (p.state === 'move') {
+      lines.push(`${formatTimeJst(p.leave_ms)} ` +
+          (p.from_home ? '外出' : `${mask(p.from)}を出た`));
+      if (p.arrive_ms !== null) {
+        lines.push(`${formatTimeJst(p.arrive_ms)} ` +
+            (p.to_home ? '帰宅' : `${mask(p.to)}に着いた`));
+      }
+      if (p.transport) lines.push(p.transport);
+    } else {
+      if (p.arrive_ms !== null) {
+        lines.push(`${formatTimeJst(p.arrive_ms)} 着いた`);
+      }
+      if (p.leave_ms !== null) lines.push(`${formatTimeJst(p.leave_ms)} 出た`);
     }
   }
   for (const he of block.home_events || []) {
@@ -727,21 +787,23 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     lines.push(`${formatTimeJst(note.at_ms)} たぶん戻った` +
         (parts.length ? `（${parts.join('、')}）` : ''));
   }
+  // Read back by the Android diary ("HH:MM 結果：").
+  if (block.app === 'Claude Code' && block.context?.result) {
+    lines.push(`${formatTimeJst(block.context.result_ms)} 結果：` +
+        mask(cleanText(block.context.result, 80)));
+  }
   for (const rel of block.related || []) {
     const proj = rel.project ? ` / ${rel.project}` : '';
-    lines.push(`${formatTimeJst(rel.start_ms ?? block.start_ms)}–${formatTimeJst(rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
+    lines.push(`${formatRangeJst(rel.start_ms ?? block.start_ms, rel.end_ms ?? block.end_ms)} ${rel.device} ${mask(rel.app)}${proj}`);
   }
-  // Time-first lines, then meta, then memo (2026-12-19, Takuma).
+  // Time-first lines, then meta, then memo (2026-12-19, the owner).
   lines.push('--', 'meta:', markerFor(device, date), '--', 'memo:',
       block.memo || '');
   // Title = dominant app name + highest-importance detail.
   const app = mask(block.app || '不明');
-  // Persona emphasis: decrease is the most visible thing on
-  // the calendar (tomato + prefix), increase is basil, generic
-  // smartphone use recedes (graphite).
   // Cluster colour (2026-12-19): judgement is an attribute,
   // not duplicated calendar events.
-  // Muse override (2026-12-19, Takuma): Muse's genre is
+  // Muse override (2026-12-19, the owner): Muse's genre is
   // mixed, so it is not the Productivity/Social・Work colour.
   // It keeps its own distinct purple (grape, as before),
   // overriding cluster colour — including round-trips such
@@ -752,26 +814,26 @@ export function eventBodyForBlock(device, date, block, options = {}) {
     {'Internet Browsing': '9',
       'Social・Work': '10', 'Personal': '4', 'Economy': '5',
       'Other': '8'}[block.cluster] || null;
-  const prefix = '';
   return {
-    summary: prefix + lines[0],
+    summary: lines[0],
     // Calendar-presence absences read as calendar (sage), not
     // the graphite Other cluster.
-    colorId: block.calendar_presence ? '2' :
+    colorId: block.calendar_presence || block.place?.state === 'stay' ?
+        '2' :
         clusterColor || colorIdForApp(block.app),
     description: lines.join('\n'),
     start: {
       dateTime: new Date(block.display_start_ms ??
-          Math.round(block.start_ms / 60_000) * 60_000).toISOString(),
+          floorToMinute(block.start_ms)).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
     end: {
       // A sub-second block still needs end after start.
       dateTime: new Date(Math.max(
           block.display_end_ms ??
-              Math.round(block.end_ms / 60_000) * 60_000,
+              floorToMinute(block.end_ms),
           (block.display_start_ms ??
-              Math.round(block.start_ms / 60_000) * 60_000) +
+              floorToMinute(block.start_ms)) +
               60_000)).toISOString(),
       timeZone: 'Asia/Tokyo',
     },
@@ -810,6 +872,47 @@ export async function getAccessToken(env, fetchFn = fetch) {
     throw new Error('google token exchange returned no access_token');
   }
   return json.access_token;
+}
+
+/**
+ * One calendar's events in a time range, as the diary needs them.
+ * All-day events span UTC midnights, as they do on Android.
+ * @param {string} calendarId
+ * @param {number} fromMs
+ * @param {number} toMs
+ * @param {string} accessToken
+ * @param {function(string, !Object=): !Promise<!Response>} fetchFn
+ * @return {!Promise<{events: (!Array<!Object>|undefined),
+ *     error: (number|undefined)}>} The HTTP status when Google refuses,
+ *     e.g. for a calendar the account does not own.
+ */
+export async function readCalendar(calendarId, fromMs, toMs, accessToken,
+    fetchFn) {
+  const params = new URLSearchParams({
+    timeMin: new Date(fromMs).toISOString(),
+    timeMax: new Date(toMs).toISOString(),
+    singleEvents: 'true',
+    maxResults: '250',
+    fields: 'items(summary,description,start,end,' +
+        'attendees(self,responseStatus))',
+  });
+  const response = await fetchFn(
+      `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
+      `/events?${params.toString()}`,
+      {headers: {authorization: 'Bearer ' + accessToken}});
+  if (!response.ok) return {error: response.status};
+  const at = (edge) => Date.parse(edge.dateTime || edge.date);
+  const events = ((await response.json()).items || [])
+      .filter((e) => e.start && e.end && !(e.attendees || []).some(
+          (a) => a.self && a.responseStatus === 'declined'))
+      .map((e) => ({
+        title: e.summary || '',
+        start_ms: at(e.start),
+        end_ms: at(e.end),
+        all_day: !e.start.dateTime,
+        description: e.description || '',
+      }));
+  return {events};
 }
 
 /**
@@ -879,42 +982,182 @@ function eventMatches(existing, desired) {
 }
 
 /**
+ * Error for a failed Calendar API call.
+ * @param {string} action
+ * @param {!Response} response
+ * @return {!Error}
+ */
+function calendarError(action, response) {
+  return new Error(`calendar ${action} failed: HTTP ${response.status}`);
+}
+
+/**
+ * Overlap of an existing event with a desired event body, in ms.
+ * @param {!Object} event
+ * @param {!Object} body
+ * @return {number}
+ */
+function eventOverlapMs(event, body) {
+  const edge = (e) => Date.parse((e && (e.dateTime || e.date)) || '');
+  return Math.min(edge(event.end), edge(body.end)) -
+      Math.max(edge(event.start), edge(body.start));
+}
+
+/**
+ * Replaces the memo section of an event body.
+ * @param {!Object} body
+ * @param {string} memo
+ * @return {!Object} New body.
+ */
+function bodyWithMemo(body, memo) {
+  if (!memo) return body;
+  const machine = body.description.slice(
+      0, body.description.indexOf('\n' + MEMO_HEADER));
+  return {...body, description: withMemo(machine, memo)};
+}
+
+/**
+ * Decides what one device-day needs, without touching the network:
+ * which events stay, change in place, go away, or are missing.
+ *
+ * The memo section is the only text in the calendar a person typed,
+ * and D1 has no copy of it, so an event carrying a memo is never
+ * simply deleted. When recomputation moves its block (the noon
+ * reflection is rewritten at midnight), the event is updated into the
+ * block that now covers most of that time; if another event already
+ * holds that block, the memo is appended there first; if nothing
+ * covers that time any more, the event stays as it is.
+ * @param {!Map<string, !Object>} desired Block key -> event body.
+ * @param {!Array<!Object>} existing Marker events of the day.
+ * @return {{kept: !Array<!Object>, updates: !Array<!Object>,
+ *     deletes: !Array<!Object>, insertKeys: !Array<string>,
+ *     orphanMemos: !Array<string>}}
+ */
+export function planCalendarSync(desired, existing) {
+  const slots = new Map(); // block key -> event that will carry it
+  const memos = new Map(); // block key -> memo text
+  const unplaced = [];
+  const place = (key, event) => {
+    slots.set(key, event);
+    memos.set(key, extractMemo(event.description));
+  };
+  for (const event of existing) {
+    const key = event.extendedProperties?.private?.activityLogBlockKey;
+    if (key && desired.has(key) && !slots.has(key)) {
+      place(key, event);
+    } else {
+      unplaced.push(event);
+    }
+  }
+  // Events written before the block key moved to second precision carry
+  // a millisecond key; their content still identifies the block.
+  const strays = [];
+  for (const event of unplaced) {
+    const memo = extractMemo(event.description);
+    const match = [...desired].find(([key, body]) => !slots.has(key) &&
+        eventMatches(event, bodyWithMemo(body, memo)));
+    if (match) place(match[0], event);
+    else strays.push(event);
+  }
+  const deletes = [];
+  const orphanMemos = [];
+  for (const event of strays) {
+    const memo = extractMemo(event.description);
+    if (!memo) {
+      deletes.push({event_id: event.id, after: null});
+      continue;
+    }
+    let bestKey = null;
+    let bestOverlap = 0;
+    for (const [key, body] of desired) {
+      const overlap = eventOverlapMs(event, body);
+      if (overlap > bestOverlap) {
+        bestKey = key;
+        bestOverlap = overlap;
+      }
+    }
+    if (bestKey === null) {
+      orphanMemos.push(event.id);
+    } else if (!slots.has(bestKey)) {
+      place(bestKey, event);
+    } else {
+      const held = memos.get(bestKey);
+      if (!held.includes(memo)) {
+        memos.set(bestKey, held ? held + '\n' + memo : memo);
+      }
+      // Deleted only once the memo is safely in the other event.
+      deletes.push({event_id: event.id, after: bestKey});
+    }
+  }
+  const kept = [];
+  const updates = [];
+  for (const [key, event] of slots) {
+    const body = bodyWithMemo(desired.get(key), memos.get(key));
+    if (eventMatches(event, body)) {
+      kept.push({block_key: key, event_id: event.id});
+    } else {
+      updates.push({block_key: key, event_id: event.id, body});
+    }
+  }
+  return {
+    kept, updates, deletes, orphanMemos,
+    insertKeys: [...desired.keys()].filter((key) => !slots.has(key)),
+  };
+}
+
+/**
  * Syncs one device-day's blocks to its calendar.
  * Disabled configuration: returns immediately, no network.
- * At most maxInserts inserts (default 40, section 6) and
- * MAX_MUTATIONS_PER_RUN total mutations happen per call; the rest is
- * reported as remaining for the next cron run.
+ * At most maxInserts inserts (default 40, section 6) happen per call,
+ * and every mutation is paid from budget.remaining; the rest is
+ * reported as remaining for the next cron run. Pass one budget object
+ * for all devices of a run: the 50-subrequest limit is per
+ * invocation, not per device.
  * @param {!Object} env
  * @param {string} device
  * @param {string} date "YYYY-MM-DD" (JST).
  * @param {!Array<!Object>} blocks Desired blocks for the day.
- * @param {!Object=} options {fetchFn, accessToken, maxInserts}
- * @return {!Promise<!Object>} {enabled, calendar_id, inserted:
- *     [{block_key, event_id}], kept: [{block_key, event_id}],
- *     deleted: [eventId], remaining_inserts, remaining_deletes,
- *     reason?}
+ * @param {!Object=} options {fetchFn, accessToken, maxInserts,
+ *     budget: {remaining: number}, singleLine}
+ * @return {!Promise<!Object>} {enabled, calendar_id, inserted, updated,
+ *     kept: [{block_key, event_id}], deleted: [eventId],
+ *     orphan_memos: [eventId], remaining_inserts, remaining_updates,
+ *     remaining_deletes, reason?}
  */
 export async function syncBlocksToCalendar(env, device, date, blocks,
     options = {}) {
   const config = calendarConfig(env);
   const empty = {
-    inserted: [], kept: [], deleted: [],
-    remaining_inserts: 0, remaining_deletes: 0,
+    inserted: [], updated: [], kept: [], deleted: [], orphan_memos: [],
+    remaining_inserts: 0, remaining_updates: 0, remaining_deletes: 0,
   };
   if (!config.enabled) {
     return {enabled: false, reason: config.reason, calendar_id: null,
       ...empty};
   }
-  const calendarId = resolveCalendarId(env, device, options.view);
+  const calendarId = resolveCalendarId(env, device);
   if (!calendarId) {
     return {enabled: false, reason: 'no_calendar_for_device',
       calendar_id: null, ...empty};
   }
   const fetchFn = options.fetchFn || fetch;
   const maxInserts = options.maxInserts ?? MAX_INSERTS_PER_RUN;
+  const budget = options.budget || {remaining: MAX_MUTATIONS_PER_RUN};
   const accessToken = options.accessToken ||
       await getAccessToken(env, fetchFn);
-  const authHeaders = {authorization: 'Bearer ' + accessToken};
+  const eventsUrl =
+      `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`;
+  const mutate = (url, method, body) => {
+    budget.remaining--;
+    return fetchFn(url, {
+      method,
+      headers: {
+        authorization: 'Bearer ' + accessToken,
+        ...(body ? {'content-type': 'application/json'} : {}),
+      },
+      ...(body ? {body: JSON.stringify(body)} : {}),
+    });
+  };
 
   const desired = new Map();
   for (const block of displayTimes(blocks,
@@ -924,109 +1167,54 @@ export async function syncBlocksToCalendar(env, device, date, blocks,
             {gameKeywords: parseGameKeywords(
                 env.GAME_TITLE_KEYWORDS)}));
   }
-  const existing = await listMarkerEvents(
-      calendarId, device, date, accessToken, fetchFn);
-  // Preserve user memos: matched by block identity (extended
-  // property key), the memo from the existing event is carried
-  // into the desired body, so a rewrite never overwrites it and
-  // an otherwise-unchanged event with a memo is kept as-is.
-  for (const event of existing) {
-    const key = event.extendedProperties &&
-        event.extendedProperties.private &&
-        event.extendedProperties.private.activityLogBlockKey;
-    if (key && desired.has(key)) {
-      const memo = extractMemo(event.description);
-      if (memo) {
-        const body = desired.get(key);
-        body.description = withMemo(
-            body.description.slice(
-                0, body.description.indexOf('\n' + MEMO_HEADER)),
-            memo);
-      }
-    }
-  }
+  const plan = planCalendarSync(desired, await listMarkerEvents(
+      calendarId, device, date, accessToken, fetchFn));
 
-  const kept = [];
-  const toDelete = []; // event ids: stale or changed
-  const presentKeys = new Set();
-  for (const event of existing) {
-    const key = event.extendedProperties &&
-        event.extendedProperties.private &&
-        event.extendedProperties.private.activityLogBlockKey;
-    let matchedKey = null;
-    if (key && desired.has(key) && !presentKeys.has(key) &&
-        eventMatches(event, desired.get(key))) {
-      matchedKey = key;
-    } else {
-      // Fallback by content: events written before the block key
-      // moved to second precision carry a millisecond key that no
-      // longer equals the desired key, but their summary,
-      // description and floored times still identify the block.
-      // Keeping them avoids a delete/re-insert churn of the whole
-      // day, and a second copy of the same block finds its key
-      // already present and is deleted as a duplicate.
-      for (const [desiredKey, body] of desired) {
-        if (!presentKeys.has(desiredKey) && eventMatches(event, body)) {
-          matchedKey = desiredKey;
-          break;
-        }
-      }
-    }
-    if (matchedKey) {
-      kept.push({block_key: matchedKey, event_id: event.id});
-      presentKeys.add(matchedKey);
-    } else {
-      toDelete.push(event.id);
-    }
+  // Updates first (they carry memos that a later delete depends on),
+  // then deletes, then inserts: a deferred insert merely waits for the
+  // next run, while a deferred delete would show duplicates.
+  const updated = [];
+  for (const {block_key, event_id, body} of plan.updates) {
+    if (budget.remaining <= 0) break;
+    const response = await mutate(
+        `${eventsUrl}/${encodeURIComponent(event_id)}`, 'PATCH', body);
+    if (!response.ok) throw calendarError('update', response);
+    updated.push({block_key, event_id});
   }
-  const toInsert = [...desired.entries()]
-      .filter(([key]) => !presentKeys.has(key));
-
-  // Deletes first: if the mutation cap defers work, deferred
-  // inserts merely wait for the next run, while deferred deletes
-  // would leave duplicates visible alongside fresh inserts.
-  let mutations = 0;
+  const settled = new Set(
+      [...plan.kept, ...updated].map((entry) => entry.block_key));
   const deleted = [];
-  for (const eventId of toDelete) {
-    if (mutations >= MAX_MUTATIONS_PER_RUN) break;
-    const response = await fetchFn(
-        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}` +
-        `/events/${encodeURIComponent(eventId)}`,
-        {method: 'DELETE', headers: authHeaders});
+  for (const {event_id, after} of plan.deletes) {
+    if (budget.remaining <= 0) break;
+    if (after !== null && !settled.has(after)) continue;
+    const response = await mutate(
+        `${eventsUrl}/${encodeURIComponent(event_id)}`, 'DELETE');
     // 404/410: already gone, which is the desired end state.
     if (!response.ok && response.status !== 404 &&
         response.status !== 410) {
-      throw new Error('calendar delete failed: HTTP ' + response.status);
+      throw calendarError('delete', response);
     }
-    deleted.push(eventId);
-    mutations++;
+    deleted.push(event_id);
   }
   const inserted = [];
-  for (const [key, body] of toInsert) {
-    if (inserted.length >= maxInserts ||
-        mutations >= MAX_MUTATIONS_PER_RUN) break;
-    const response = await fetchFn(
-        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`,
-        {
-          method: 'POST',
-          headers: {...authHeaders, 'content-type': 'application/json'},
-          body: JSON.stringify(body),
-        });
-    if (!response.ok) {
-      throw new Error('calendar insert failed: HTTP ' + response.status);
-    }
+  for (const key of plan.insertKeys) {
+    if (inserted.length >= maxInserts || budget.remaining <= 0) break;
+    const response = await mutate(eventsUrl, 'POST', desired.get(key));
+    if (!response.ok) throw calendarError('insert', response);
     const json = await response.json();
     inserted.push({block_key: key, event_id: json.id});
-    mutations++;
   }
   return {
     enabled: true,
     reason: null,
     calendar_id: calendarId,
     inserted,
-    kept,
+    updated,
+    kept: plan.kept,
     deleted,
-    remaining_inserts: toInsert.length - inserted.length,
-    remaining_deletes: toDelete.length - deleted.length,
+    orphan_memos: plan.orphanMemos,
+    remaining_inserts: plan.insertKeys.length - inserted.length,
+    remaining_updates: plan.updates.length - updated.length,
+    remaining_deletes: plan.deletes.length - deleted.length,
   };
 }
