@@ -6,21 +6,22 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
+import {connectUrl, seal, unseal} from '../doc.js';
 import {handleDoc} from '../index.js';
-import {seal, unseal} from '../doc.js';
 
 const env = {
   GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret',
   DEVICE_TOKENS: '{"android":"phone-token","mac-home":"mac-token"}',
 };
-const NONCE = 'n'.repeat(22);
+const CHALLENGE = 'c'.repeat(43);
 const FILE = 'f'.repeat(44);
+const never = () => assert.fail('asked Google');
 
-function call(method, path, body, token = 'phone-token', fetchFn) {
+function post(path, body, token = 'phone-token', fetchFn = never) {
   const url = new URL('https://log.example.com' + path);
-  return handleDoc(new Request(url, {method,
+  return handleDoc(new Request(url, {method: 'POST',
     headers: {authorization: 'Bearer ' + token},
-    ...(body ? {body: JSON.stringify(body)} : {})}), env, url, fetchFn);
+    body: JSON.stringify({device: 'android', ...body})}), env, url, fetchFn);
 }
 
 test('from the first tap to a token, with nothing kept here', async () => {
@@ -32,74 +33,67 @@ test('from the first tap to a token, with nothing kept here', async () => {
         {access_token: 'access', expires_in: 3599} :
         {access_token: 'first', refresh_token: 'refresh'});
   };
-  const {url} = await (await call(
-      'POST', '/doc/connect', {device: 'android', nonce: NONCE})).json();
+  const {url, state} = await (await post(
+      '/doc/connect', {port: 40123, challenge: CHALLENGE})).json();
   const auth = new URL(url).searchParams;
   assert.equal(auth.get('scope'), 'https://www.googleapis.com/auth/drive.file');
-  assert.equal(auth.get('redirect_uri'), 'https://log.example.com/doc/callback');
+  assert.equal(auth.get('redirect_uri'), 'http://127.0.0.1:40123/doc');
   assert.equal(auth.get('trigger_onepick'), 'true');
+  assert.equal(auth.get('code_challenge'), CHALLENGE);
+  assert.equal(auth.get('state'), state);
 
-  const back = new URLSearchParams(
-      {state: auth.get('state'), code: 'code', picked_file_ids: FILE});
-  const page = await call('GET', '/doc/callback?' + back, null, '', google);
-  assert.equal(page.status, 200);
-  const html = await page.text();
-  assert.ok(!html.includes('refresh"}') && !html.includes(FILE));
-  const link = new URL(/<a href="([^"]+)"/.exec(html)[1]
-      .replaceAll('&#38;', '&'));
-  assert.equal(link.protocol, 'io.github.fialuxe.activitylog:');
-  assert.equal(link.searchParams.get('nonce'), NONCE);
-
-  const grant = link.searchParams.get('grant');
-  const answer = await call(
-      'POST', '/doc/token', {device: 'android', grant}, undefined, google);
+  const {grant} = await (await post('/doc/grant',
+      {state, code: 'code', file: FILE, verifier: 'v'}, undefined, google))
+      .json();
+  assert.ok(!grant.includes(FILE) && !atob(
+      grant.replaceAll('-', '+').replaceAll('_', '/')).includes('refresh'));
+  const answer = await post('/doc/token', {grant}, undefined, google);
   assert.deepEqual(await answer.json(),
       {file: FILE, token: 'access', expires_in: 3599});
-  assert.equal(asked[0].redirect_uri, 'https://log.example.com/doc/callback');
+  assert.equal(asked[0].redirect_uri, 'http://127.0.0.1:40123/doc');
+  assert.equal(asked[0].code_verifier, 'v');
   assert.equal(asked[1].refresh_token, 'refresh');
 
   // Withdrawn at Google: the phone is told to connect again.
   const gone = async () => new Response('{}', {status: 400});
-  assert.equal((await call(
-      'POST', '/doc/token', {device: 'android', grant}, undefined, gone))
-      .status, 410);
+  assert.equal((await post('/doc/token', {grant}, undefined, gone)).status,
+      410);
+});
+
+test('documents may have a client of their own', async () => {
+  const own = {...env, DOCS_CLIENT_ID: 'desktop', DOCS_CLIENT_SECRET: 's2'};
+  const ask = {device: 'android', port: 40123, challenge: CHALLENGE};
+  const idOf = async (e) => new URL((await connectUrl(e, ask, Date.now())).url)
+      .searchParams.get('client_id');
+  assert.equal(await idOf(own), 'desktop');
+  assert.equal(await idOf(env), 'client');
 });
 
 test('only the phone it was made for gets in', async () => {
-  const never = () => assert.fail('asked Google');
-  const status = async (...args) => (await call(...args, never)).status;
+  const status = async (...args) => (await post(...args)).status;
   const grant = await seal(env, 'grant',
       {device: 'other-phone', file: FILE, refresh: 'r'});
-  assert.equal(await status('POST', '/doc/token',
-      {device: 'android', grant}, 'phone-token'), 410);
-  assert.equal(await status('POST', '/doc/token',
-      {device: 'android', grant: 'x' + grant}, 'phone-token'), 410);
-  assert.equal(await status('POST', '/doc/token',
-      {device: 'android', grant}, 'wrong'), 401);
-  assert.equal(await status('POST', '/doc/connect',
-      {device: 'mac-home', nonce: NONCE}, 'mac-token'), 403);
-  assert.equal(await status('POST', '/doc/connect',
-      {device: 'android', nonce: 'short'}, 'phone-token'), 400);
-  // A sealed state is no grant.
-  const state = await seal(env, 'state', {device: 'android'});
-  assert.equal(await unseal(env, 'grant', state), null);
+  assert.equal(await status('/doc/token', {grant}), 410);
+  assert.equal(await status('/doc/token', {grant: 'x' + grant}), 410);
+  assert.equal(await status('/doc/token', {grant}, 'wrong'), 401);
+  const ask = {port: 40123, challenge: CHALLENGE};
+  assert.equal(await status(
+      '/doc/connect', {...ask, device: 'mac-home'}, 'mac-token'), 403);
+  assert.equal(await status('/doc/connect', {...ask, port: 80}), 400);
+  assert.equal(await status('/doc/connect', {...ask, challenge: 'x'}), 400);
+  assert.equal(await status('/doc/callback', {}), 404);
 });
 
-test('coming back late, refused or without a file leads nowhere', async () => {
-  const never = () => assert.fail('asked Google');
-  const back = async (until, rest) => {
-    const state = await seal(env, 'state',
-        {device: 'android', nonce: NONCE, until});
-    const page = await call('GET',
-        '/doc/callback?' + new URLSearchParams({state, ...rest}), null, '',
-        never);
-    assert.equal(page.status, 400);
-    assert.ok(!(await page.text()).includes('<a '));
-  };
+test('late, foreign or incomplete answers make no grant', async () => {
+  const state = (until, device = 'android') =>
+    seal(env, 'state', {device, port: 40123, until});
   const soon = Date.now() + 60_000;
-  await back(1, {code: 'c', picked_file_ids: FILE});
-  await back(soon, {error: 'access_denied'});
-  await back(soon, {code: 'c'});
-  assert.equal((await call('GET', '/doc/callback?state=x&code=c', null, '',
-      never)).status, 400);
+  const rest = {code: 'c', file: FILE, verifier: 'v'};
+  const status = async (body) => (await post('/doc/grant', body)).status;
+  assert.equal(await status({...rest, state: await state(1)}), 410);
+  assert.equal(await status({...rest, state: await state(soon, 'x')}), 410);
+  assert.equal(await status({...rest, state: 'made up'}), 410);
+  assert.equal(await status(
+      {...rest, state: await state(soon), file: ''}), 400);
+  assert.equal(await unseal(env, 'grant', await state(soon)), null);
 });

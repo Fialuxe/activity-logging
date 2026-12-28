@@ -54,6 +54,7 @@ import io.github.fialuxe.activitylog.ui.SettingsState
 import io.github.fialuxe.activitylog.ui.Setup
 import io.github.fialuxe.activitylog.ui.Tab
 import java.io.IOException
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.LocalDate
 import java.time.ZoneId
@@ -164,6 +165,13 @@ class MainActivity : ComponentActivity() {
         traces.fetchCalendars()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        if (door == null) return
+        door?.close()
+        DocDoorService.stop(this)
+    }
+
     override fun onStop() {
         super.onStop()
         contentResolver.unregisterContentObserver(calendarChanges)
@@ -176,7 +184,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onAsked(intent: Intent) {
-        intent.data?.let(::onPicked)
         if (intent.action != ACTION_NOTE) return
         inSettings = false
         tab = Tab.DIARY
@@ -327,39 +334,63 @@ class MainActivity : ComponentActivity() {
         docPage = docSync.page(doc, diary, LocalDate.now())
     }
 
-    private fun connect() = withDoc {
-        val nonce = Base64.encodeToString(ByteArray(24).also(SecureRandom()::nextBytes), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        val url = withContext(Dispatchers.IO) { server().docConnectUrl(nonce) }
-        settings.docNonce = nonce
-        openPage(url)
-    }
+    private var door: DocDoor? = null
 
-    /** Back from the browser. Only an answer to our own question counts. */
-    private fun onPicked(link: Uri) {
-        val asked = settings.docNonce
-        val grant = link.getQueryParameter("grant").orEmpty()
-        if (asked.isEmpty() || grant.isEmpty() || link.getQueryParameter("nonce") != asked) return
-        settings.docNonce = ""
-        settings.docGrant = grant
-        docConnected = true
-        docKey = null
-        doc = null
-        docPage = null
-        docProblem = null
+    private fun connect() {
         inSettings = false
         tab = Tab.DOC
-        readDoc(again = true, picked = true)
+        withDoc {
+            val verifier = urlSafe(ByteArray(48).also(SecureRandom()::nextBytes))
+            val challenge = urlSafe(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
+            door?.close()
+            val opened = withContext(Dispatchers.IO) { DocDoor { picked -> runOnUiThread { onPicked(picked, verifier) } } }
+            door = opened
+            val (url, state) = try {
+                withContext(Dispatchers.IO) { server().docQuestion(opened.port, challenge) }
+            } catch (e: IOException) {
+                opened.close()
+                throw e
+            }
+            opened.state = state
+            DocDoorService.start(this@MainActivity)
+            openPage(url)
+        }
     }
 
-    private fun readDoc(again: Boolean = false, picked: Boolean = false) {
-        if (!docConnected || (!again && doc != null && System.currentTimeMillis() - docReadMs < FETCH_MS)) return
-        withDoc {
-            val read = withContext(Dispatchers.IO) { googleDocs().read() }
-            if (picked && read.id != settings.docId) withContext(Dispatchers.IO) { store.forgetShared() }
-            settings.docId = read.id
-            show(read)
-            if (read.days.isEmpty()) docProblem = "このドキュメントに、日付の見出し（20261228 など）が見つかりません"
+    private fun urlSafe(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    private fun onPicked(picked: Picked?, verifier: String) {
+        door = null
+        if (picked == null) {
+            DocDoorService.stop(this)
+            docProblem = "ドキュメントが選ばれませんでした"
+            return
         }
+        withDoc {
+            settings.docGrant = try {
+                withContext(Dispatchers.IO) { server().docGrant(picked, verifier) }
+            } finally {
+                DocDoorService.stop(this@MainActivity)
+            }
+            docConnected = true
+            docKey = null
+            doc = null
+            docPage = null
+            read(picked = true)
+        }
+    }
+
+    private fun readDoc(again: Boolean = false) {
+        if (!docConnected || (!again && doc != null && System.currentTimeMillis() - docReadMs < FETCH_MS)) return
+        withDoc { read() }
+    }
+
+    private suspend fun read(picked: Boolean = false) {
+        val read = withContext(Dispatchers.IO) { googleDocs().read() }
+        if (picked && read.id != settings.docId) withContext(Dispatchers.IO) { store.forgetShared() }
+        settings.docId = read.id
+        show(read)
+        if (read.days.isEmpty()) docProblem = "このドキュメントに、日付の見出し（20261228 など）が見つかりません"
     }
 
     private fun show(read: Doc) {

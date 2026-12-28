@@ -6,8 +6,6 @@ package io.github.fialuxe.activitylog
 import android.Manifest.permission.READ_CALENDAR
 import android.app.AppOpsManager
 import android.app.job.JobScheduler
-import android.content.Intent
-import android.net.Uri
 import android.database.sqlite.SQLiteDatabase
 import android.os.Process
 import android.provider.CalendarContract
@@ -15,6 +13,8 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
+import java.net.HttpURLConnection
+import java.net.URL
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -119,12 +119,16 @@ class MainActivityTest {
         doc.anchors = JSONObject() // They would have to move with the text; the quote finds the line as well.
         val writes = CopyOnWriteArrayList<JSONObject>()
         val tokens = CopyOnWriteArrayList<String>()
+        var port = 0
+        var file = ""
         val http = MockWebServer()
         http.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path!!
                 val body = request.body.readUtf8()
                 return MockResponse().setBody(when {
+                    path == "/doc/connect" -> """{"url":"https://accounts.example.com/","state":"asked"}""".also { port = JSONObject(body).getInt("port") }
+                    path == "/doc/grant" -> """{"grant":"${JSONObject(body).getString("code")}"}""".also { file = JSONObject(body).getString("file") }
                     path == "/doc/token" -> """{"file":"${JSONObject(body).getString("grant")}","token":"google","expires_in":3599}"""
                     path.startsWith("/v1/documents/sealed") -> {
                         tokens += request.getHeader("Authorization")
@@ -143,14 +147,17 @@ class MainActivityTest {
             endpoint = GoogleDocs.api
             token = "secret"
             lastSuccessMs = System.currentTimeMillis()
-            docNonce = "asked"
         }
         DiaryStore.get(app).save(Note(1, System.currentTimeMillis(), NoteKind.DID, "図鑑を読んだ"))
-        fun back(nonce: String) = Intent(app, MainActivity::class.java).setAction(Intent.ACTION_VIEW)
-            .setData(Uri.parse("io.github.fialuxe.activitylog:/doc?nonce=$nonce&grant=sealed"))
-        // A link nobody asked for connects nothing.
-        ActivityScenario.launch<MainActivity>(back("other")).use { assertEquals("", Settings(app).docGrant) }
-        ActivityScenario.launch<MainActivity>(back("asked")).use {
+        fun back(query: String) = (URL("http://127.0.0.1:$port/doc?$query").openConnection() as HttpURLConnection).responseCode
+        ActivityScenario.launch(MainActivity::class.java).use {
+            compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("【質問など】") == 1 }
+            compose.onNodeWithText("Docs").performClick()
+            compose.onNodeWithText("ドキュメントを選ぶ").performClick()
+            compose.waitUntil(10_000) { compose.waitForIdle(); shadowOf(app).nextStartedActivity?.dataString == "https://accounts.example.com/" }
+            // An answer to a question nobody asked connects nothing, and the door stays open.
+            assertEquals(404, back("state=other&code=evil&picked_file_ids=x"))
+            assertEquals(200, back("state=asked&code=sealed&picked_file_ids=picked"))
             compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("ドキュメントに出す（1行）") == 1 }
             assertEquals(0, writes.size)
             compose.onNodeWithText("ドキュメントに出す（1行）").performClick()
@@ -165,6 +172,8 @@ class MainActivityTest {
             assertEquals(1, writes.size)
         }
         http.shutdown()
+        assertEquals("picked", file)
+        assertEquals("sealed", Settings(app).docGrant)
         assertEquals(setOf("Bearer google"), tokens.toSet())
     }
 

@@ -52,8 +52,12 @@ class Server(private val endpoint: String, private val device: String, private v
         }
     }
 
-    /** Where the owner picks the document and allows it. */
-    fun docConnectUrl(nonce: String): String = post("/doc/connect", JSONObject().put("nonce", nonce)).getString("url")
+    /** Where the owner picks the document and allows it, and the name of that question. */
+    fun docQuestion(port: Int, challenge: String): Pair<String, String> =
+        post("/doc/connect", JSONObject().put("port", port).put("challenge", challenge)).let { it.getString("url") to it.getString("state") }
+
+    fun docGrant(picked: Picked, verifier: String): String = post("/doc/grant", JSONObject()
+        .put("state", picked.state).put("code", picked.code).put("file", picked.file).put("verifier", verifier)).getString("grant")
 
     fun docKey(grant: String): DocKey = post("/doc/token", JSONObject().put("grant", grant)).let {
         DocKey(it.getString("file"), it.getString("token"), System.currentTimeMillis() + it.getLong("expires_in") * 1000)

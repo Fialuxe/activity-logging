@@ -32,7 +32,7 @@
  *                         Calendar events for the diary, read now and
  *                         never stored. Phones only: they hold the
  *                         owner's calendars anyway.
- *   POST /doc/connect, GET /doc/callback, POST /doc/token
+ *   POST /doc/connect, /doc/grant, /doc/token
  *                         a phone's way into the one Google Doc its
  *                         owner picks (see doc.js). Nothing is stored.
  * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
@@ -69,8 +69,7 @@
  * write. A phone's token can also read the owner's calendars.
  */
 
-import {DocError, connectUrl, docToken, finishConnect,
-  returnPage} from './doc.js';
+import {DocError, connectUrl, docToken, makeGrant} from './doc.js';
 import {isTrivialTitle, linkRelatedBlocks, makeBlocks} from './blocks.js';
 import {
   calendarConfig, getAccessToken, readCalendar, resolveCalendarId,
@@ -921,15 +920,6 @@ export async function handleCalendar(request, env, fetchFn = fetch) {
  * @return {!Promise<!Response>}
  */
 export async function handleDoc(request, env, url, fetchFn = fetch) {
-  if (request.method === 'GET' && url.pathname === '/doc/callback') {
-    try {
-      return returnPage('つながりました。',
-          await finishConnect(env, url, Date.now(), fetchFn));
-    } catch (e) {
-      return returnPage(e instanceof DocError && e.status !== 410 ?
-          e.message : 'つなげませんでした。アプリからもう一度試してください。');
-    }
-  }
   if (request.method !== 'POST') return errorResponse(404, 'not found');
   const body = await readJsonObject(request);
   if (!body || typeof body.device !== 'string') {
@@ -944,8 +934,10 @@ export async function handleDoc(request, env, url, fetchFn = fetch) {
   try {
     switch (url.pathname) {
       case '/doc/connect':
-        return jsonResponse({url: await connectUrl(
-            env, url.origin, body.device, body.nonce, Date.now())});
+        return jsonResponse(await connectUrl(env, body, Date.now()));
+      case '/doc/grant':
+        return jsonResponse(
+            {grant: await makeGrant(env, body, Date.now(), fetchFn)});
       case '/doc/token':
         return jsonResponse(
             await docToken(env, body.device, body.grant, fetchFn));

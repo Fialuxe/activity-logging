@@ -41,8 +41,6 @@ class Settings(context: Context) {
     /** The way into the owner's document, readable by the server only. Empty until connected. */
     var docGrant by text("doc_grant")
     var docId by text("doc_id")
-    /** Set while the browser is out asking for one. */
-    var docNonce by text("doc_nonce")
 
     val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
 
