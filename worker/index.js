@@ -32,6 +32,9 @@
  *                         Calendar events for the diary, read now and
  *                         never stored. Phones only: they hold the
  *                         owner's calendars anyway.
+ *   POST /doc/connect, GET /doc/callback, POST /doc/token
+ *                         a phone's way into the one Google Doc its
+ *                         owner picks (see doc.js). Nothing is stored.
  * Cron (wrangler.toml): twice daily from 00:00 and 12:00 JST, with
  * split runs every 15 minutes through :45. The 00:00 window finalizes
  * yesterday; the 12:00 window reflects the current morning, and its
@@ -66,6 +69,8 @@
  * write. A phone's token can also read the owner's calendars.
  */
 
+import {DocError, connectUrl, docToken, finishConnect,
+  returnPage} from './doc.js';
 import {isTrivialTitle, linkRelatedBlocks, makeBlocks} from './blocks.js';
 import {
   calendarConfig, getAccessToken, readCalendar, resolveCalendarId,
@@ -908,6 +913,51 @@ export async function handleCalendar(request, env, fetchFn = fetch) {
 }
 
 /**
+ * The owner's shared document, for the phone: see doc.js.
+ * @param {!Request} request
+ * @param {!Object} env
+ * @param {!URL} url
+ * @param {function(string, !Object=): !Promise<!Response>=} fetchFn
+ * @return {!Promise<!Response>}
+ */
+export async function handleDoc(request, env, url, fetchFn = fetch) {
+  if (request.method === 'GET' && url.pathname === '/doc/callback') {
+    try {
+      return returnPage('つながりました。',
+          await finishConnect(env, url, Date.now(), fetchFn));
+    } catch (e) {
+      return returnPage(e instanceof DocError && e.status !== 410 ?
+          e.message : 'つなげませんでした。アプリからもう一度試してください。');
+    }
+  }
+  if (request.method !== 'POST') return errorResponse(404, 'not found');
+  const body = await readJsonObject(request);
+  if (!body || typeof body.device !== 'string') {
+    return errorResponse(400, 'device is required');
+  }
+  if (!isDeviceAuthorized(request, env, body.device)) {
+    return errorResponse(401, 'unauthorized');
+  }
+  if (deviceTypeFor(body.device) !== 'phone') {
+    return errorResponse(403, 'phones only');
+  }
+  try {
+    switch (url.pathname) {
+      case '/doc/connect':
+        return jsonResponse({url: await connectUrl(
+            env, url.origin, body.device, body.nonce, Date.now())});
+      case '/doc/token':
+        return jsonResponse(
+            await docToken(env, body.device, body.grant, fetchFn));
+    }
+  } catch (e) {
+    if (e instanceof DocError) return errorResponse(e.status, e.message);
+    throw e;
+  }
+  return errorResponse(404, 'not found');
+}
+
+/**
  * Converts a records row to API shape (booleans, parsed meta, ISO).
  * @param {!Object} row
  * @return {!Object}
@@ -1549,6 +1599,9 @@ export default {
       }
       if (request.method === 'POST' && url.pathname === '/calendar') {
         return await handleCalendar(request, env);
+      }
+      if (url.pathname.startsWith('/doc/')) {
+        return await handleDoc(request, env, url);
       }
       if (request.method === 'GET' && url.pathname === '/report/latest') {
         return await handleLatestReport(request, env);

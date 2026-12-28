@@ -33,9 +33,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 
-enum class Tab(val label: String) { DIARY("日報"), PHONE("スマホ") }
+enum class Tab(val label: String) { DIARY("日報"), PHONE("スマホ"), DOC("Docs") }
 
-/** The two ways of looking at a day. */
+/** The ways of looking at a day. */
 @Composable
 fun Frame(tab: Tab, onTab: (Tab) -> Unit, onSettings: () -> Unit, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme

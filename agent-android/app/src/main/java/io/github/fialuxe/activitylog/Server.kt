@@ -52,32 +52,63 @@ class Server(private val endpoint: String, private val device: String, private v
         }
     }
 
+    /** Where the owner picks the document and allows it. */
+    fun docConnectUrl(nonce: String): String = post("/doc/connect", JSONObject().put("nonce", nonce)).getString("url")
+
+    fun docKey(grant: String): DocKey = post("/doc/token", JSONObject().put("grant", grant)).let {
+        DocKey(it.getString("file"), it.getString("token"), System.currentTimeMillis() + it.getLong("expires_in") * 1000)
+    }
+
     private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 
     private fun post(path: String, body: JSONObject) =
         call(path, body.put("device", device).put("sent_at", System.currentTimeMillis()))
 
-    private fun call(path: String, body: JSONObject?): JSONObject {
-        val connection = URL(endpoint + path).openConnection() as HttpURLConnection
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
-        connection.instanceFollowRedirects = false // The token goes to one host only.
-        connection.setRequestProperty("Authorization", "Bearer $token")
-        if (body != null) {
-            val bytes = body.toString().toByteArray()
-            connection.doOutput = true
-            connection.setRequestProperty("Content-Type", "application/json")
-            connection.setFixedLengthStreamingMode(bytes.size)
-            connection.outputStream.use { it.write(bytes) }
-        }
-        val status = connection.responseCode
-        if (status != 200) {
-            connection.errorStream?.close()
-            throw ServerException(status)
-        }
-        // Reading to the end lets the next request reuse this connection.
-        return JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+    private fun call(path: String, body: JSONObject?) = request(endpoint + path, token, body)
+}
+
+/** Opens one document until [untilMs]. */
+data class DocKey(val file: String, val token: String, val untilMs: Long)
+
+/** The document at Google. Its text goes between Google and this phone only. */
+class GoogleDocs(private val key: DocKey) {
+    fun read(): Doc = Doc.of(request(
+        "$api/v1/documents/${key.file}?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE" +
+            "&commentsViewMode=COMMENTS_VIEW_MODE_DEFAULT_FOR_CURRENT_ACCESS&fields=" + URLEncoder.encode(Doc.FIELDS, "UTF-8"),
+        key.token, null))
+
+    /** Refused with 400 if anybody typed since [doc] was read. */
+    fun write(doc: Doc, requests: List<JSONObject>) {
+        request("$api/v1/documents/${key.file}:batchUpdate", key.token, JSONObject()
+            .put("requests", JSONArray(requests)).put("writeControl", JSONObject().put("requiredRevisionId", doc.revision)))
     }
+
+    companion object {
+        /** Changed only by tests. */
+        internal var api = "https://docs.googleapis.com"
+    }
+}
+
+private fun request(url: String, token: String, body: JSONObject?): JSONObject {
+    val connection = URL(url).openConnection() as HttpURLConnection
+    connection.connectTimeout = 15_000
+    connection.readTimeout = 30_000
+    connection.instanceFollowRedirects = false // The token goes to one host only.
+    connection.setRequestProperty("Authorization", "Bearer $token")
+    if (body != null) {
+        val bytes = body.toString().toByteArray()
+        connection.doOutput = true
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setFixedLengthStreamingMode(bytes.size)
+        connection.outputStream.use { it.write(bytes) }
+    }
+    val status = connection.responseCode
+    if (status != 200) {
+        connection.errorStream?.close()
+        throw ServerException(status)
+    }
+    // Reading to the end lets the next request reuse this connection.
+    return JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
 }
 
 private const val SOURCE = "screentime-bridge" // The Worker's name for the phone collector.

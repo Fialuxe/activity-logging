@@ -64,6 +64,13 @@ never uploaded. Calendar and sleep events are read from Google Calendar
 through your own Worker, which does not store them; the phone sends it the
 calendars' ids.
 
+If you connect a Google Doc, the Android app reads that one file,
+comments included, and writes the ticked lines of a day into it when you
+press the button. Photos are never written; calls, steps, place names and
+sleep can be. Whoever can open the document can read them. The text goes
+between the phone and Google only, not through the Worker. The permission
+is kept on the phone, encrypted, and not stored by the Worker.
+
 No data is sent to the project author or to any third-party server, with
 one exception: to name a new place, the Android app sends its coordinates
 once to Android's address lookup, run by Google.

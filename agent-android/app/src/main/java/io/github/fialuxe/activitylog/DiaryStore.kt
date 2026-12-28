@@ -8,6 +8,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.time.LocalDate
 
 /** Somewhere the owner stays. An empty [name] is not known yet. */
 data class Place(
@@ -33,10 +34,13 @@ enum class NoteKind(val label: String, val prefix: String = "") {
 /** The owner's own words. [id] is when they were written. */
 data class Note(val id: Long, val atMs: Long, val kind: NoteKind, val text: String)
 
+/** A line as the document has it, and as the app had it then. */
+data class SharedLine(val doc: String, val app: String)
+
 data class Edit(val atMs: Long, val text: String)
 
 /** Places, moves and notes. Unlike app use, nothing else keeps these. */
-class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 3) {
+class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -52,12 +56,52 @@ class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelpe
                 text TEXT NOT NULL, unsent INTEGER NOT NULL DEFAULT 1)""")
         addEdits(db)
         addProjects(db)
+        addShared(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addEdits(db)
-        addProjects(db)
+        if (oldVersion < 3) addProjects(db)
+        addShared(db)
     }
+
+    /** Lines that are also in the owner's document, and the owner's say on which may be. */
+    private fun addShared(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE shared (day TEXT, line TEXT, doc TEXT NOT NULL, app TEXT NOT NULL, PRIMARY KEY (day, line))")
+        db.execSQL("CREATE TABLE ticks (day TEXT, line TEXT, ticked INTEGER NOT NULL, PRIMARY KEY (day, line))")
+    }
+
+    @Synchronized
+    fun shared(day: LocalDate): Map<String, SharedLine> =
+        query("SELECT line, doc, app FROM shared WHERE day = '$day'") { it.getString(0) to SharedLine(it.getString(1), it.getString(2)) }.toMap()
+
+    @Synchronized
+    fun share(day: LocalDate, line: String, shared: SharedLine) = writableDatabase.execSQL(
+        "INSERT OR REPLACE INTO shared VALUES (?, ?, ?, ?)", arrayOf<Any>("$day", line, shared.doc, shared.app))
+
+    @Synchronized
+    fun unshare(day: LocalDate, doc: String) =
+        writableDatabase.execSQL("DELETE FROM shared WHERE day = ? AND doc = ?", arrayOf<Any>("$day", doc))
+
+    @Synchronized
+    fun ticks(day: LocalDate): Map<String, Boolean> =
+        query("SELECT line, ticked FROM ticks WHERE day = '$day'") { it.getString(0) to (it.getInt(1) == 1) }.toMap()
+
+    @Synchronized
+    fun tick(day: LocalDate, line: String, ticked: Boolean) = writableDatabase.execSQL(
+        "INSERT OR REPLACE INTO ticks VALUES (?, ?, ?)", arrayOf<Any>("$day", line, if (ticked) 1 else 0))
+
+    /** For notes about to be written anew, whose lines are "key:0", "key:1" … */
+    @Synchronized
+    fun forget(day: LocalDate, notes: List<String>) = notes.forEach {
+        for (table in listOf("shared", "ticks")) {
+            writableDatabase.execSQL("DELETE FROM $table WHERE day = ? AND line LIKE ?", arrayOf<Any>("$day", "$it:%"))
+        }
+    }
+
+    /** For a new document. */
+    @Synchronized
+    fun forgetShared() = writableDatabase.execSQL("DELETE FROM shared")
 
     /** What the owner calls the folders worked in. */
     private fun addProjects(db: SQLiteDatabase) =

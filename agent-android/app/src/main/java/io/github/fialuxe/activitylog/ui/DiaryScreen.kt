@@ -99,6 +99,8 @@ class DiaryActions(
     val onWords: (NoteKind, String) -> Unit = { _, _ -> },
     val onCopy: () -> Unit = {},
     val onShare: () -> Unit = {},
+    /** Choose which apps may be named. */
+    val onApps: () -> Unit = {},
     val thumbnail: suspend (Uri) -> Bitmap? = { null },
 )
 
@@ -150,7 +152,7 @@ fun DiaryScreen(state: DiaryState, actions: DiaryActions, writeNow: Boolean = fa
                     }
                     before = shown.where
                 }
-                Facts(diary.facts)
+                Facts(diary.facts, actions.onApps)
                 key(state.date, "feel") { Words("思ったこと・感じたこと", diary.feelings) { actions.onWords(NoteKind.FEEL, it) } }
                 key(state.date, "ask") { Words("質問など", diary.questions) { actions.onWords(NoteKind.ASK, it) } }
                 Row(Modifier.padding(top = 28.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -296,7 +298,7 @@ private fun Thumbnail(uri: Uri, load: suspend (Uri) -> Bitmap?) {
 }
 
 @Composable
-private fun Facts(facts: List<Fact>) {
+private fun Facts(facts: List<Fact>, onApps: () -> Unit) {
     if (facts.isEmpty()) return
     Column(
         Modifier.fillMaxWidth().padding(top = 16.dp).clip(RoundedCornerShape(10.dp))
@@ -306,6 +308,7 @@ private fun Facts(facts: List<Fact>) {
             Column(Modifier.padding(vertical = 5.dp)) {
                 Text(name, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(value, fontSize = 15.sp, lineHeight = 22.sp)
+                if (name == "スマホ") TextButton(onApps, Modifier.offset(x = (-12).dp)) { Text("名前を見せるアプリを選ぶ") }
             }
         }
     }

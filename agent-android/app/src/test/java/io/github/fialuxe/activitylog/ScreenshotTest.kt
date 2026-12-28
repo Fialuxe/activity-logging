@@ -9,6 +9,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onRoot
 import com.github.takahirom.roborazzi.captureRoboImage
+import io.github.fialuxe.activitylog.ui.AppsScreen
+import io.github.fialuxe.activitylog.ui.AppsState
+import io.github.fialuxe.activitylog.ui.DocActions
+import io.github.fialuxe.activitylog.ui.DocScreen
+import io.github.fialuxe.activitylog.ui.DocState
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
@@ -77,13 +82,50 @@ class ScreenshotTest {
     fun smallPhoneLargeText() = shoot("small") { Phone { DayScreen(state(1440), {}, {}) } }
 
     @Test fun firstRun() = shoot("settings") {
-        SettingsScreen(SettingsState(false, false, extras(false), emptyList(), null, "", "android", false), {}, {}, {}, { _, _ -> }, {}, { _, _, _ -> }, {})
+        SettingsScreen(SettingsState(false, false, extras(false), emptyList(), null, "", "android", false), {}, {}, {}, { _, _ -> }, {}, {}, {}, { _, _, _ -> }, {})
     }
 
     @Test fun connectedDark() = shoot("settings-dark", dark = true) {
         SettingsScreen(
             SettingsState(true, true, extras(true), calendars(), "設定済み。引っ越したら、新しい家で押してください。", "https://activity-log.example.workers.dev", "android", true, result = "つながりました" to true),
-            {}, {}, {}, { _, _ -> }, {}, { _, _, _ -> }, {})
+            {}, {}, {}, { _, _ -> }, {}, {}, {}, { _, _, _ -> }, {})
+    }
+
+    @Test fun documentDay() = shoot("doc") { Shared() }
+
+    @Test fun documentDark() = shoot("doc-dark", dark = true) { Shared() }
+
+    @Test @Config(qualifiers = "ja-w360dp-h720dp-420dpi", fontScale = 1.3f)
+    fun documentSmall() = shoot("doc-small") { Shared() }
+
+    @Test fun documentUnconnected() = shoot("doc-connect") {
+        Frame(Tab.DOC, {}, {}) { DocScreen(DocState(date, date, connected = false), DocActions()) }
+    }
+
+    /** Most sent this morning; since then both sides have gone on. */
+    @Composable private fun Shared() {
+        val diary = diary()
+        val entries = diary.entries()
+        val doc = FakeDoc("### 20261216", "0800 起床")
+        fun read() = Doc.of(doc.json())
+        val before = read().plan(date, entries.filter { it.text.take(4) < "1430" || it.part != Doc.Part.DAY }.map {
+            if ("研究室" in it.text) it.copy(text = "1300 ミーティング") else it }, emptyMap()).also { doc.apply(it.requests) }.written
+        doc.lines.add(doc.lines.indexOfFirst { "ミーティング" in it.text } + 1, FakeDoc.Line("1400–1420 発表の練習"))
+        doc.comment("朝食", "時間がなかったのは、起きた時刻のせい？　それとも起きてからの使い方？", "起きてからです。30分スマホを見ていました")
+        doc.comment("帰り道", "いい発見。歩く日と歩かない日で、書いた量を比べてみましょう。")
+        doc.comment("0800 起床", "続いていますね")
+        val (held, wanted) = entries.partition { it.isPrivate() }
+        val plan = read().plan(date, wanted, before)
+        Frame(Tab.DOC, {}, {}) {
+            DocScreen(DocState(date, date, true, DocPage(read(), diary, plan, plan.rows, held, wanted)), DocActions())
+        }
+    }
+
+    @Test fun namedApps() = shoot("apps") {
+        val day = day(1440)
+        AppsScreen(
+            AppsState(day.apps.map { it.copy(durationMs = it.durationMs * 5) }, setOf("Muse"),
+                diaryOf(date, start, start + 86_400_000L, Traces(phone = day, namedApps = setOf("Muse"))).facts.first().sentence), { _, _ -> }, {})
     }
 
     @Test fun writtenDay() = shoot("diary") { Written(diary()) }

@@ -6,6 +6,8 @@ package io.github.fialuxe.activitylog
 import android.Manifest.permission.READ_CALENDAR
 import android.app.AppOpsManager
 import android.app.job.JobScheduler
+import android.content.Intent
+import android.net.Uri
 import android.database.sqlite.SQLiteDatabase
 import android.os.Process
 import android.provider.CalendarContract
@@ -15,6 +17,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ActivityScenario
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.CopyOnWriteArrayList
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -23,6 +26,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -104,6 +108,64 @@ class MainActivityTest {
         http.shutdown()
         assertEquals("one read is enough", 1, asked.size)
         assertEquals("sleep@example.com", JSONObject(asked[0]).getJSONArray("ids").getString(0))
+    }
+
+    /** Picked in the browser, read, sent, and advice shown: against stand-ins for the server and Google. */
+    @Test fun theDocumentGoesBothWays() {
+        usageAccess(AppOpsManager.MODE_ALLOWED)
+        val today = LocalDate.now()
+        val doc = FakeDoc("### 20250101", "0800 起床")
+        doc.comment("0800 起床", "早起きですね")
+        doc.anchors = JSONObject() // They would have to move with the text; the quote finds the line as well.
+        val writes = CopyOnWriteArrayList<JSONObject>()
+        val tokens = CopyOnWriteArrayList<String>()
+        val http = MockWebServer()
+        http.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path!!
+                val body = request.body.readUtf8()
+                return MockResponse().setBody(when {
+                    path == "/doc/token" -> """{"file":"${JSONObject(body).getString("grant")}","token":"google","expires_in":3599}"""
+                    path.startsWith("/v1/documents/sealed") -> {
+                        tokens += request.getHeader("Authorization")
+                        if (path.endsWith(":batchUpdate")) JSONObject(body).also(writes::add).getJSONArray("requests").let { all ->
+                            doc.apply(List(all.length()) { all.getJSONObject(it) })
+                            "{}"
+                        } else doc.json().toString()
+                    }
+                    else -> "{}"
+                })
+            }
+        }
+        http.start()
+        GoogleDocs.api = "http://127.0.0.1:${http.port}"
+        Settings(app).apply {
+            endpoint = GoogleDocs.api
+            token = "secret"
+            lastSuccessMs = System.currentTimeMillis()
+            docNonce = "asked"
+        }
+        DiaryStore.get(app).save(Note(1, System.currentTimeMillis(), NoteKind.DID, "図鑑を読んだ"))
+        fun back(nonce: String) = Intent(app, MainActivity::class.java).setAction(Intent.ACTION_VIEW)
+            .setData(Uri.parse("io.github.fialuxe.activitylog:/doc?nonce=$nonce&grant=sealed"))
+        // A link nobody asked for connects nothing.
+        ActivityScenario.launch<MainActivity>(back("other")).use { assertEquals("", Settings(app).docGrant) }
+        ActivityScenario.launch<MainActivity>(back("asked")).use {
+            compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("ドキュメントに出す（1行）") == 1 }
+            assertEquals(0, writes.size)
+            compose.onNodeWithText("ドキュメントに出す（1行）").performClick()
+            compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("ドキュメントに出すものはありません") == 1 }
+            assertEquals("### ${today.format(DateTimeFormatter.BASIC_ISO_DATE)}", doc.show().first())
+            assertTrue(doc.show()[1].endsWith(" 図鑑を読んだ"))
+            assertEquals("r", writes.single().getJSONObject("writeControl").getString("requiredRevisionId"))
+            compose.onNodeWithText("1/1").performClick()
+            compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("早起きですね") == 1 }
+            compose.onNodeWithText("アプリに取り込む").performClick()
+            compose.waitUntil(10_000) { compose.onAllNodesWithTextCount("アプリに取り込む") == 0 }
+            assertEquals(1, writes.size)
+        }
+        http.shutdown()
+        assertEquals(setOf("Bearer google"), tokens.toSet())
     }
 
     private fun usageAccess(mode: Int) = shadowOf(app.getSystemService(AppOpsManager::class.java))

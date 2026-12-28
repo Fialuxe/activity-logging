@@ -33,6 +33,17 @@ class Settings(context: Context) {
     fun foundRecords(calendar: DeviceCalendar) = prefs.edit().putBoolean("records:${calendar.key}", true).apply()
     fun use(calendar: DeviceCalendar, use: Boolean) = prefs.edit().putBoolean("calendar:${calendar.key}", use).apply()
 
+    /** Apps the diary may call by name. */
+    var namedApps: Set<String>
+        get() = prefs.getStringSet("named_apps", emptySet())!!.toSet()
+        set(value) = prefs.edit().putStringSet("named_apps", value).apply()
+
+    /** The way into the owner's document, readable by the server only. Empty until connected. */
+    var docGrant by text("doc_grant")
+    var docId by text("doc_id")
+    /** Set while the browser is out asking for one. */
+    var docNonce by text("doc_nonce")
+
     val isConfigured get() = endpoint.isNotEmpty() && device.isNotEmpty() && token.isNotEmpty()
 
     private fun text(key: String, default: String = "") = Pref(

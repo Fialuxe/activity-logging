@@ -25,6 +25,7 @@ test/               node --test suites (D1 stub = node:sqlite + real schema)
 | `GET /report/latest` | read token | latest nightly coverage + silent-device report |
 | `GET /status?device=...` | that device's write token | app-facing status: own last ingest/heartbeat, recent coverage days, silent device names, calendar writer state (DESIGN.md §17) |
 | `POST /calendar` | a phone's write token | events of the owner's Google calendars for the diary `{device, ids[], from, to}`; not stored |
+| `POST /doc/connect`, `GET /doc/callback`, `POST /doc/token` | a phone's write token (the callback: a sealed `state`) | access to the one Google Doc the owner picks; the phone keeps the permission, encrypted |
 | `POST /run?date=` | read token | recompute one JST date now and sync its calendar events |
 
 Record shape is DESIGN.md section 3 (`start`/`end` ISO strings or
@@ -166,6 +167,17 @@ moves or merges its block, the memo moves with it; when nothing covers
 that time any more, the event is left alone instead of deleted.
 
 A block that runs past midnight is split at 00:00, one part per day.
+
+## A shared Google Doc (optional)
+
+The Android app can show one Google Doc and put the diary into it. It
+uses the same OAuth client, with a permission for that single file:
+
+1. In the same project, enable the **Google Docs API** and the
+   **Google Picker API**.
+2. Add `https://<your worker>/doc/callback` to the client's authorized
+   redirect URIs. Keep the existing one.
+3. In the app, open ドキュメント and connect.
 
 ## Claude Code in the cloud (optional)
 

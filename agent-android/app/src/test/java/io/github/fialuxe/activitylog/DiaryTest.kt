@@ -118,12 +118,16 @@ class DiaryTest {
     @Test fun phoneUseSaysWhatWasDoneNotInWhichApp() {
         var from = at(900)
         fun use(app: String, minutes: Int) = Session(app, from, from + minutes * 60_000L).also { from = it.endMs }
-        fun phone(vararg uses: Session) =
-            diaryOf(date, start, end, Traces(phone = Day(start, end, uses.toList(), 0))).text(zone).split("\n\n")[1]
+        fun phone(vararg uses: Session, named: Set<String> = emptySet()) =
+            diaryOf(date, start, end, Traces(phone = Day(start, end, uses.toList(), 0), namedApps = named)).text(zone).split("\n\n")[1]
         assertEquals(
             "スマホを2時間5分使った（AIとの会話 1時間10分、連絡 25分、調べもの 20分など）",
             phone(use("Claude", 40), use("Slack", 15), use("ChatGPT", 30), use("LINE", 10), use("Edge", 20), use("ひみつ", 10)))
         assertEquals("スマホを30分使った", phone(use("ひみつ", 30)))
+        // Named by the owner: always there, however short, and no longer part of what it was in.
+        assertEquals(
+            "スマホを44分使った（AIとの会話 30分、Slack 12分、ひみつ 2分）",
+            phone(use("Claude", 30), use("Slack", 12), use("ひみつ", 2), named = setOf("Slack", "ひみつ")))
         assertEquals("書きもの", doingIn("Google Docs"))
         assertEquals("行き方の確認", doingIn("Google Maps"))
         assertEquals(null, doingIn("Online"))

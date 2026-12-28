@@ -20,6 +20,8 @@ class DiaryStoreTest {
             store.rewrite("pc:1", Edit(1000, "図鑑"))
             // As version 2.5 left it.
             store.writableDatabase.execSQL("DROP TABLE projects")
+            store.writableDatabase.execSQL("DROP TABLE shared")
+            store.writableDatabase.execSQL("DROP TABLE ticks")
             store.writableDatabase.version = 2
         }
         DiaryStore(context, "old.db").use { store ->

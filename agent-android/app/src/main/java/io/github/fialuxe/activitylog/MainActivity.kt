@@ -9,12 +9,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.CalendarContract
+import android.util.Base64
 import android.util.Size
 import android.widget.Toast
 import android.provider.Settings as SystemSettings
@@ -27,15 +30,22 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.lifecycleScope
 import io.github.fialuxe.activitylog.ui.ActivityLogTheme
+import io.github.fialuxe.activitylog.ui.AppsScreen
+import io.github.fialuxe.activitylog.ui.AppsState
 import io.github.fialuxe.activitylog.ui.CalendarChoice
 import io.github.fialuxe.activitylog.ui.DAYS_KEPT
+import io.github.fialuxe.activitylog.ui.DIARY_DAYS
 import io.github.fialuxe.activitylog.ui.DayScreen
 import io.github.fialuxe.activitylog.ui.DayState
 import io.github.fialuxe.activitylog.ui.DiaryActions
 import io.github.fialuxe.activitylog.ui.DiaryScreen
 import io.github.fialuxe.activitylog.ui.DiaryState
+import io.github.fialuxe.activitylog.ui.DocActions
+import io.github.fialuxe.activitylog.ui.DocScreen
+import io.github.fialuxe.activitylog.ui.DocState
 import io.github.fialuxe.activitylog.ui.Extra
 import io.github.fialuxe.activitylog.ui.Frame
 import io.github.fialuxe.activitylog.ui.Notice
@@ -44,6 +54,7 @@ import io.github.fialuxe.activitylog.ui.SettingsState
 import io.github.fialuxe.activitylog.ui.Setup
 import io.github.fialuxe.activitylog.ui.Tab
 import java.io.IOException
+import java.security.SecureRandom
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
@@ -98,24 +109,29 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         inSettings = !settings.isConfigured || !usage.hasAccess()
-        if (savedInstanceState == null) onNote(intent)
+        docConnected = settings.docGrant.isNotEmpty()
+        if (savedInstanceState == null) onAsked(intent)
         if (settings.isConfigured) SyncJobService.schedule(this)
         setContent {
             ActivityLogTheme {
-                BackHandler(enabled = inSettings) { leaveSettings() }
-                if (inSettings) {
+                BackHandler(enabled = inSettings || inApps) { if (inApps) leaveApps() else leaveSettings() }
+                if (inApps) {
+                    val phone = diary?.facts?.firstOrNull { it.name == "スマホ" }
+                    AppsScreen(AppsState(apps, namedApps, phone?.sentence), ::nameApp, ::leaveApps, ::iconOf)
+                } else if (inSettings) {
                     SettingsScreen(
                         settingsState(), onUsage = { open(SystemSettings.ACTION_USAGE_ACCESS_SETTINGS) },
                         onTitles = { open(SystemSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
                         onAppInfo = ::openAppInfo,
                         onCalendar = ::useCalendar,
-                        onHome = ::setHome, onSave = ::save, onBack = ::leaveSettings)
+                        onHome = ::setHome, onApps = ::openApps, onDoc = ::connect, onSave = ::save, onBack = ::leaveSettings)
                 } else {
                     Frame(tab, onTab = ::show, onSettings = { inSettings = true }) {
                         when (tab) {
                             Tab.DIARY -> DiaryScreen(
                                 DiaryState(date, LocalDate.now(), diary, notice(others = false), setup(), copied), actions, writeNow = writing) { writing = false }
                             Tab.PHONE -> DayScreen(dayState(), onDate = ::go, onSend = ::send)
+                            Tab.DOC -> DocScreen(docState(), docActions)
                         }
                     }
                 }
@@ -156,10 +172,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        onNote(intent)
+        onAsked(intent)
     }
 
-    private fun onNote(intent: Intent) {
+    private fun onAsked(intent: Intent) {
+        intent.data?.let(::onPicked)
         if (intent.action != ACTION_NOTE) return
         inSettings = false
         tab = Tab.DIARY
@@ -171,6 +188,8 @@ class MainActivity : ComponentActivity() {
         tab = next
         val oldest = LocalDate.now().minusDays(DAYS_KEPT)
         if (next == Tab.PHONE && date < oldest) go(oldest)
+        if (next == Tab.DIARY && date < LocalDate.now().minusDays(DIARY_DAYS)) go(LocalDate.now())
+        if (next == Tab.DOC) readDoc()
     }
 
     private fun go(to: LocalDate) {
@@ -212,6 +231,7 @@ class MainActivity : ComponentActivity() {
                     Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, it.text()), null))
             }
         },
+        onApps = ::openApps,
         thumbnail = { uri ->
             withContext(Dispatchers.IO) {
                 try {
@@ -235,8 +255,173 @@ class MainActivity : ComponentActivity() {
             modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
             photos = traces.photos(start, end), calls = traces.calls(start, end),
             plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
-            phone = day, night = night, edits = store.edits(start, end), projects = store.projects()))
+            phone = day, night = night, edits = store.edits(start, end), projects = store.projects(),
+            namedApps = settings.namedApps))
     }
+
+    private var inApps by mutableStateOf(false)
+    private var apps by mutableStateOf<List<AppTotal>?>(null)
+    private var namedApps by mutableStateOf(emptySet<String>())
+    private var packages = emptyMap<String, String>()
+
+    private fun openApps() {
+        inApps = true
+        namedApps = settings.namedApps
+        lifecycleScope.launch {
+            apps = withContext(Dispatchers.Default) {
+                if (!usage.hasAccess()) return@withContext emptyList()
+                val end = System.currentTimeMillis()
+                val start = end - NAMING_MS
+                val events = usage.read(start, end)
+                packages = events.mapNotNull { it.packageName }.distinct().associateBy { usage.appInfo(it).label }
+                dayOf(events, start, end, end, ::labelOf).apps.filter { it.durationMs >= 60_000 }
+            }
+        }
+    }
+
+    private fun nameApp(app: String, named: Boolean) {
+        namedApps = if (named) namedApps + app else namedApps - app
+        settings.namedApps = namedApps
+        load()
+    }
+
+    private fun leaveApps() {
+        inApps = false
+    }
+
+    private suspend fun iconOf(app: String): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            packages[app]?.let { packageManager.getApplicationIcon(it).toBitmap(ICON_PX, ICON_PX) }
+        } catch (_: PackageManager.NameNotFoundException) {
+            null // Removed since.
+        }
+    }
+
+    private val docSync by lazy { DocSync(store) }
+    private var doc by mutableStateOf<Doc?>(null)
+    private var docPage by mutableStateOf<DocPage?>(null)
+    private var docBusy by mutableStateOf(false)
+    private var docProblem by mutableStateOf<String?>(null)
+    private var docConnected by mutableStateOf(false)
+    private var docKey: DocKey? = null
+    private var docReadMs = 0L
+
+    private fun docState() = DocState(
+        date, LocalDate.now(), docConnected, docPage?.takeIf { it.diary === diary && it.doc === doc }, docBusy,
+        docProblem?.let { Notice(it, if (docConnected) "選び直す" else null, ::connect) }
+            ?: if (settings.isConfigured) null else Notice("送り先が決まっていません", "設定") { inSettings = true })
+
+    private val docActions = DocActions(
+        onDate = ::go,
+        onConnect = ::connect,
+        onOpen = { doc?.let { openPage("https://docs.google.com/document/d/${it.id}/edit") } },
+        onReload = { readDoc(again = true) },
+        onTick = { key, ticked -> store.tick(date, key, ticked); compare() },
+        onSend = ::sendToDoc,
+        onTakeIn = { docPage?.let { docSync.takeIn(it) }; load() })
+
+    /** Sets the day of the app beside the day of the document. */
+    private fun compare() {
+        val doc = doc ?: return
+        val diary = diary ?: return
+        docPage = docSync.page(doc, diary, LocalDate.now())
+    }
+
+    private fun connect() = withDoc {
+        val nonce = Base64.encodeToString(ByteArray(24).also(SecureRandom()::nextBytes), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val url = withContext(Dispatchers.IO) { server().docConnectUrl(nonce) }
+        settings.docNonce = nonce
+        openPage(url)
+    }
+
+    /** Back from the browser. Only an answer to our own question counts. */
+    private fun onPicked(link: Uri) {
+        val asked = settings.docNonce
+        val grant = link.getQueryParameter("grant").orEmpty()
+        if (asked.isEmpty() || grant.isEmpty() || link.getQueryParameter("nonce") != asked) return
+        settings.docNonce = ""
+        settings.docGrant = grant
+        docConnected = true
+        docKey = null
+        doc = null
+        docPage = null
+        docProblem = null
+        inSettings = false
+        tab = Tab.DOC
+        readDoc(again = true, picked = true)
+    }
+
+    private fun readDoc(again: Boolean = false, picked: Boolean = false) {
+        if (!docConnected || (!again && doc != null && System.currentTimeMillis() - docReadMs < FETCH_MS)) return
+        withDoc {
+            val read = withContext(Dispatchers.IO) { googleDocs().read() }
+            if (picked && read.id != settings.docId) withContext(Dispatchers.IO) { store.forgetShared() }
+            settings.docId = read.id
+            show(read)
+            if (read.days.isEmpty()) docProblem = "このドキュメントに、日付の見出し（20261228 など）が見つかりません"
+        }
+    }
+
+    private fun show(read: Doc) {
+        doc = read
+        docReadMs = System.currentTimeMillis()
+        compare()
+    }
+
+    /** Sends exactly what is on the screen, or nothing. */
+    private fun sendToDoc() {
+        val seen = docPage ?: return
+        withDoc {
+            val google = withContext(Dispatchers.IO) { googleDocs() }
+            show(withContext(Dispatchers.IO) { google.read() })
+            val page = docPage ?: return@withDoc
+            if (page.diary !== seen.diary || page.changes.map { it.copy(threads = emptyList()) } != seen.changes.map { it.copy(threads = emptyList()) }) {
+                docProblem = "ドキュメントが変わっていたので読み直しました。確かめて、もう一度押してください"
+                return@withDoc
+            }
+            withContext(Dispatchers.IO) {
+                google.write(page.doc, page.plan.requests)
+                docSync.sent(page)
+            }
+            show(withContext(Dispatchers.IO) { google.read() })
+        }
+    }
+
+    private fun withDoc(work: suspend () -> Unit) {
+        if (docBusy || !settings.isConfigured) return
+        docBusy = true
+        docProblem = null
+        lifecycleScope.launch {
+            try {
+                work()
+            } catch (e: ServerException) {
+                docProblem = when (e.status) {
+                    400 -> "Googleが受け付けませんでした。読み直して、もう一度試してください"
+                    401, 410 -> "許可が切れました。もう一度ドキュメントを選んでください"
+                    403, 404 -> "このドキュメントを開けませんでした（${e.status}）"
+                    else -> "ドキュメントにつながりませんでした（${e.status}）"
+                }
+                docKey = null
+            } catch (_: IOException) {
+                docProblem = "ドキュメントにつながりませんでした。通信を確かめてください"
+            } catch (_: JSONException) {
+                docProblem = "Googleの返事を読めませんでした"
+            } finally {
+                docBusy = false
+            }
+        }
+    }
+
+    /** Blocking. */
+    private fun googleDocs(): GoogleDocs {
+        val key = docKey?.takeIf { it.untilMs - System.currentTimeMillis() > KEY_SPARE_MS } ?: server().docKey(settings.docGrant)
+        docKey = key
+        return GoogleDocs(key)
+    }
+
+    private fun server() = Server(settings.endpoint, settings.device, settings.token)
+
+    private fun openPage(url: String) = open(Intent.ACTION_VIEW, Uri.parse(url))
 
     private fun useCalendar(calendar: DeviceCalendar, use: Boolean) {
         settings.use(calendar, use)
@@ -327,6 +512,7 @@ class MainActivity : ComponentActivity() {
                 home = store.places().firstOrNull { it.home }
                 writeDiary(target, day, night, online)
             }
+            compare()
             fetchCalendars(target)
         }
     }
@@ -353,8 +539,7 @@ class MainActivity : ComponentActivity() {
             val answer = withContext(Dispatchers.IO) {
                 try {
                     calendarProblem = null
-                    Server(settings.endpoint, settings.device, settings.token)
-                        .calendars(ids, startOf(target), startOf(target.plusDays(1)))
+                    server().calendars(ids, startOf(target), startOf(target.plusDays(1)))
                 } catch (e: ServerException) {
                     calendarProblem = "Googleカレンダーを読めませんでした（${e.status}）"
                     null
@@ -390,7 +575,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun fetchStatus(): ServerStatus? = try {
-        Server(settings.endpoint, settings.device, settings.token).status()
+        server().status()
     } catch (_: IOException) {
         null
     }
@@ -465,7 +650,7 @@ class MainActivity : ComponentActivity() {
         extras = if (nowMs > 0) extras() else emptyList(),
         home = home?.let { "設定済み。引っ越したら、新しい家で押してください。" },
         endpoint = settings.endpoint, device = settings.device, hasToken = settings.token.isNotEmpty(),
-        checking = checking, result = saved)
+        namedApps = settings.namedApps, docConnected = docConnected, checking = checking, result = saved)
 
     /** Launchers and system surfaces: they cover an app without being one. */
     private fun coveringPackages(): Set<String> {
@@ -489,6 +674,9 @@ class MainActivity : ComponentActivity() {
         private const val LOOKBACK_MS = 12 * 3_600_000L
         private const val OPEN_SEND_MS = 15 * 60_000L
         private const val FETCH_MS = 60_000L
+        private const val KEY_SPARE_MS = 5 * 60_000L
+        private const val NAMING_MS = 7 * 86_400_000L
+        private const val ICON_PX = 120
 
         /** Mirrors DEFAULT_SYSTEM_PACKAGES in worker/blocks.js, minus what phones never show. */
         private val SYSTEM_SURFACES = setOf(

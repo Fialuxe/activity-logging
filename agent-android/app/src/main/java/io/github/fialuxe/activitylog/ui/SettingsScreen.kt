@@ -59,6 +59,8 @@ data class SettingsState(
     val endpoint: String,
     val device: String,
     val hasToken: Boolean,
+    val namedApps: Set<String> = emptySet(),
+    val docConnected: Boolean = false,
     val checking: Boolean = false,
     /** Result of the last save: what happened, and whether it worked. */
     val result: Pair<String, Boolean>? = null,
@@ -72,6 +74,8 @@ fun SettingsScreen(
     onAppInfo: () -> Unit,
     onCalendar: (DeviceCalendar, Boolean) -> Unit,
     onHome: () -> Unit,
+    onApps: () -> Unit,
+    onDoc: () -> Unit,
     onSave: (endpoint: String, device: String, token: String) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -116,6 +120,14 @@ fun SettingsScreen(
             }
             TextButton(onHome, Modifier.offset(x = 12.dp)) { Text("ここを家にする") }
         }
+
+        Heading("日報を人に見せるとき")
+        Choice(
+            "名前を見せるアプリ", state.namedApps.sorted().joinToString("、").ifEmpty { "なし。「調べもの」「連絡」のように書きます。" }, "選ぶ", onApps)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Choice(
+            "日報のドキュメント", if (state.docConnected) "つながっています。" else "Google ドキュメントと行き来できます。",
+            if (state.docConnected) "選び直す" else "つなぐ", onDoc)
 
         if (state.calendars.isNotEmpty()) {
             Heading("日報に使うカレンダー")
@@ -195,12 +207,16 @@ private fun CalendarSwitch(choice: CalendarChoice, onChange: (Boolean) -> Unit) 
 }
 
 @Composable
-private fun Permission(name: String, why: String, allowed: Boolean, onOpen: () -> Unit) {
+private fun Permission(name: String, why: String, allowed: Boolean, onOpen: () -> Unit) =
+    Choice(name, why, if (allowed) "✓ 許可済み" else "許可する", onOpen)
+
+@Composable
+private fun Choice(name: String, why: String, action: String, onOpen: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(name, fontSize = 16.sp)
             Text(why, fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        TextButton(onOpen, Modifier.offset(x = 12.dp)) { Text(if (allowed) "✓ 許可済み" else "許可する") }
+        TextButton(onOpen, Modifier.offset(x = 12.dp)) { Text(action) }
     }
 }

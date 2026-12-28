@@ -35,6 +35,8 @@ data class Traces(
     val edits: Map<String, Edit> = emptyMap(),
     /** What the owner calls each project, by [Line.project]. */
     val projects: Map<String, String> = emptyMap(),
+    /** Apps to call by name; of the others, only what is done in them. */
+    val namedApps: Set<String> = emptySet(),
 )
 
 enum class Where { UNKNOWN, HOME, OUT, MOVING }
@@ -125,7 +127,7 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
             }
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
-                    entry.startMs, atComputer(entry.title.replace(TIME_PREFIX, ""), duration(entry.endMs - entry.startMs)),
+                    entry.startMs, atComputer(entry.title.replace(TIME_PREFIX, ""), duration(entry.endMs - entry.startMs), traces.namedApps),
                     "pc:${entry.startMs}")
             }
             // The same event often sits in several shared calendars.
@@ -200,11 +202,11 @@ private fun Move.sentence(before: Move?, modes: List<ModeChange>): String {
 }
 
 /** [title] as worker/calendar.js writes it: "App ⇄ App / what — why". */
-private fun atComputer(title: String, time: String): String {
+private fun atComputer(title: String, time: String, named: Set<String>): String {
     val apps = title.substringBefore(" / ").substringBefore(" — ").split(" ⇄ ", ", ")
     val what = title.substringAfter(" / ", "").substringBefore(" — ").trim()
-    val doings = apps.mapNotNull(::doingIn).distinct()
-    return "PCで" + (if (doings.isEmpty()) "${apps.joinToString("と")}を${time}使った" else "${doings.joinToString("と")}を${time}した") +
+    val doings = apps.mapNotNull { if (it in named) it else doingIn(it) }.distinct()
+    return "PCで" + (if (doings.all { it in named }) "${doings.ifEmpty { apps }.joinToString("と")}を${time}使った" else "${doings.joinToString("と")}を${time}した") +
         if (what.isEmpty()) "" else "（$what）"
 }
 
@@ -224,11 +226,13 @@ private fun List<Work>.inStretches(): List<Work> = fold(ArrayList()) { stretches
 
 private fun facts(traces: Traces) = buildList {
     traces.phone?.takeIf { it.totalMs >= 60_000 }?.let { day ->
-        val doings = day.apps.groupBy { doingIn(it.app) }.mapValues { (_, apps) -> apps.sumOf { it.durationMs } }
-            .filter { (doing, ms) -> doing != null && ms >= NOTABLE_MS }.entries.sortedByDescending { it.value }.take(4)
+        val (named, others) = day.apps.partition { it.app in traces.namedApps }
+        val doings = (named.filter { it.durationMs >= 60_000 }.map { it.app to it.durationMs } +
+            others.groupBy { doingIn(it.app) }.mapNotNull { (doing, apps) -> doing?.to(apps.sumOf { it.durationMs }) }
+                .filter { it.second >= NOTABLE_MS }.sortedByDescending { it.second }.take(4)).sortedByDescending { it.second }
         val inside = if (doings.isEmpty()) "" else
-            doings.joinToString("、", "（", if (day.totalMs - doings.sumOf { it.value } >= NOTABLE_MS) "など）" else "）") {
-                "${it.key} ${duration(it.value)}"
+            doings.joinToString("、", "（", if (day.totalMs - doings.sumOf { it.second } >= NOTABLE_MS) "など）" else "）") {
+                "${it.first} ${duration(it.second)}"
             }
         val total = duration(day.totalMs)
         add(Fact("スマホ", total + inside, "スマホを${total}使った$inside"))
