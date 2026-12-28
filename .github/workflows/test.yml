@@ -50,6 +50,14 @@ jobs:
           python "$HOME/.activity-log/claude_activity_hook.py" --check
           if ($LASTEXITCODE) { exit 1 }
           Get-Content "$env:LOCALAPPDATA/activity-log/agent.log"
+          $check = 'import sys, install_windows; sys.exit(not install_windows.agent_running())'
+          $env:PYTHONPATH = '../claude-hooks'
+          python -c $check
+          if ($LASTEXITCODE) { exit 1 }
+          Stop-Process -Name activity-agent; Start-Sleep 1
+          python -c $check
+          if (-not $LASTEXITCODE) { exit 1 }
+          python setup.py
           python setup.py  # Again, over a running agent.
           if (-not (Get-Process activity-agent)) { exit 1 }
 

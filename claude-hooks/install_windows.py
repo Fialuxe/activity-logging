@@ -118,7 +118,6 @@ def install_agent(home: Path, bundle: dict[str, Any]) -> Path:
         [str(exe)], cwd=folder, close_fds=True,
         creationflags=subprocess.DETACHED_PROCESS
         | subprocess.CREATE_NEW_PROCESS_GROUP)
-    time.sleep(3)
     return folder
 
 
@@ -181,11 +180,23 @@ def server_accepts(config: dict[str, Any]) -> str:
         return "つながりません（%s）" % error
 
 
-def agent_running() -> bool:
-    listed = subprocess.run(
-        ["tasklist", "/FI", "IMAGENAME eq activity-agent.exe", "/NH"],
-        capture_output=True, check=False).stdout
-    return b"activity-agent" in listed.lower()
+def agent_running(wait_seconds: float = 0) -> bool:
+    """Whether the agent holds its single-instance mutex. tasklist once
+    missed an agent that was running and sending."""
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    until = time.monotonic() + wait_seconds
+    while True:
+        handle = kernel32.OpenMutexW(
+            0x00100000, False, "Local\\ActivityLoggingAgent")
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.5)
 
 
 def main() -> int:
@@ -207,7 +218,7 @@ def main() -> int:
         return 1
     print("Claude Codeの記録: 入りました（%s）" % config["device"])
     print("サーバー:", server_accepts(config))
-    print("常駐アプリ:", "動いています" if agent_running() else "止まっています",
+    print("常駐アプリ:", "動いています" if agent_running(15) else "止まっています",
           "/ 自動起動:", folder or "登録なし")
     return 0
 
