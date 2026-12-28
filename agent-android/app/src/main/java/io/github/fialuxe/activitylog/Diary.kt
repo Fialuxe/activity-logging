@@ -33,6 +33,8 @@ data class Traces(
     /** Phone use from the evening before, to tell when the night ended. */
     val night: List<Session> = emptyList(),
     val edits: Map<String, Edit> = emptyMap(),
+    /** What the owner calls each project, by [Line.project]. */
+    val projects: Map<String, String> = emptyMap(),
 )
 
 enum class Where { UNKNOWN, HOME, OUT, MOVING }
@@ -46,6 +48,10 @@ data class Line(
     val where: Where = Where.UNKNOWN,
     val note: Note? = null,
     val place: Place? = null,
+    /** The folder worked in, when the line is about one. */
+    val project: String? = null,
+    /** The part of [text] that names the place or project. */
+    val name: String = "",
     val photos: List<Photo> = emptyList(),
     /** False for a note added to a past day without saying when. */
     val timed: Boolean = true,
@@ -53,11 +59,14 @@ data class Line(
     val edited: Boolean = false,
 )
 
+/** Something about the whole day; [sentence] is how the report puts it. */
+data class Fact(val name: String, val value: String, val sentence: String)
+
 data class Diary(
     val date: LocalDate,
     val allDay: List<String>,
     val lines: List<Line>,
-    val facts: List<Pair<String, String>>,
+    val facts: List<Fact>,
     val feelings: List<Note>,
     val questions: List<Note>,
     /** Where the owner was when the day began. */
@@ -73,7 +82,7 @@ data class Diary(
         add("### ${date.format(DateTimeFormatter.BASIC_ISO_DATE)}")
         allDay.forEach { add("（終日）$it") }
         lines.forEach { add(if (it.timed) "${hhmm(it.atMs, zone)} ${it.text}" else it.text) }
-        facts.forEach { (name, value) -> add("（$name）$value") }
+        facts.forEach { add(it.sentence) }
         add("#### 【思ったこと・感じたこと】")
         feelings.forEach { add(it.text) }
         add("#### 【質問など】")
@@ -116,7 +125,7 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
             }
             marker != null -> if (inDay(entry.startMs) && entry.endMs - entry.startMs >= LONG_PC_MS) {
                 lines += Line(
-                    entry.startMs, "PC：${entry.title.replace(TIME_PREFIX, "")}（${duration(entry.endMs - entry.startMs)}）",
+                    entry.startMs, atComputer(entry.title.replace(TIME_PREFIX, ""), duration(entry.endMs - entry.startMs)),
                     "pc:${entry.startMs}")
             }
             // The same event often sits in several shared calendars.
@@ -126,9 +135,14 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     }
 
     for (work in claude.sortedBy { it.startMs }.inStretches().filter { it.workedMs >= LONG_PC_MS }) {
-        val name = if (work.project.isEmpty()) "Claude Code" else "Claude Code：${work.project}"
-        val result = if (work.result.isEmpty()) "" else " ${work.result}"
-        lines += Line(work.startMs, "$name（${duration(work.workedMs)}）$result", "pc:${work.startMs}")
+        val project = work.project.lowercase()
+        // A folder's name says little to others; the owner can give it a better one.
+        val name = traces.projects[project] ?: if (project.isEmpty()) "開発" else "開発（${work.project}）"
+        // What came of it helps only in the reader's language.
+        val result = work.result.takeIf { JAPANESE.containsMatchIn(it) }?.let { "。$it" }.orEmpty()
+        lines += Line(
+            work.startMs, "$WITH_AI${name}に${duration(work.workedMs)}取り組んだ$result", "pc:${work.startMs}",
+            project = project.ifEmpty { null }, name = name)
     }
 
     val opening = traces.moves.firstOrNull { it.atMs < startMs }
@@ -136,14 +150,14 @@ fun diaryOf(date: LocalDate, startMs: Long, endMs: Long, traces: Traces): Diary 
     for (move in traces.moves.filter { inDay(it.atMs) }) {
         // The very first place is where the phone began to watch, not an arrival.
         val words = if (previous == null && move.arrived) "" else move.sentence(previous, traces.modes)
-        lines += Line(move.atMs, words, "move:${move.atMs}", move.where, place = move.place)
+        lines += Line(move.atMs, words, "move:${move.atMs}", move.where, place = move.place, name = move.place.label)
         previous = move
     }
 
     for (group in traces.photos.sortedBy { it.atMs }.inBursts()) {
-        lines += Line(group.first().atMs, "写真 ${group.size}枚", "photo:${group.first().atMs}", photos = group)
+        lines += Line(group.first().atMs, "写真を${group.size}枚撮った", "photo:${group.first().atMs}", photos = group)
     }
-    for (call in traces.calls) lines += Line(call.atMs, "通話 ${call.name}（${duration(call.durationMs)}）", "call:${call.atMs}")
+    for (call in traces.calls) lines += Line(call.atMs, "${call.name}と${duration(call.durationMs)}電話した", "call:${call.atMs}")
     for (note in traces.notes) {
         if (note.kind == NoteKind.FEEL || note.kind == NoteKind.ASK) continue
         lines += Line(note.atMs, note.kind.prefix + note.text, note.key, note = note, timed = note.atMs < endMs - UNTIMED_MS)
@@ -176,13 +190,22 @@ private fun Move.sentence(before: Move?, modes: List<ModeChange>): String {
     val spent = before?.takeIf { it.arrived != arrived }?.let { atMs - it.atMs }?.takeIf { it >= 60_000 }
     if (!arrived) {
         if (place.home) return "外出"
-        return "${place.label} 発" + if (spent != null) "（滞在 ${duration(spent)}）" else ""
+        return "${place.label}を出た" + if (spent != null) "（滞在 ${duration(spent)}）" else ""
     }
     val round = before?.place?.id == place.id
     val how = if (spent == null) "" else transport(modes, before.atMs, atMs)
-    return (if (place.home) "帰宅" else "${place.label} 着") +
+    return (if (place.home) "帰宅" else "${place.label}に着いた") +
         if (spent == null) "" else
             "（${if (round) "外出" else "移動"} ${duration(spent)}${if (how.isEmpty()) "" else "：$how"}）"
+}
+
+/** [title] as worker/calendar.js writes it: "App ⇄ App / what — why". */
+private fun atComputer(title: String, time: String): String {
+    val apps = title.substringBefore(" / ").substringBefore(" — ").split(" ⇄ ", ", ")
+    val what = title.substringAfter(" / ", "").substringBefore(" — ").trim()
+    val doings = apps.mapNotNull(::doingIn).distinct()
+    return "PCで" + (if (doings.isEmpty()) "${apps.joinToString("と")}を${time}使った" else "${doings.joinToString("と")}を${time}した") +
+        if (what.isEmpty()) "" else "（$what）"
 }
 
 private data class Work(val project: String, val startMs: Long, val endMs: Long, val workedMs: Long, val result: String)
@@ -201,13 +224,22 @@ private fun List<Work>.inStretches(): List<Work> = fold(ArrayList()) { stretches
 
 private fun facts(traces: Traces) = buildList {
     traces.phone?.takeIf { it.totalMs >= 60_000 }?.let { day ->
-        val apps = day.apps.take(4).filter { it.durationMs >= 60_000 }.joinToString("、") { "${it.app} ${duration(it.durationMs)}" }
-        add("スマホ" to duration(day.totalMs) + if (apps.isEmpty()) "" else "：$apps")
+        val doings = day.apps.groupBy { doingIn(it.app) }.mapValues { (_, apps) -> apps.sumOf { it.durationMs } }
+            .filter { (doing, ms) -> doing != null && ms >= NOTABLE_MS }.entries.sortedByDescending { it.value }.take(4)
+        val inside = if (doings.isEmpty()) "" else
+            doings.joinToString("、", "（", if (day.totalMs - doings.sumOf { it.value } >= NOTABLE_MS) "など）" else "）") {
+                "${it.key} ${duration(it.value)}"
+            }
+        val total = duration(day.totalMs)
+        add(Fact("スマホ", total + inside, "スマホを${total}使った$inside"))
     }
-    traces.steps?.takeIf { it > 0 }?.let { add("歩数" to "%,d歩".format(it)) }
+    traces.steps?.takeIf { it > 0 }?.let { add(Fact("歩数", "%,d歩".format(it), "%,d歩歩いた".format(it))) }
     val heard = traces.plays.groupBy { it.title }.mapValues { (_, plays) -> plays.sumOf { it.endMs - it.startMs } }
         .filter { it.value >= LONG_PLAY_MS }.entries.sortedByDescending { it.value }.take(5)
-    if (heard.isNotEmpty()) add("観た・聴いた" to heard.joinToString("") { "「${it.key}」" })
+    if (heard.isNotEmpty()) {
+        val titles = heard.joinToString("") { "「${it.key}」" }
+        add(Fact("観た・聴いた", titles, "${titles}を観た・聴いた"))
+    }
 }
 
 private val CalendarEntry.isSleep get() =
@@ -248,12 +280,13 @@ fun writtenTime(input: String, startMs: Long): Pair<Long, String>? =
 fun timeOfNew(startMs: Long, endMs: Long, nowMs: Long): Long =
     if (nowMs in startMs until endMs) minOf(nowMs, endMs - UNTIMED_MS - 1) else endMs - 1
 
-/** The new name, when only the place's name in [line] was changed. */
-fun renamedPlace(line: Line, text: String): String? {
-    val label = line.place?.takeUnless { it.home }?.label ?: return null
-    if (line.edited || !line.text.startsWith(label)) return null
-    val rest = line.text.removePrefix(label)
-    return text.takeIf { it.endsWith(rest) }?.removeSuffix(rest)?.trim()?.takeIf { it.isNotEmpty() && it != label }
+/** The new name, when only the place's or project's name in [line] was changed. */
+fun renamed(line: Line, text: String): String? {
+    val before = if (line.project != null) WITH_AI else ""
+    if (line.edited || line.name.isEmpty() || !line.text.startsWith(before + line.name)) return null
+    val rest = line.text.removePrefix(before + line.name)
+    if (rest.isEmpty() || !text.startsWith(before) || !text.endsWith(rest)) return null
+    return text.drop(before.length).removeSuffix(rest).trim().takeIf { it.isNotEmpty() && it != line.name }
 }
 
 private const val HOUR_MS = 3_600_000L
@@ -261,10 +294,13 @@ private const val NIGHT_MS = 3 * HOUR_MS
 private const val LONG_PC_MS = 15 * 60_000L
 private const val BREAK_MS = 60 * 60_000L
 private const val LONG_PLAY_MS = 3 * 60_000L
+private const val NOTABLE_MS = 5 * 60_000L
 private const val BURST_MS = 20 * 60_000L
 
 /** A note at the very end of a day is one whose time was never given. */
 private const val UNTIMED_MS = 1_000L
+private const val WITH_AI = "AIと"
+private val JAPANESE = Regex("""[\p{IsHiragana}\p{IsKatakana}\p{IsHan}]""")
 private val SLEEP_TITLES = setOf("sleep", "nap", "睡眠", "昼寝")
 private val ASLEEP = Regex("""Asleep: (?:(\d+)h)? ?(?:(\d+)m)?""")
 private val MARKER = Regex("""activity-log:([^:\s]+):\d{4}-""")

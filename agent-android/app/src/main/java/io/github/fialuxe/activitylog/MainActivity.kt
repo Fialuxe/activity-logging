@@ -182,10 +182,12 @@ class MainActivity : ComponentActivity() {
     private val actions = DiaryActions(
         onDate = ::go,
         onWrite = { line, atMs, text ->
-            val renamed = renamedPlace(line, text)
+            val renamed = renamed(line, text)
             when {
                 line.note != null -> store.save(line.note.copy(atMs = atMs, kind = NoteKind.DID, text = text))
-                renamed != null && atMs == line.atMs -> store.rename(line.place!!.id, renamed, byOwner = true)
+                renamed != null && atMs == line.atMs && line.project != null -> store.nameProject(line.project, renamed)
+                renamed != null && atMs == line.atMs && line.place?.home == false ->
+                    store.rename(line.place.id, renamed, byOwner = true)
                 else -> store.rewrite(line.key, Edit(atMs, text))
             }
             load()
@@ -233,7 +235,7 @@ class MainActivity : ComponentActivity() {
             modes = store.modes(start - LOOKBACK_MS, end), notes = store.notes(start, end),
             photos = traces.photos(start, end), calls = traces.calls(start, end),
             plays = PlayStore.get(this).during(start, end), steps = traces.steps(start, minOf(end, nowMs)),
-            phone = day, night = night, edits = store.edits(start, end)))
+            phone = day, night = night, edits = store.edits(start, end), projects = store.projects()))
     }
 
     private fun useCalendar(calendar: DeviceCalendar, use: Boolean) {

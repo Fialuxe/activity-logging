@@ -42,15 +42,15 @@ class DiaryTest {
             （終日）大掃除
             0030 睡眠
             0800 起床（睡眠 7時間10分）
-            1308 PC：Unity（30分）
+            1308 PCでUnityを30分使った
             1510 外出
-            1555 大学 着（移動 45分：乗り物30分・徒歩15分）
+            1555 大学に着いた（移動 45分：乗り物30分・徒歩15分）
             1615 読書会
-            1810 大学 発（滞在 2時間15分）
+            1810 大学を出た（滞在 2時間15分）
             1900 帰宅（移動 50分）
             2000 昼寝
             2100 良かった点：早めに始めた
-            （歩数）6,204歩
+            6,204歩歩いた
             #### 【思ったこと・感じたこと】
             静かな日だった
             #### 【質問など】
@@ -97,18 +97,44 @@ class DiaryTest {
         val lines = diaryOf(date, start, end, traces).lines
         val edits = mapOf(lines[2].key to Edit(at(1100), "読書会は延期"), lines[3].key to Edit(at(1800), ""))
         assertEquals(
-            listOf("1100 読書会は延期", "1200 外出", "1300 大学 着（移動 1時間）"), lines(traces.copy(edits = edits)))
+            listOf("1100 読書会は延期", "1200 外出", "1300 大学に着いた（移動 1時間）"), lines(traces.copy(edits = edits)))
         // The phone's own wording may change; the line is still the same one.
         val renamed = traces.copy(moves = traces.moves.dropLast(1) + Move(at(1300), true, campus.copy(name = "図書館")))
         assertEquals(lines[1].key, diaryOf(date, start, end, renamed).lines[1].key)
     }
 
     @Test fun changingOnlyThePlaceNameRenamesThePlace() {
-        val arrival = Line(at(1300), "大学 着（移動 1時間）", "move:1", place = campus)
-        assertEquals("図書館", renamedPlace(arrival, "図書館 着（移動 1時間）"))
-        assertEquals(null, renamedPlace(arrival, "図書館で勉強"))
-        assertEquals(null, renamedPlace(arrival, "大学 着（移動 1時間）"))
-        assertEquals(null, renamedPlace(Line(at(1200), "外出", "move:2", place = home), "散歩"))
+        val arrival = Line(at(1300), "大学に着いた（移動 1時間）", "move:1", place = campus, name = "大学")
+        assertEquals("図書館", renamed(arrival, "図書館に着いた（移動 1時間）"))
+        assertEquals(null, renamed(arrival, "図書館で勉強"))
+        assertEquals(null, renamed(arrival, "大学に着いた（移動 1時間）"))
+        assertEquals(null, renamed(Line(at(1200), "外出", "move:2", place = home, name = "家"), "散歩"))
+        val work = Line(at(900), "AIと開発（zukan）に30分取り組んだ", "pc:1", project = "zukan", name = "開発（zukan）")
+        assertEquals("図鑑づくり", renamed(work, "AIと図鑑づくりに30分取り組んだ"))
+        assertEquals(null, renamed(work, "図鑑づくりに30分取り組んだ"))
+        assertEquals(null, renamed(work.copy(project = null), "AIと図鑑づくりに30分取り組んだ"))
+    }
+
+    @Test fun phoneUseSaysWhatWasDoneNotInWhichApp() {
+        var from = at(900)
+        fun use(app: String, minutes: Int) = Session(app, from, from + minutes * 60_000L).also { from = it.endMs }
+        fun phone(vararg uses: Session) =
+            diaryOf(date, start, end, Traces(phone = Day(start, end, uses.toList(), 0))).text(zone).split("\n\n")[1]
+        assertEquals(
+            "スマホを2時間5分使った（AIとの会話 1時間10分、連絡 25分、調べもの 20分など）",
+            phone(use("Claude", 40), use("Slack", 15), use("ChatGPT", 30), use("LINE", 10), use("Edge", 20), use("ひみつ", 10)))
+        assertEquals("スマホを30分使った", phone(use("ひみつ", 30)))
+        assertEquals("書きもの", doingIn("Google Docs"))
+        assertEquals("行き方の確認", doingIn("Google Maps"))
+        assertEquals(null, doingIn("Online"))
+    }
+
+    @Test fun computerUseReadsAsASentence() {
+        fun pc(title: String) = lines(Traces(calendar = listOf(CalendarEntry(
+            "09:00–09:47（47分）$title", at(900), at(947), description = "activity-log:win-home:2026-12-18")))).single()
+        assertEquals("0900 PCで調べものとプログラミングを47分した", pc("Google Chrome ⇄ Windows Terminal"))
+        assertEquals("0900 PCで調べものを47分した（地図の作り方）", pc("Edge / 地図の作り方 — 続き"))
+        assertEquals("0900 AIと開発（zukan）に47分取り組んだ", pc("Claude Code / zukan — 直して"))
     }
 
     @Test fun settingTheHomeIsNoReturn() {
@@ -124,15 +150,16 @@ class DiaryTest {
             block(900, 1000, "09:00–10:00（60分）Claude Code / 地図 — 直して / もう一度 — 頼む", "10:00 結果：調べた"),
             block(1020, 1030, "10:20–10:30（10分）Claude Code / 地図 — # 指示", "10:30 結果：矢印の向きを直した"),
             block(1040, 1110, "10:40–11:10（30分）Claude Code / 図鑑 — 続き"),
-            block(1120, 1140, "11:20–11:40（20分）Claude Code / 地図"),
+            block(1120, 1140, "11:20–11:40（20分）Claude Code / 地図", "11:40 結果：Fix the arrow"),
             block(1300, 1330, "13:00–13:30（30分）Claude Code / 地図 — 午後の分"),
             block(1335, 1340, "13:35–13:40（5分）Claude Code"),
             block(1400, 1430, "14:00–14:30（30分）Unity"),
-            CalendarEntry("Claude Code 勉強会", at(1600), at(1700)))))
+            CalendarEntry("Claude Code 勉強会", at(1600), at(1700))), projects = mapOf("地図" to "地図づくり")))
         assertEquals(
             listOf(
-                "0900 Claude Code：地図（1時間10分） 矢印の向きを直した", "1040 Claude Code：図鑑（30分）", "1120 Claude Code：地図（20分）",
-                "1300 Claude Code：地図（30分）", "1400 PC：Unity（30分）", "1600 Claude Code 勉強会"),
+                "0900 AIと地図づくりに1時間10分取り組んだ。矢印の向きを直した", "1040 AIと開発（図鑑）に30分取り組んだ",
+                "1120 AIと地図づくりに20分取り組んだ", "1300 AIと地図づくりに30分取り組んだ", "1400 PCでUnityを30分使った",
+                "1600 Claude Code 勉強会"),
             diary.lines.map { "${hhmm(it.atMs, zone)} ${it.text}" })
     }
 }

@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.fialuxe.activitylog.Diary
+import io.github.fialuxe.activitylog.Fact
 import io.github.fialuxe.activitylog.Line
 import io.github.fialuxe.activitylog.Note
 import io.github.fialuxe.activitylog.NoteKind
@@ -295,13 +296,13 @@ private fun Thumbnail(uri: Uri, load: suspend (Uri) -> Bitmap?) {
 }
 
 @Composable
-private fun Facts(facts: List<Pair<String, String>>) {
+private fun Facts(facts: List<Fact>) {
     if (facts.isEmpty()) return
     Column(
         Modifier.fillMaxWidth().padding(top = 16.dp).clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
-        for ((name, value) in facts) {
+        for ((name, value, _) in facts) {
             Column(Modifier.padding(vertical = 5.dp)) {
                 Text(name, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(value, fontSize = 15.sp, lineHeight = 22.sp)

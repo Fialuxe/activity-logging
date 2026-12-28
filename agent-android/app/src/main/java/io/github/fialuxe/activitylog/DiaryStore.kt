@@ -36,7 +36,7 @@ data class Note(val id: Long, val atMs: Long, val kind: NoteKind, val text: Stri
 data class Edit(val atMs: Long, val text: String)
 
 /** Places, moves and notes. Unlike app use, nothing else keeps these. */
-class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 2) {
+class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelper(context, name, null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -51,9 +51,25 @@ class DiaryStore(context: Context, name: String? = "diary.db") : SQLiteOpenHelpe
             """CREATE TABLE notes (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, kind TEXT NOT NULL,
                 text TEXT NOT NULL, unsent INTEGER NOT NULL DEFAULT 1)""")
         addEdits(db)
+        addProjects(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = addEdits(db)
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) addEdits(db)
+        addProjects(db)
+    }
+
+    /** What the owner calls the folders worked in. */
+    private fun addProjects(db: SQLiteDatabase) =
+        db.execSQL("CREATE TABLE projects (folder TEXT PRIMARY KEY, name TEXT NOT NULL)")
+
+    @Synchronized
+    fun nameProject(folder: String, name: String) =
+        writableDatabase.execSQL("INSERT OR REPLACE INTO projects VALUES (?, ?)", arrayOf<Any>(folder, name))
+
+    @Synchronized
+    fun projects(): Map<String, String> =
+        query("SELECT folder, name FROM projects") { it.getString(0) to it.getString(1) }.toMap()
 
     /** What the owner made of the phone's own lines. An empty text is a line taken out. */
     private fun addEdits(db: SQLiteDatabase) =

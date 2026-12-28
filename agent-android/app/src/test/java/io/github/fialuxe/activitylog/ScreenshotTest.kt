@@ -121,7 +121,13 @@ class ScreenshotTest {
         return diaryOf(date, start, start + 86_400_000L, Traces(
             calendar = listOf(
                 CalendarEntry("Sleep", at(150), at(912), description = "Asleep: 6h 58m"),
-                CalendarEntry("研究室ミーティング", at(1300), at(1400))),
+                CalendarEntry("研究室ミーティング", at(1300), at(1400)),
+                CalendarEntry(
+                    "19:40–20:52（72分）Claude Code / zukan", at(1940), at(2052),
+                    description = "20:50 結果：図鑑のページを五十音順に並べた\nactivity-log:mac-home:2026-12-18"),
+                CalendarEntry(
+                    "20:55–21:20（25分）Google Chrome ⇄ Windows Terminal", at(2055), at(2120), description = "activity-log:win-home:2026-12-18")),
+            projects = mapOf("zukan" to "図鑑アプリづくり"),
             moves = listOf(
                 Move(start - 9_000_000, true, home), Move(at(1142), false, home), Move(at(1231), true, campus),
                 Move(at(1805), false, campus), Move(at(1858), true, home)),
