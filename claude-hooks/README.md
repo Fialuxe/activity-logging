@@ -62,6 +62,15 @@ project `.secrets.env`, never commit them).
 
 ### Windows
 
+With the Windows agent already on this PC, one line in PowerShell does
+all of the steps below, and updates the hook when run again:
+
+```powershell
+curl.exe -fsSL https://raw.githubusercontent.com/Fialuxe/activity-logging/main/claude-hooks/install_windows.py -o "$env:TEMP\install_hook.py"; py -3 "$env:TEMP\install_hook.py"
+```
+
+By hand:
+
 1. Install Python 3 from python.org if `py -3 --version` fails
    (the `py` launcher is used so the Microsoft Store `python` stub
    cannot intercept the call; if you have no launcher but a real
