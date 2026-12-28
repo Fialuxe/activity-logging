@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 import install_windows as installer
+import make_windows_setup
 
 
 class InstallTest(unittest.TestCase):
@@ -64,6 +65,17 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.settings.read_text(encoding="utf-8"), first)
         self.assertEqual(
             len(list(self.settings.parent.glob("*.bak"))), 1)
+
+    def test_the_setup_file_brings_its_own_config(self):
+        config = {"device": "win-home", "token": "new",
+                  "endpoint": "https://a.example", "exclude": []}
+        made = {}
+        exec(make_windows_setup.make_setup(b"exe", config), made)
+        self.assertEqual(made["BUNDLE"], {"exe": "ZXhl", "config": config})
+        self.add_agent()
+        installer.install(self.home, b"1", None)
+        self.assertEqual(
+            installer.install(self.home, b"1", None, config)["token"], "new")
 
     def test_a_problem_leaves_the_pc_as_it_was(self):
         with self.assertRaises(installer.Stop):

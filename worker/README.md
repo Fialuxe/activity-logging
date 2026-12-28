@@ -108,6 +108,8 @@ curl -s https://activity-log.<your-subdomain>.workers.dev/health/devices \
 
 Token rotation/revocation is just replacing the secret
 (`wrangler secret put DEVICE_TOKENS` with a new value for that device).
+To give a device one more token without having the others at hand, put
+`{"win-home":"..."}` in `ADDED_DEVICE_TOKENS`.
 
 ## Google Calendar setup (optional but recommended)
 

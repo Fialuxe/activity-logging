@@ -1100,3 +1100,16 @@ test('cloud work is read from pushed commits, once, and only what no ' +
   await assert.rejects(fetchCloudWork(env, now,
       async () => new Response('{}', {status: 401})), /401/);
 });
+
+test('an added token works beside the first one, for its device only',
+    async () => {
+      const env = makeEnv({ADDED_DEVICE_TOKENS: '{"win-home":"added"}'});
+      const beat = (device, token) => callJson(env, '/heartbeat',
+          {method: 'POST', token, body: {device}});
+      assert.equal((await beat('win-home', 'added')).status, 200);
+      assert.equal((await beat('win-home', WIN_TOKEN)).status, 200);
+      assert.equal((await beat('android', 'added')).status, 401);
+      env.ADDED_DEVICE_TOKENS = '{broken';
+      assert.equal((await beat('win-home', 'added')).status, 401);
+      assert.equal((await beat('win-home', WIN_TOKEN)).status, 200);
+    });

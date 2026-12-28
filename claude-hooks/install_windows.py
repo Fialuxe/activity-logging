@@ -3,13 +3,17 @@
 
 """Installs or updates the Claude Code hook on Windows in one step.
 
-Takes device, token and endpoint from the activity-agent already on this
+make_windows_setup.py turns this file into one that also carries the
+activity-agent and this PC's config, for a PC that has neither.
+
+Otherwise it takes device, token and endpoint from the activity-agent already on this
 PC, adds the hook to ~/.claude/settings.json next to whatever is there,
 and asks the Worker whether it accepts the token. Safe to run again.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -27,6 +31,9 @@ HOOK = "claude_activity_hook.py"
 COMMAND = 'py -3 "$HOME/.activity-log/%s"' % HOOK
 EVENTS = ("UserPromptSubmit", "SessionStart", "SessionEnd", "Stop")
 KEEP_DAYS = 3650
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Filled in by make_windows_setup.py: {"exe": base64, "config": {...}}.
+BUNDLE: dict[str, Any] | None = None
 
 
 class Stop(Exception):
@@ -41,9 +48,7 @@ def agent_folder() -> Path | None:
     """Folder of activity-agent.exe, from its autostart entry."""
     try:
         import winreg
-        with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             command = winreg.QueryValueEx(key, "ActivityAgent")[0]
     except (ImportError, OSError):
         return None
@@ -93,19 +98,46 @@ def with_hook(settings: dict[str, Any]) -> dict[str, Any]:
     return settings
 
 
-def install(home: Path, script: bytes, folder: Path | None) -> dict[str, Any]:
+def install_agent(home: Path, bundle: dict[str, Any]) -> Path:
+    """Puts the agent in place, starts it now and at every logon."""
+    import winreg
+    subprocess.run(["taskkill", "/F", "/IM", "activity-agent.exe"],
+                   capture_output=True, check=False)
+    time.sleep(1)
+    folder = home / "activity-log"
+    folder.mkdir(exist_ok=True)
+    exe = folder / "activity-agent.exe"
+    exe.write_bytes(base64.b64decode(bundle["exe"]))
+    (folder / "config.json").write_text(
+        json.dumps(bundle["config"], ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+        winreg.SetValueEx(key, "ActivityAgent", 0, winreg.REG_SZ,
+                          '"%s"' % exe)
+    subprocess.Popen(
+        [str(exe)], cwd=folder, close_fds=True,
+        creationflags=subprocess.DETACHED_PROCESS
+        | subprocess.CREATE_NEW_PROCESS_GROUP)
+    time.sleep(3)
+    return folder
+
+
+def install(home: Path, script: bytes, folder: Path | None,
+            agent: dict[str, Any] | None = None) -> dict[str, Any]:
     """Writes the three files. Reads everything first, so that a problem
     leaves the PC as it was."""
     target = home / ".activity-log"
     config_path = target / "claude-hooks.json"
-    if config_path.is_file():
+    if agent is not None:
+        config = hook_config(agent)
+    elif config_path.is_file():
         config = read_json(config_path)
     else:
-        agent = find_agent_config(home, folder)
-        if agent is None:
+        found = find_agent_config(home, folder)
+        if found is None:
             raise Stop("常駐アプリ（activity-agent.exe と config.json）が"
                        "見つかりません。このPCの設定を作る必要があります。")
-        config = hook_config(read_json(agent))
+        config = hook_config(read_json(found))
     settings_path = home / ".claude" / "settings.json"
     old = {}
     if settings_path.is_file():
@@ -157,6 +189,8 @@ def agent_running() -> bool:
 
 
 def main() -> int:
+    # A redirected output may not know Japanese; that must not stop us.
+    sys.stdout.reconfigure(errors="replace")
     if sys.platform != "win32":
         print("Windows用です。Macは README.md の手順で入れてください。")
         return 1
@@ -164,7 +198,10 @@ def main() -> int:
     try:
         with urllib.request.urlopen(HOOK_URL, timeout=30) as response:
             script = response.read()
-        config = install(Path.home(), script, folder)
+        config = install(Path.home(), script, folder,
+                         BUNDLE and BUNDLE["config"])
+        if BUNDLE:
+            folder = install_agent(Path.home(), BUNDLE)
     except Stop as reason:
         print("中止:", reason)
         return 1

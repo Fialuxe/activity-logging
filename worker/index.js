@@ -46,6 +46,9 @@
  * Secrets (wrangler secret put, never in code):
  *   DEVICE_TOKENS  JSON map device -> write token, e.g.
  *                  {"win-home":"...","android":"..."}
+ *   ADDED_DEVICE_TOKENS  optional, same form: more tokens, for a PC set
+ *                  up again. A secret cannot be read back, so changing
+ *                  DEVICE_TOKENS means having every device's token.
  *   WRITE_TOKEN    legacy single write token, mapped to device
  *                  "android" (ScreenTime Bridge compatibility)
  *   READ_TOKEN     read-only token for Mu
@@ -143,20 +146,21 @@ function tokenEquals(provided, expected) {
 }
 
 /**
- * Parses DEVICE_TOKENS plus the legacy WRITE_TOKEN into a map of
+ * Parses DEVICE_TOKENS, ADDED_DEVICE_TOKENS and WRITE_TOKEN into a map of
  * device -> array of accepted write tokens.
  * @param {!Object} env
  * @return {!Map<string, !Array<string>>}
  */
 export function deviceTokenMap(env) {
   const map = new Map();
-  if (env.DEVICE_TOKENS) {
+  for (const secret of [env.DEVICE_TOKENS, env.ADDED_DEVICE_TOKENS]) {
+    if (!secret) continue;
     try {
-      const parsed = JSON.parse(env.DEVICE_TOKENS);
+      const parsed = JSON.parse(secret);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [device, token] of Object.entries(parsed)) {
           if (typeof token === 'string' && token.length > 0) {
-            map.set(device, [token]);
+            map.set(device, [...(map.get(device) || []), token]);
           }
         }
       }
