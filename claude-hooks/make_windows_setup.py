@@ -5,6 +5,9 @@
 
     python3 make_windows_setup.py activity-agent.exe config.json out.py
 
+config.json may also be {"laptop": {...}, "desktop": {...}}: the PC then
+takes the one that fits.
+
 The result holds the PC's token: hand it over privately, never publish it.
 """
 

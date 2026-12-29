@@ -77,6 +77,21 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(
             installer.install(self.home, b"1", None, config)["token"], "new")
 
+    def test_the_second_pc_knows_which_one_it_is(self):
+        both = {kind: {"device": "win-" + kind, "token": kind,
+                       "endpoint": "https://a.example"}
+                for kind in ("laptop", "desktop")}
+        pick = lambda battery: installer.config_for(
+            both, self.home, lambda: battery)
+        self.assertEqual(pick(True)["device"], "win-laptop")
+        self.assertEqual(pick(False)["device"], "win-desktop")
+        installer.install(self.home, b"1", None, both["laptop"])
+        self.assertEqual(pick(True)["token"], "laptop")  # Safe to run again.
+        with self.assertRaises(installer.Stop):
+            pick(False)
+        self.assertIs(installer.config_for(
+            both["desktop"], self.home, None), both["desktop"])
+
     def test_a_problem_leaves_the_pc_as_it_was(self):
         with self.assertRaises(installer.Stop):
             installer.install(self.home, b"1", None)

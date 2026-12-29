@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 HOOK_URL = ("https://raw.githubusercontent.com/Fialuxe/activity-logging/"
             "main/claude-hooks/claude_activity_hook.py")
@@ -180,6 +180,29 @@ def server_accepts(config: dict[str, Any]) -> str:
         return "つながりません（%s）" % error
 
 
+def has_battery() -> bool:
+    import ctypes
+    status = (ctypes.c_ubyte * 12)()
+    ctypes.WinDLL("kernel32").GetSystemPowerStatus(ctypes.byref(status))
+    return status[1] not in (128, 255)  # no battery, unknown
+
+
+def config_for(config: dict[str, Any], home: Path,
+               battery: Callable[[], bool]) -> dict[str, Any]:
+    """The bundled config, or the one of {"laptop": ..., "desktop": ...} that
+    fits. Stops on a PC that was set up under another name."""
+    if "laptop" not in config:
+        return config
+    config = config["laptop" if battery() else "desktop"]
+    path = home / ".activity-log" / "claude-hooks.json"
+    if path.is_file():
+        device = read_json(path).get("device")
+        if device != config["device"]:
+            raise Stop("このPCには %s としてもう入っています。何も変えていません。"
+                       "もう1台のPCで実行してください。" % device)
+    return config
+
+
 def agent_running(wait_seconds: float = 0) -> bool:
     """Whether the agent holds its single-instance mutex. tasklist once
     missed an agent that was running and sending."""
@@ -209,10 +232,11 @@ def main() -> int:
     try:
         with urllib.request.urlopen(HOOK_URL, timeout=30) as response:
             script = response.read()
-        config = install(Path.home(), script, folder,
-                         BUNDLE and BUNDLE["config"])
+        own = BUNDLE and config_for(BUNDLE["config"], Path.home(), has_battery)
+        config = install(Path.home(), script, folder, own)
         if BUNDLE:
-            folder = install_agent(Path.home(), BUNDLE)
+            folder = install_agent(
+                Path.home(), {"exe": BUNDLE["exe"], "config": own})
     except Stop as reason:
         print("中止:", reason)
         return 1

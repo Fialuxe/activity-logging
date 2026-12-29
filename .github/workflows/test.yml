@@ -60,6 +60,18 @@ jobs:
           python setup.py
           python setup.py  # Again, over a running agent.
           if (-not (Get-Process activity-agent)) { exit 1 }
+      # For a second PC. This one has no battery, and is set up already.
+      - run: |
+          $pc = '"endpoint":"http://127.0.0.1:9","token":"t","poll_seconds":1}'
+          ('{"laptop":{"device":"win-laptop",' + $pc + ',"desktop":{"device":"win-desktop",' + $pc + '}') | Out-File two.json -Encoding ascii
+          python ../claude-hooks/make_windows_setup.py activity-agent.exe two.json second.py
+          python second.py
+          if (-not $LASTEXITCODE) { exit 1 }
+          Remove-Item "$HOME/.activity-log/claude-hooks.json"
+          python second.py
+          if ($LASTEXITCODE) { exit 1 }
+          if ((Get-Content "$HOME/activity-log/config.json" | ConvertFrom-Json).device -ne 'win-desktop') { exit 1 }
+          if ((Get-Content "$HOME/.activity-log/claude-hooks.json" | ConvertFrom-Json).device -ne 'win-desktop') { exit 1 }
 
   mac-agent:
     runs-on: macos-latest
