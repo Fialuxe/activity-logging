@@ -60,6 +60,8 @@ jobs:
           python setup.py
           python setup.py  # Again, over a running agent.
           if (-not (Get-Process activity-agent)) { exit 1 }
+      - run: python -m unittest test_hook_end_to_end test_install_windows
+        working-directory: claude-hooks
       # For a second PC. This one has no battery, and is set up already.
       - run: |
           $pc = '"endpoint":"http://127.0.0.1:9","token":"t","poll_seconds":1}'

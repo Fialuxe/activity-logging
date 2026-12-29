@@ -96,6 +96,9 @@ STATE_MAX_AGE_SECONDS = 7 * 24 * 3600
 STATE_MAX_ENTRIES = 1000
 
 
+LAST_RUN = "claude-hook-last-run.txt"
+
+
 def state_dir() -> Path:
     """Returns the directory holding config, state, and queue files."""
     return Path.home() / ".activity-log"
@@ -861,6 +864,14 @@ def spawn_background_flush() -> None:
         [sys.executable, os.path.abspath(__file__), "--flush"], **kwargs)
 
 
+def note_run(outcome: str) -> None:
+    """Leaves when the hook last ran and how it went, for --check."""
+    with contextlib.suppress(OSError):
+        (state_dir() / LAST_RUN).write_text("%s %s" % (
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), outcome),
+            encoding="utf-8")
+
+
 def handle_hook_payload(payload: dict[str, Any]) -> None:
     """Processes one hook payload: queue its record, then flush."""
     config = load_config()
@@ -900,14 +911,28 @@ def main(argv: list[str]) -> int:
             return 1
         print("config ok: device=%s endpoint=%s"
               % (config["device"], config["endpoint"]))
+        try:
+            print("last run by Claude Code:",
+                  (state_dir() / LAST_RUN).read_text(encoding="utf-8"))
+        except OSError:
+            print("last run by Claude Code: never")
+        queue_path = state_dir() / "claude-hook-queue.jsonl"
+        waiting = len(read_queue(queue_path))
+        sent = flush_queue(config, queue_path)
+        print("waiting to be sent: %d%s" % (
+            waiting, "" if not waiting else
+            " -> sent" if sent else " -> the server did not take them"))
         return 0
     try:
-        raw = sys.stdin.read()
+        # The bytes, not sys.stdin: Windows would read them in the PC's
+        # own code page, which cannot hold UTF-8 Japanese.
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
         payload = json.loads(raw) if raw.strip() else {}
         if isinstance(payload, dict):
             handle_hook_payload(payload)
-    except Exception:
-        pass  # Never break Claude Code.
+        note_run("ok")
+    except Exception as error:
+        note_run(type(error).__name__)  # Never break Claude Code.
     return 0
 
 
